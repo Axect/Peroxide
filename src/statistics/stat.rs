@@ -565,9 +565,12 @@ pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
 /// }
 /// ```
 pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
-    let mut ones = vec![1f64; input.row * input.col];
-    ones.extend(&input.data);
-    let x = matrix(ones, input.row, input.col + 1, input.shape);
+    // Design matrix: a column of ones, then the columns of the input
+    let mut data = vec![1f64; input.row];
+    for i in 0..input.col {
+        data.extend(input.col(i));
+    }
+    let x = matrix(data, input.row, input.col + 1, Col);
     &x.pseudo_inv() * target
 }
 
