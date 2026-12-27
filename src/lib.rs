@@ -20,8 +20,8 @@
 //!   - [Matrix](structure/matrix/index.html) operations
 //!     - `+,-,*,/`
 //!     - LU Decomposition, Determinant, Inverse
-//!     - QR Decomposition (`O3` feature needed)
-//!     - Singular Value Decomposition (`O3` feature needed)
+//!     - QR Decomposition
+//!     - Singular Value Decomposition
 //!     - Cholesky Decomposition (`O3` feature needed)
 //!     - Reduced Row Echelon Form
 //!   - [Vector](structure/vector/index.html) operations
@@ -140,7 +140,7 @@
 //!
 //! ## Useful tips for features
 //!
-//! * If you want to use _QR_, _SVD_, or _Cholesky Decomposition_, enable one of the BLAS backend features: `O3-openblas` (compiles OpenBLAS from source), `O3-openblas-system` (links the system-installed OpenBLAS), `O3-accelerate`, `O3-mkl`, or `O3-netlib`. These decompositions are not implemented in the `default` feature. The bare `O3` flag is an advanced escape hatch that expects you to supply a `blas-src` / `lapack-src` backend yourself.
+//! * If you want to use _Cholesky Decomposition_, or LAPACK for _QR_ and _SVD_, enable one of the BLAS backend features: `O3-openblas` (compiles OpenBLAS from source), `O3-openblas-system` (links the system-installed OpenBLAS), `O3-accelerate`, `O3-mkl`, or `O3-netlib`. _Cholesky Decomposition_ is not implemented in the `default` feature. The bare `O3` flag is an advanced escape hatch that expects you to supply a `blas-src` / `lapack-src` backend yourself.
 //!
 //! * If you want to save your numerical results, consider using the `parquet` or `nc` features, which correspond to the `parquet` and `netcdf` file formats, respectively. These formats are much more efficient than `csv` and `json`.
 //!
