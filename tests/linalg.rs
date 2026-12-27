@@ -2,6 +2,127 @@ extern crate peroxide;
 #[allow(unused_imports)]
 use peroxide::fuga::*;
 
+/// Checks everything that defines a full SVD, relative to the largest singular value
+fn check_svd(a: &Matrix) -> Vec<f64> {
+    let svd = a.svd();
+    let dim = |x: &Matrix| (x.col(0).len(), x.row(0).len());
+    let (m, n) = dim(a);
+    assert_eq!(dim(&svd.u), (m, m));
+    assert_eq!(dim(&svd.vt), (n, n));
+    assert_eq!(svd.s.len(), std::cmp::min(m, n));
+    assert!(svd.s.iter().all(|&s| s >= 0f64));
+    assert!(svd.s.windows(2).all(|w| w[0] >= w[1]));
+
+    let max_diff = |x: &Matrix, y: &Matrix| {
+        let mut diff = 0f64;
+        assert_eq!(dim(x), dim(y));
+        for i in 0..dim(x).0 {
+            for j in 0..dim(x).1 {
+                let d = (x[(i, j)] - y[(i, j)]).abs();
+                assert!(d.is_finite());
+                diff = diff.max(d);
+            }
+        }
+        diff
+    };
+    let tol = 1e-14 * std::cmp::max(m, n) as f64;
+    assert!(max_diff(&(&svd.u.t() * &svd.u), &eye(m)) < tol);
+    assert!(max_diff(&(&svd.vt * &svd.vt.t()), &eye(n)) < tol);
+    let usv = &(&svd.u * &svd.s_mat()) * &svd.vt;
+    assert!(max_diff(&usv, a) <= tol * svd.s[0]);
+    svd.s
+}
+
+fn svd_sample(m: usize, n: usize, shape: Shape) -> Matrix {
+    let mut a = zeros_shape(m, n, shape);
+    for i in 0..m {
+        for j in 0..n {
+            let (x, y) = (i as f64, j as f64);
+            a[(i, j)] = (1.3 * x * x + 0.7 * y + 0.11 * x * y + 1f64).sin();
+        }
+    }
+    a
+}
+
+#[test]
+fn test_svd_shapes() {
+    for m in 1..9 {
+        for n in 1..9 {
+            let by_row = check_svd(&svd_sample(m, n, Row));
+            let by_col = check_svd(&svd_sample(m, n, Col));
+            assert!(eq_vec(&by_row, &by_col, 1e-13));
+        }
+    }
+    check_svd(&svd_sample(60, 40, Col));
+    check_svd(&svd_sample(40, 60, Row));
+}
+
+#[test]
+fn test_svd_reference_values() {
+    // Reference: numpy.linalg.svd
+    let a = ml_matrix("1 2 3;4 5 6;7 8 10;2 0 1");
+    let s = vec![17.488318893441512, 1.6812882949946584, 0.5761700707347801];
+    assert!(eq_vec(&check_svd(&a), &s, 1e-13));
+    assert!(eq_vec(&check_svd(&a.t()), &s, 1e-13));
+
+    let mut hilbert = zeros(5, 5);
+    for i in 0..5 {
+        for j in 0..5 {
+            hilbert[(i, j)] = 1f64 / (i + j + 1) as f64;
+        }
+    }
+    let s = vec![
+        1.567050691098231,
+        0.20853421861101346,
+        0.011407491623419832,
+        0.0003058980401511888,
+        3.2879287721840184e-06,
+    ];
+    assert!(eq_vec(&check_svd(&hilbert), &s, 1e-14));
+}
+
+#[test]
+fn test_svd_rank_deficient() {
+    assert_eq!(check_svd(&zeros(3, 2)), vec![0f64; 2]);
+    assert!(eq_vec(&check_svd(&eye(4)), &[1f64; 4], 1e-14));
+
+    let zero_col = ml_matrix("0 1 2;0 3 4;0 5 6");
+    let s = vec![9.525518091565107, 0.514300580658644, 0f64];
+    assert!(eq_vec(&check_svd(&zero_col), &s, 1e-13));
+    check_svd(&zero_col.t());
+    check_svd(&ml_matrix("1 2 0;3 4 0;5 6 0"));
+    check_svd(&ml_matrix("1 0 2;3 0 4;5 0 6"));
+
+    // Bidiagonal matrices with zeros on the diagonal
+    check_svd(&ml_matrix("1 1 0 0;0 0 1 0;0 0 1 1;0 0 0 1"));
+    check_svd(&ml_matrix("1 1 0 0;0 1 1 0;0 0 1 1;0 0 0 0"));
+    check_svd(&ml_matrix("0 1 0 0;0 0 1 0;0 0 0 1;0 0 0 0"));
+
+    let ones = check_svd(&matrix(vec![1f64; 30], 6, 5, Row));
+    assert!((ones[0] - 30f64.sqrt()).abs() < 1e-13);
+    assert!(ones[1..].iter().all(|&s| s < 1e-13));
+}
+
+#[test]
+fn test_svd_extreme_scales() {
+    for scale in [1e300, 1e-300] {
+        let s = check_svd(&(ml_matrix("3 2 2;2 3 -2") * scale));
+        assert!((s[0] / scale - 5f64).abs() < 1e-13);
+        assert!((s[1] / scale - 3f64).abs() < 1e-13);
+    }
+    check_svd(&ml_matrix(
+        "1 1e-170 1e-300;1e-170 1e-300 1e-310;1e-160 1e-200 1e-320",
+    ));
+}
+
+// LAPACK may return NaN instead
+#[cfg(not(feature = "O3"))]
+#[test]
+#[should_panic(expected = "NaN")]
+fn test_svd_rejects_nan() {
+    matrix(vec![1f64, f64::NAN, 2f64, 3f64], 2, 2, Row).svd();
+}
+
 #[cfg(feature = "nc")]
 #[test]
 fn test_inverse() {

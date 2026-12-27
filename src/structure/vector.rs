@@ -828,9 +828,8 @@ fn sum_sq_f64_unrolled(xs: &[f64]) -> f64 {
     (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) + tail
 }
 
-#[cfg(not(feature = "O3"))]
 #[inline]
-fn dot_f64_unrolled(xs: &[f64], ys: &[f64]) -> f64 {
+pub(crate) fn dot_f64_unrolled(xs: &[f64], ys: &[f64]) -> f64 {
     let n = xs.len().min(ys.len());
     let xs = &xs[..n];
     let ys = &ys[..n];

@@ -516,9 +516,9 @@
 //!     // r[2]    0    0   -4
 //!     ```
 //!
-//! ## Singular Value Decomposition (`O3` feature only)
+//! ## Singular Value Decomposition
 //!
-//! * Use `dgesvd` of LAPACK
+//! * Use `dgesvd` of LAPACK with the `O3` feature, and the Golub-Reinsch algorithm without it
 //! * Return `SVD` structure
 //!
 //!     ```no_run
@@ -538,17 +538,14 @@
 //!
 //!     fn main() {
 //!         let a = ml_matrix("3 2 2;2 3 -2");
-//!         #[cfg(feature="O3")]
-//!         {
-//!             // Full SVD
-//!             let svd = a.svd();
-//!             assert!(eq_vec(&vec![5f64, 3f64], &svd.s, 1e-7));
 //!
-//!             // Or Truncated SVD
-//!             let svd2 = svd.truncated();
-//!             assert!(eq_vec(&vec![5f64, 3f64], &svd2.s, 1e-7));
-//!         }
-//!         a.print();
+//!         // Full SVD
+//!         let svd = a.svd();
+//!         assert!(eq_vec(&vec![5f64, 3f64], &svd.s, 1e-7));
+//!
+//!         // Or Truncated SVD
+//!         let svd2 = svd.truncated();
+//!         assert!(eq_vec(&vec![5f64, 3f64], &svd2.s, 1e-7));
 //!     }
 //!     ```
 //!
@@ -617,6 +614,7 @@ use serde::{Deserialize, Serialize};
 pub use self::Shape::{Col, Row};
 use crate::numerical::eigen::{eigen, EigenMethod};
 use crate::structure::dataframe::{Series, TypedVector};
+use crate::structure::vector::dot_f64_unrolled;
 #[cfg(feature = "parallel")]
 use crate::traits::math::{ParallelInnerProduct, ParallelNormed};
 use crate::traits::sugar::ScalableMut;
@@ -3096,7 +3094,6 @@ impl SVD<Matrix> {
     ///
     /// fn main() {
     ///     let x = ml_matrix("1 2 3;4 5 6");
-    /// # #[cfg(feature = "O3")] {
     ///     // Full SVD
     ///     let svd = x.svd();
     ///     svd.u().print();        // m x m matrix
@@ -3108,7 +3105,6 @@ impl SVD<Matrix> {
     ///     svd2.u().print();       // m x p matrix
     ///     svd2.s_mat().print();   // p x p matrix
     ///     svd2.vt().print();      // p x n matrix
-    /// # }
     /// }
     /// ```
     pub fn truncated(&self) -> Self {
@@ -3336,17 +3332,22 @@ impl LinearAlgebra<Matrix> for Matrix {
 
     /// Singular Value Decomposition
     ///
+    /// # Description
+    /// Full SVD `$A = U \Sigma V^T$` with the singular values in descending order.
+    /// It uses `dgesvd` of LAPACK with the `O3` feature, and the Golub-Reinsch algorithm without it.
+    /// The signs of the singular vectors can differ between the two.
+    ///
+    /// # Panics
+    /// Panics if the matrix is empty. Without `O3`, it also panics if the matrix contains NaN or
+    /// infinity.
+    ///
     /// # Examples
     /// ```
     /// use peroxide::fuga::*;
     ///
     /// let a = ml_matrix("3 2 2;2 3 -2");
-    /// #[cfg(feature="O3")]
-    /// {
-    ///     let svd = a.svd();
-    ///     assert!(eq_vec(&vec![5f64, 3f64], &svd.s, 1e-7));
-    /// }
-    /// a.print();
+    /// let svd = a.svd();
+    /// assert!(eq_vec(&vec![5f64, 3f64], &svd.s, 1e-7));
     /// ```
     fn svd(&self) -> SVD<Matrix> {
         match () {
@@ -3367,9 +3368,7 @@ impl LinearAlgebra<Matrix> for Matrix {
                     },
                 }
             }
-            _ => {
-                unimplemented!()
-            }
+            _ => golub_reinsch_svd(self),
         }
     }
 
@@ -4883,98 +4882,295 @@ pub fn gen_householder(a: &Vec<f64>) -> Matrix {
     H
 }
 
-/// Returns U, B, V such that A = U·B·V^t with B upper bidiagonal and U, V orthogonal
-#[allow(non_snake_case)]
-pub fn bidiagonalize(A: &Matrix) -> (Matrix, Matrix, Matrix) {
-    let m = A.row;
-    let n = A.col;
+/// Full SVD via the Golub-Reinsch algorithm
+///
+/// The result has the same layout as the one of `lapack_dgesvd`.
+fn golub_reinsch_svd(mat: &Matrix) -> SVD<Matrix> {
+    assert!(
+        mat.data.iter().all(|x| x.is_finite()),
+        "SVD: matrix must not contain NaN or infinity"
+    );
+    assert!(!mat.data.is_empty(), "SVD: matrix must not be empty");
 
-    let mut B = A.clone();
-    let mut U = eye(m);
-    let mut V = eye(n);
-
-    for k in 0..min(n, m) {
-        // Zero subdiagonal
-        if k < min(m - 1, n) {
-            let x = B.col(k).skip(k);
-            let hk = gen_householder(&x);
-
-            let mut uk = eye(m);
-            uk.subs_mat((k, k), (m - 1, m - 1), &hk);
-
-            B = &uk * &B;
-            U = &U * &uk;
-        }
-
-        // Zero over superdiagonal
-        if k < n - 2 {
-            let x = B.row(k).skip(k + 1);
-            let hk = gen_householder(&x);
-
-            let mut vk = eye(n);
-            vk.subs_mat((k + 1, k + 1), (n - 1, n - 1), &hk);
-
-            B = &B * &vk;
-            V = &V * &vk
-        }
-    }
-
-    (U, B, V)
-}
-
-/// Performs a Givens rotation.
-/// Returns G orthogonal such that G·[a b] = [r 0]
-pub fn givens(vec: Vec<f64>) -> Matrix {
-    if vec.len() != 2 {
-        panic!("Givens rotations needs a 2x1 vector")
-    }
-
-    let a = vec[0];
-    let b = vec[1];
-
-    let (s, c) = if b == 0.0 {
-        (0.0, 1.0)
-    } else if b.abs() > a.abs() {
-        let tau = a / b;
-        let s = 1.0 / (1.0 + tau * tau).sqrt();
-        let c = s * tau;
-        (s, c)
+    // Column-major data of an m x n matrix with m >= n: `mat`, or its transpose if `mat` is wide
+    let is_wide = mat.row < mat.col;
+    let (m, n) = (max(mat.row, mat.col), min(mat.row, mat.col));
+    let shape = if is_wide { Row } else { Col };
+    let mut a = if mat.shape == shape {
+        mat.data.clone()
     } else {
-        let tau = b / a;
-        let c = 1.0 / (1.0 + tau * tau).sqrt();
-        let s = c * tau;
-        (s, c)
+        mat.change_shape().data
     };
 
-    matrix(vec![c, s, -s, c], 2, 2, Row)
+    // Squares of the scaled elements can't overflow
+    let scale = a.iter().fold(0f64, |acc, x| acc.max(x.abs()));
+    if scale > 0f64 {
+        a.iter_mut().for_each(|x| *x /= scale);
+    }
+
+    let (mut s, mut e, mut u, mut v) = bidiagonalize(&mut a, m, n);
+    diagonalize(&mut s, &mut e, &mut u, &mut v, m);
+
+    for (s_i, v_i) in s.iter_mut().zip(v.chunks_exact_mut(n)) {
+        if s_i.is_sign_negative() {
+            *s_i = -*s_i;
+            v_i.iter_mut().for_each(|x| *x = -*x);
+        }
+        *s_i *= scale;
+    }
+    for i in 0..n {
+        let largest = (i + 1..n).fold(i, |k, j| if s[j] > s[k] { j } else { k });
+        if largest != i {
+            s.swap(i, largest);
+            let (u_i, u_k) = two_cols(&mut u, m, i, largest);
+            u_i.swap_with_slice(u_k);
+            let (v_i, v_k) = two_cols(&mut v, n, i, largest);
+            v_i.swap_with_slice(v_k);
+        }
+    }
+
+    let (left, l, right, r) = if is_wide { (v, n, u, m) } else { (u, m, v, n) };
+    SVD {
+        s,
+        u: matrix(left, l, l, Col),
+        vt: matrix(right, r, r, Row).change_shape(),
+    }
 }
 
-/// Returns the wilkinson shift, i.e, the eigenvalue of the 2x2 bottom right sub-matrix of B^t·B that is closer to the last element of it
-/// The input must be a bidiagonal matrix
-#[allow(non_snake_case)]
-pub fn wilkinson_shift(B: &Matrix) -> f64 {
-    let n = min(B.row, B.col);
+/// Returns d, e, U, V such that A = U·B·V^t, where B is upper bidiagonal with the
+/// diagonal d and the superdiagonal e, and U (m x m) and V (n x n) are orthogonal
+///
+/// `a`, U and V are column-major. `a` must be m x n with m >= n, and is overwritten.
+fn bidiagonalize(a: &mut [f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut d = vec![0f64; n];
+    let mut e = vec![0f64; n - 1];
+    let mut left_tau = vec![0f64; n];
+    let mut right: Vec<(Vec<f64>, f64)> = Vec::with_capacity(n - 1);
+    let mut w = vec![0f64; m];
 
-    // Diagonal and superdiagonal elements
-    let d_n = B[(n - 1, n - 1)];
-    let d_n_minus_1 = B[(n - 2, n - 2)];
-    let s_n_minus_1 = B[(n - 2, n - 1)];
-    let s_n_minus_2 = if n > 2 { B[(n - 3, n - 2)] } else { 0.0 };
+    for k in 0..n {
+        // Zero the elements below the diagonal
+        let (head, tail) = a.split_at_mut((k + 1) * m);
+        let x = &mut head[k * m + k..];
+        let (beta, tau) = householder(x);
+        d[k] = beta;
+        left_tau[k] = tau;
+        for col in tail.chunks_exact_mut(m) {
+            reflect(x, tau, &mut col[k..]);
+        }
 
-    // Bottom right 2x2 sub-matrix
-    let a = d_n_minus_1.powi(2) + s_n_minus_2.powi(2);
-    let b = d_n_minus_1 * s_n_minus_1;
-    let c = d_n.powi(2) + s_n_minus_1.powi(2);
+        // Zero the elements right of the superdiagonal
+        if k + 1 < n {
+            let mut y: Vec<f64> = tail.chunks_exact(m).map(|col| col[k]).collect();
+            let (beta, tau) = householder(&mut y);
+            e[k] = beta;
+            if tau != 0f64 {
+                let w = &mut w[k + 1..];
+                w.fill(0f64);
+                for (col, &y_j) in tail.chunks_exact(m).zip(&y) {
+                    axpy(y_j, &col[k + 1..], w);
+                }
+                for (col, &y_j) in tail.chunks_exact_mut(m).zip(&y) {
+                    axpy(-tau * y_j, w, &mut col[k + 1..]);
+                }
+            }
+            right.push((y, tau));
+        }
+    }
 
-    if b == 0.0 {
+    // Apply the reflections in reverse, so that the leading columns stay trivial
+    let mut u = vec![0f64; m * m];
+    u.iter_mut().step_by(m + 1).for_each(|x| *x = 1f64);
+    for k in (0..n).rev() {
+        for col in u[k * m..].chunks_exact_mut(m) {
+            reflect(&a[k * m + k..(k + 1) * m], left_tau[k], &mut col[k..]);
+        }
+    }
+    let mut v = vec![0f64; n * n];
+    v.iter_mut().step_by(n + 1).for_each(|x| *x = 1f64);
+    for (k, (y, tau)) in right.iter().enumerate().rev() {
+        for col in v[(k + 1) * n..].chunks_exact_mut(n) {
+            reflect(y, *tau, &mut col[k + 1..]);
+        }
+    }
+
+    (d, e, u, v)
+}
+
+/// Diagonalizes the upper bidiagonal matrix from `bidiagonalize` with implicit-shift QR steps
+///
+/// `d` becomes the singular values, unsorted and with arbitrary signs. U is m x m.
+fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: usize) {
+    let n = d.len();
+    let norm = d
+        .iter()
+        .chain(e.iter())
+        .fold(0f64, |acc, x| acc.max(x.abs()));
+    let max_iter = 60 * n;
+    let mut iter = 0;
+
+    let mut hi = n - 1;
+    while hi > 0 {
+        for i in 0..hi {
+            if e[i].abs() <= f64::EPSILON * (d[i].abs() + d[i + 1].abs()) {
+                e[i] = 0f64;
+            }
+        }
+        if e[hi - 1] == 0f64 {
+            hi -= 1;
+            continue;
+        }
+        // Largest unreduced block lo..=hi
+        let lo = (0..hi).rev().find(|&i| e[i] == 0f64).map_or(0, |i| i + 1);
+
+        iter += 1;
+        assert!(iter <= max_iter, "SVD did not converge");
+
+        if let Some(i) = (lo..=hi).find(|&i| d[i].abs() <= f64::EPSILON * norm) {
+            d[i] = 0f64;
+            if i < hi {
+                // Rotate e[i] out of the matrix to the right
+                let mut f = e[i];
+                e[i] = 0f64;
+                for j in i + 1..=hi {
+                    let (c, s, r) = givens(d[j], f);
+                    d[j] = r;
+                    rotate(u, m, (j, i), (c, s));
+                    if j < hi {
+                        f = -s * e[j];
+                        e[j] *= c;
+                    }
+                }
+            } else {
+                // Rotate e[hi - 1] out of the matrix to the top
+                let mut f = e[hi - 1];
+                e[hi - 1] = 0f64;
+                for j in (lo..hi).rev() {
+                    let (c, s, r) = givens(d[j], f);
+                    d[j] = r;
+                    rotate(v, n, (j, hi), (c, s));
+                    if j > lo {
+                        f = -s * e[j - 1];
+                        e[j - 1] *= c;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Golub-Kahan step: create a bulge with the shift and chase it down
+        let mut y = d[lo] * d[lo] - wilkinson_shift(&d[lo..=hi], &e[lo..hi]);
+        let mut z = d[lo] * e[lo];
+        for k in lo..hi {
+            let (c, s, r) = givens(y, z);
+            if k > lo {
+                e[k - 1] = r;
+            }
+            y = c * d[k] + s * e[k];
+            e[k] = c * e[k] - s * d[k];
+            z = s * d[k + 1];
+            d[k + 1] *= c;
+            rotate(v, n, (k, k + 1), (c, s));
+
+            let (c, s, r) = givens(y, z);
+            d[k] = r;
+            y = c * e[k] + s * d[k + 1];
+            d[k + 1] = c * d[k + 1] - s * e[k];
+            e[k] = y;
+            if k + 1 < hi {
+                z = s * e[k + 1];
+                e[k + 1] *= c;
+            }
+            rotate(u, m, (k, k + 1), (c, s));
+        }
+    }
+}
+
+/// Returns beta, tau and overwrites x with v such that (I - tau·v·v^t)·x = [beta 0 ... 0]
+fn householder(x: &mut [f64]) -> (f64, f64) {
+    let alpha = x[0];
+    let scale = x.iter().fold(0f64, |acc, t| acc.max(t.abs()));
+    // The SVD scales its input to 1, so anything this small is negligible
+    let is_reduced = scale < f64::MIN_POSITIVE / f64::EPSILON || x[1..].iter().all(|&t| t == 0f64);
+    if is_reduced {
+        x[0] = 1f64;
+        return (alpha, 0f64);
+    }
+
+    x.iter_mut().for_each(|t| *t /= scale);
+    let alpha = x[0];
+    let beta = -dot_f64_unrolled(x, x).sqrt().copysign(alpha);
+    let v_0 = alpha - beta;
+    x.iter_mut().for_each(|t| *t /= v_0);
+    x[0] = 1f64;
+    (beta * scale, -v_0 / beta)
+}
+
+/// x <- (I - tau·v·v^t)·x
+fn reflect(v: &[f64], tau: f64, x: &mut [f64]) {
+    if tau != 0f64 {
+        axpy(-tau * dot_f64_unrolled(v, x), v, x);
+    }
+}
+
+/// y <- a·x + y
+fn axpy(a: f64, x: &[f64], y: &mut [f64]) {
+    for (y_i, x_i) in y.iter_mut().zip(x) {
+        *y_i += a * x_i;
+    }
+}
+
+/// Returns c, s, r such that [c s; -s c]·[a b] = [r 0]
+fn givens(a: f64, b: f64) -> (f64, f64, f64) {
+    let r = a.hypot(b);
+    if r == 0f64 {
+        (1f64, 0f64, 0f64)
+    } else {
+        (a / r, b / r, r)
+    }
+}
+
+/// Applies a Givens rotation to the columns i and j of a column-major matrix with `row` rows
+fn rotate(mat: &mut [f64], row: usize, (i, j): (usize, usize), (c, s): (f64, f64)) {
+    let (x, y) = two_cols(mat, row, i, j);
+    for (x_k, y_k) in x.iter_mut().zip(y) {
+        let t = c * *x_k + s * *y_k;
+        *y_k = c * *y_k - s * *x_k;
+        *x_k = t;
+    }
+}
+
+/// Columns i and j (i != j) of a column-major matrix with `row` rows
+fn two_cols(mat: &mut [f64], row: usize, i: usize, j: usize) -> (&mut [f64], &mut [f64]) {
+    let (head, tail) = mat.split_at_mut(max(i, j) * row);
+    let first = &mut head[min(i, j) * row..][..row];
+    let second = &mut tail[..row];
+    if i < j {
+        (first, second)
+    } else {
+        (second, first)
+    }
+}
+
+/// Returns the Wilkinson shift, i.e., the eigenvalue of the 2x2 bottom right sub-matrix of B^t·B
+/// that is closer to the last element of it
+///
+/// B is upper bidiagonal with the diagonal `d` (at least 2 elements) and the superdiagonal `e`.
+fn wilkinson_shift(d: &[f64], e: &[f64]) -> f64 {
+    let n = d.len();
+    let e_n_minus_2 = if n > 2 { e[n - 3] } else { 0f64 };
+
+    // Bottom right 2x2 sub-matrix [a b; b c]
+    let a = d[n - 2].powi(2) + e_n_minus_2.powi(2);
+    let b = d[n - 2] * e[n - 2];
+    let c = d[n - 1].powi(2) + e[n - 2].powi(2);
+
+    if b == 0f64 {
         return c; // Already diagonal
     }
 
-    let sigma = (a - c) / 2.0;
-    let sign = if sigma == 0.0 { 1.0 } else { sigma.signum() };
-    let right_term = (sign * b.powi(2)) / (sigma.abs() + (sigma.powi(2) + b.powi(2)).sqrt());
-
-    c - right_term
+    let sigma = (a - c) / 2f64;
+    c - b * (b / (sigma + sigma.hypot(b).copysign(sigma)))
 }
 
 /// LU via Gaussian Elimination with Partial Pivoting
