@@ -546,6 +546,10 @@
 //!         // Or Truncated SVD
 //!         let svd2 = svd.truncated();
 //!         assert!(eq_vec(&vec![5f64, 3f64], &svd2.s, 1e-7));
+//!
+//!         // Or Thin SVD (much faster if the numbers of rows and columns are very different)
+//!         let svd3 = a.thin_svd();
+//!         assert!(eq_vec(&vec![5f64, 3f64], &svd3.s, 1e-7));
 //!     }
 //!     ```
 //!
@@ -3069,6 +3073,39 @@ impl PQLU<Matrix> {
     }
 }
 
+impl Matrix {
+    /// Thin (economy) Singular Value Decomposition
+    ///
+    /// # Description
+    /// For an `$m \times n$` matrix and `$k = \min(m, n)$`, `u` is `$m \times k$` and `vt` is
+    /// `$k \times n$`, while they are square in [`svd`](LinearAlgebra::svd). It needs much less
+    /// time and memory if `$m$` and `$n$` are very different. Everything else is the same as in
+    /// `svd`, including the panics.
+    ///
+    /// Unlike [`SVD::truncated`], it keeps the singular values that are zero.
+    ///
+    /// # Examples
+    /// ```
+    /// use peroxide::fuga::*;
+    ///
+    /// let a = ml_matrix("3 2;2 3;2 -2");
+    /// let svd = a.thin_svd();
+    /// svd.u().print();        // 3 x 2 matrix
+    /// svd.s_mat().print();    // 2 x 2 matrix
+    /// svd.vt().print();       // 2 x 2 matrix
+    ///
+    /// assert!(eq_vec(&vec![5f64, 3f64], &svd.s, 1e-7));
+    /// assert_eq!(svd.u() * &svd.s_mat() * svd.vt().clone(), a); // Nearly equal
+    /// ```
+    pub fn thin_svd(&self) -> SVD<Matrix> {
+        match () {
+            #[cfg(feature = "O3")]
+            () => unwrap_dgesvd(lapack_dgesvd_job(self, b'S')),
+            _ => golub_reinsch_svd(self, true),
+        }
+    }
+}
+
 impl SVD<Matrix> {
     pub fn u(&self) -> &Matrix {
         &self.u
@@ -3356,23 +3393,8 @@ impl LinearAlgebra<Matrix> for Matrix {
     fn svd(&self) -> SVD<Matrix> {
         match () {
             #[cfg(feature = "O3")]
-            () => {
-                let opt_dgesvd = lapack_dgesvd(self);
-                match opt_dgesvd {
-                    None => panic!("Illegal value in LAPACK SVD"),
-                    Some(dgesvd) => match dgesvd.status {
-                        SVD_STATUS::Diverge(i) => {
-                            panic!("Divergent occurs in SVD - {} iterations", i)
-                        }
-                        SVD_STATUS::Success => SVD {
-                            s: dgesvd.s,
-                            u: dgesvd.u,
-                            vt: dgesvd.vt,
-                        },
-                    },
-                }
-            }
-            _ => golub_reinsch_svd(self),
+            () => unwrap_dgesvd(lapack_dgesvd(self)),
+            _ => golub_reinsch_svd(self, false),
         }
     }
 
@@ -4612,19 +4634,48 @@ pub fn lapack_dgeqrf(mat: &Matrix) -> Option<DGEQRF> {
 #[allow(non_snake_case)]
 #[cfg(feature = "O3")]
 pub fn lapack_dgesvd(mat: &Matrix) -> Option<DGESVD> {
+    lapack_dgesvd_job(mat, b'A')
+}
+
+#[cfg(feature = "O3")]
+fn unwrap_dgesvd(opt_dgesvd: Option<DGESVD>) -> SVD<Matrix> {
+    match opt_dgesvd {
+        None => panic!("Illegal value in LAPACK SVD"),
+        Some(dgesvd) => match dgesvd.status {
+            SVD_STATUS::Diverge(i) => {
+                panic!("Divergent occurs in SVD - {} iterations", i)
+            }
+            SVD_STATUS::Success => SVD {
+                s: dgesvd.s,
+                u: dgesvd.u,
+                vt: dgesvd.vt,
+            },
+        },
+    }
+}
+
+/// `job` is `b'A'` for the full SVD and `b'S'` for the thin SVD
+#[allow(non_snake_case)]
+#[cfg(feature = "O3")]
+fn lapack_dgesvd_job(mat: &Matrix, job: u8) -> Option<DGESVD> {
     match mat.shape {
-        Row => lapack_dgesvd(&mat.change_shape()),
+        Row => lapack_dgesvd_job(&mat.change_shape(), job),
         Col => {
-            let jobu = b'A';
-            let jobvt = b'A';
+            let jobu = job;
+            let jobvt = job;
             let m = mat.row as i32;
             let n = mat.col as i32;
+            let (u_col, vt_row) = if job == b'A' {
+                (m, n)
+            } else {
+                (m.min(n), m.min(n))
+            };
             let mut A = mat.clone();
             let lda = m;
             let mut s = vec![0f64; m.min(n) as usize];
             let ldu = m;
-            let mut u = vec![0f64; (ldu * m) as usize];
-            let ldvt = n;
+            let mut u = vec![0f64; (ldu * u_col) as usize];
+            let ldvt = vt_row;
             let mut vt = vec![0f64; (ldvt * n) as usize];
             let mut work = vec![0f64; mat.col];
             let lwork = -1i32;
@@ -4676,8 +4727,8 @@ pub fn lapack_dgesvd(mat: &Matrix) -> Option<DGESVD> {
             if info == 0 {
                 Some(DGESVD {
                     s,
-                    u: matrix(u, m as usize, m as usize, Col),
-                    vt: matrix(vt, n as usize, n as usize, Col),
+                    u: matrix(u, m as usize, u_col as usize, Col),
+                    vt: matrix(vt, vt_row as usize, n as usize, Col),
                     status: SVD_STATUS::Success,
                 })
             } else if info < 0 {
@@ -4685,8 +4736,8 @@ pub fn lapack_dgesvd(mat: &Matrix) -> Option<DGESVD> {
             } else {
                 Some(DGESVD {
                     s,
-                    u: matrix(u, m as usize, m as usize, Col),
-                    vt: matrix(vt, n as usize, n as usize, Col),
+                    u: matrix(u, m as usize, u_col as usize, Col),
+                    vt: matrix(vt, vt_row as usize, n as usize, Col),
                     status: SVD_STATUS::Diverge(info),
                 })
             }
@@ -4888,10 +4939,10 @@ pub fn gen_householder(a: &Vec<f64>) -> Matrix {
     H
 }
 
-/// Full SVD via the Golub-Reinsch algorithm
+/// Full or thin SVD via the Golub-Reinsch algorithm
 ///
-/// The result has the same layout as the one of `lapack_dgesvd`.
-fn golub_reinsch_svd(mat: &Matrix) -> SVD<Matrix> {
+/// The result has the same layout as the one of LAPACK.
+fn golub_reinsch_svd(mat: &Matrix, is_thin: bool) -> SVD<Matrix> {
     assert!(
         mat.data.iter().all(|x| x.is_finite()),
         "SVD: matrix must not contain NaN or infinity"
@@ -4914,7 +4965,8 @@ fn golub_reinsch_svd(mat: &Matrix) -> SVD<Matrix> {
         a.iter_mut().for_each(|x| *x /= scale);
     }
 
-    let (mut s, mut e, mut u, mut v) = bidiagonalize(&mut a, m, n);
+    let u_col = if is_thin { n } else { m };
+    let (mut s, mut e, mut u, mut v) = bidiagonalize(&mut a, m, n, u_col);
     diagonalize(&mut s, &mut e, &mut u, &mut v, m);
 
     for (s_i, v_i) in s.iter_mut().zip(v.chunks_exact_mut(n)) {
@@ -4935,19 +4987,31 @@ fn golub_reinsch_svd(mat: &Matrix) -> SVD<Matrix> {
         }
     }
 
-    let (left, l, right, r) = if is_wide { (v, n, u, m) } else { (u, m, v, n) };
+    // Column-major data of a matrix is row-major data of its transpose
+    let (u, vt) = if is_wide {
+        (matrix(v, n, n, Col), matrix(u, u_col, m, Row))
+    } else {
+        (matrix(u, m, u_col, Col), matrix(v, n, n, Row))
+    };
     SVD {
         s,
-        u: matrix(left, l, l, Col),
-        vt: matrix(right, r, r, Row).change_shape(),
+        u,
+        vt: vt.change_shape(),
     }
 }
 
 /// Returns d, e, U, V such that A = U·B·V^t, where B is upper bidiagonal with the
 /// diagonal d and the superdiagonal e, and U (m x m) and V (n x n) are orthogonal
 ///
+/// Only the first `u_col` (at least n) columns of U are returned. The others don't contribute to A.
+///
 /// `a`, U and V are column-major. `a` must be m x n with m >= n, and is overwritten.
-fn bidiagonalize(a: &mut [f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+fn bidiagonalize(
+    a: &mut [f64],
+    m: usize,
+    n: usize,
+    u_col: usize,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
     let mut d = vec![0f64; n];
     let mut e = vec![0f64; n - 1];
     let mut left_tau = vec![0f64; n];
@@ -4985,7 +5049,7 @@ fn bidiagonalize(a: &mut [f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
     }
 
     // Apply the reflections in reverse, so that the leading columns stay trivial
-    let mut u = vec![0f64; m * m];
+    let mut u = vec![0f64; m * u_col];
     u.iter_mut().step_by(m + 1).for_each(|x| *x = 1f64);
     for k in (0..n).rev() {
         for col in u[k * m..].chunks_exact_mut(m) {
@@ -5005,7 +5069,7 @@ fn bidiagonalize(a: &mut [f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
 
 /// Diagonalizes the upper bidiagonal matrix from `bidiagonalize` with implicit-shift QR steps
 ///
-/// `d` becomes the singular values, unsorted and with arbitrary signs. U is m x m.
+/// `d` becomes the singular values, unsorted and with arbitrary signs. U has m rows.
 fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: usize) {
     let n = d.len();
     let max_iter = 60 * n;

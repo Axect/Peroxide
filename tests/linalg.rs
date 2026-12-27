@@ -1,17 +1,30 @@
 extern crate peroxide;
 #[allow(unused_imports)]
 use peroxide::fuga::*;
+use peroxide::traits::matrix::SVD;
 
 /// Checks everything that defines a full SVD
 ///
 /// The error is relative to the largest singular value, so this says nothing about the accuracy of
-/// much smaller ones.
+/// much smaller ones. The thin SVD is checked as well.
 fn check_svd(a: &Matrix) -> Vec<f64> {
-    let svd = a.svd();
+    let (m, n) = (a.col(0).len(), a.row(0).len());
+    let k = std::cmp::min(m, n);
+    let s = check_factors(a, a.svd(), m, n);
+    let s_thin = check_factors(a, a.thin_svd(), k, k);
+    assert!(eq_vec(
+        &s,
+        &s_thin,
+        1e-14 * std::cmp::max(m, n) as f64 * s[0]
+    ));
+    s
+}
+
+fn check_factors(a: &Matrix, svd: SVD<Matrix>, u_col: usize, vt_row: usize) -> Vec<f64> {
     let dim = |x: &Matrix| (x.col(0).len(), x.row(0).len());
     let (m, n) = dim(a);
-    assert_eq!(dim(&svd.u), (m, m));
-    assert_eq!(dim(&svd.vt), (n, n));
+    assert_eq!(dim(&svd.u), (m, u_col));
+    assert_eq!(dim(&svd.vt), (vt_row, n));
     assert_eq!((svd.u.layout(), svd.vt.layout()), (Col, Col));
     assert_eq!(svd.s.len(), std::cmp::min(m, n));
     assert!(svd.s.iter().all(|&s| s >= 0f64 && s.is_finite()));
@@ -30,8 +43,8 @@ fn check_svd(a: &Matrix) -> Vec<f64> {
         diff
     };
     let tol = 1e-14 * std::cmp::max(m, n) as f64;
-    assert!(max_diff(&(&svd.u.t() * &svd.u), &eye(m)) < tol);
-    assert!(max_diff(&(&svd.vt * &svd.vt.t()), &eye(n)) < tol);
+    assert!(max_diff(&(&svd.u.t() * &svd.u), &eye(u_col)) < tol);
+    assert!(max_diff(&(&svd.vt * &svd.vt.t()), &eye(vt_row)) < tol);
     let usv = &(&svd.u * &svd.s_mat()) * &svd.vt;
     assert!(max_diff(&usv, a) <= tol * svd.s[0]);
     svd.s
@@ -59,6 +72,8 @@ fn test_svd_shapes() {
     }
     check_svd(&svd_sample(60, 40, Col));
     check_svd(&svd_sample(40, 60, Row));
+    check_svd(&svd_sample(300, 4, Row));
+    check_svd(&svd_sample(4, 300, Col));
 }
 
 #[test]
