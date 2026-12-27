@@ -890,7 +890,8 @@ impl InnerProduct for Vec<f64> {
     fn dot(&self, rhs: &Self) -> f64 {
         #[cfg(feature = "O3")]
         {
-            let n_i32 = self.len() as i32;
+            // Truncate to the shorter vector, as `zip` does without `O3`
+            let n_i32 = min(self.len(), rhs.len()) as i32;
             let res: f64;
             unsafe {
                 res = ddot(n_i32, self, 1, rhs, 1);
@@ -911,7 +912,8 @@ impl ParallelInnerProduct for Vec<f64> {
     fn par_dot(&self, rhs: &Self) -> f64 {
         #[cfg(feature = "O3")]
         {
-            let n_i32 = self.len() as i32;
+            // Truncate to the shorter vector, as `zip` does without `O3`
+            let n_i32 = min(self.len(), rhs.len()) as i32;
             let res: f64;
             unsafe {
                 res = ddot(n_i32, self, 1, rhs, 1);

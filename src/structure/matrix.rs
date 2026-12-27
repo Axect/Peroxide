@@ -699,15 +699,91 @@ impl fmt::Display for Shape {
 /// ```
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RawMatrix"))]
 #[cfg_attr(
     feature = "rkyv",
-    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize),
+    rkyv(bytecheck(verify))
 )]
 pub struct Matrix {
     pub(crate) data: Vec<f64>,
     pub(crate) row: usize,
     pub(crate) col: usize,
     pub(crate) shape: Shape,
+}
+
+/// Serialized form of [`Matrix`], checked before it becomes a `Matrix`
+#[cfg(feature = "serde")]
+#[derive(Deserialize)]
+#[serde(rename = "Matrix")]
+struct RawMatrix {
+    data: Vec<f64>,
+    row: usize,
+    col: usize,
+    shape: Shape,
+}
+
+#[cfg(feature = "serde")]
+impl std::convert::TryFrom<RawMatrix> for Matrix {
+    type Error = String;
+
+    fn try_from(raw: RawMatrix) -> Result<Self, Self::Error> {
+        let RawMatrix {
+            data,
+            row,
+            col,
+            shape,
+        } = raw;
+        if row.checked_mul(col) != Some(data.len()) {
+            return Err(dimension_error(data.len(), row, col));
+        }
+        Ok(Matrix {
+            data,
+            row,
+            col,
+            shape,
+        })
+    }
+}
+
+// SAFETY: `verify` only returns `Ok` if `data.len() == row * col`, the invariant
+// that the unsafe code of `Matrix` relies on. The fields are checked beforehand.
+#[cfg(feature = "rkyv")]
+unsafe impl<C> rkyv::bytecheck::Verify<C> for ArchivedMatrix
+where
+    C: rkyv::rancor::Fallible + ?Sized,
+    C::Error: rkyv::rancor::Source,
+{
+    fn verify(&self, _: &mut C) -> Result<(), C::Error> {
+        let (len, row, col) = (
+            self.data.len(),
+            self.row.to_native() as usize,
+            self.col.to_native() as usize,
+        );
+        if row.checked_mul(col) != Some(len) {
+            rkyv::rancor::fail!(InvalidDimension(dimension_error(len, row, col)));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "rkyv")]
+#[derive(Debug)]
+struct InvalidDimension(String);
+
+#[cfg(feature = "rkyv")]
+impl fmt::Display for InvalidDimension {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(feature = "rkyv")]
+impl std::error::Error for InvalidDimension {}
+
+#[cfg(any(feature = "serde", feature = "rkyv"))]
+fn dimension_error(len: usize, row: usize, col: usize) -> String {
+    format!("matrix: data length ({len}) does not match row * col ({row} * {col})")
 }
 
 impl Matrix {
@@ -770,9 +846,10 @@ where
     T: Into<f64>,
 {
     let data = v.into_iter().map(|t| t.into()).collect::<Vec<f64>>();
+    // `checked_mul`: a wrapped product must not pass the check in release builds
     assert_eq!(
-        data.len(),
-        r * c,
+        Some(data.len()),
+        r.checked_mul(c),
         "matrix: data length ({}) does not match row * col ({} * {})",
         data.len(),
         r,
@@ -886,12 +963,12 @@ impl MatrixTrait for Matrix {
 
     /// Raw pointer for `self.data`
     fn ptr(&self) -> *const f64 {
-        &self.data[0] as *const f64
+        self.data.as_ptr()
     }
 
     /// Raw mutable pointer for `self.data`
     fn mut_ptr(&mut self) -> *mut f64 {
-        &mut self.data[0] as *mut f64
+        self.data.as_mut_ptr()
     }
 
     /// Slice of `self.data`
@@ -1802,6 +1879,7 @@ impl ParallelInnerProduct for Matrix {
 #[allow(non_snake_case)]
 impl LinearOp<Vec<f64>, Vec<f64>> for Matrix {
     fn apply(&self, other: &Vec<f64>) -> Vec<f64> {
+        assert_eq!(self.col, other.len());
         match () {
             #[cfg(feature = "O3")]
             () => {
@@ -1821,7 +1899,6 @@ impl LinearOp<Vec<f64>, Vec<f64>> for Matrix {
                 y
             }
             _ => {
-                assert_eq!(self.col, other.len());
                 let mut c = vec![0f64; self.row];
                 gemv(1f64, self, other, 0f64, &mut c);
                 c
@@ -2875,7 +2952,7 @@ impl FPMatrix for Matrix {
     where
         F: Fn(Vec<f64>) -> Vec<f64>,
     {
-        for i in 0..self.col {
+        for i in 0..self.row {
             unsafe {
                 let mut p = self.row_mut(i);
                 let fv = f(self.row(i));
@@ -4032,6 +4109,9 @@ fn matmul(a: &Matrix, b: &Matrix) -> Matrix {
 
 /// GEMM wrapper for Matrixmultiply
 ///
+/// # Panics
+/// Panics if `a.col != b.row` or `c` is not an `a.row` x `b.col` matrix.
+///
 /// # Examples
 /// ```
 /// #[macro_use]
@@ -4052,6 +4132,12 @@ fn matmul(a: &Matrix, b: &Matrix) -> Matrix {
 /// }
 /// ```
 pub fn gemm(alpha: f64, a: &Matrix, b: &Matrix, beta: f64, c: &mut Matrix) {
+    assert_eq!(a.col, b.row, "gemm: a.col must equal b.row");
+    assert_eq!(
+        (c.row, c.col),
+        (a.row, b.col),
+        "gemm: c must be an a.row x b.col matrix"
+    );
     let m = a.row;
     let k = a.col;
     let n = b.col;
@@ -4090,6 +4176,9 @@ pub fn gemm(alpha: f64, a: &Matrix, b: &Matrix, beta: f64, c: &mut Matrix) {
 
 /// General Matrix-Vector multiplication
 ///
+/// # Panics
+/// Panics if `b.len() != a.col` or `c.len() != a.row`.
+///
 /// # Example
 /// ```
 /// #[macro_use]
@@ -4105,6 +4194,8 @@ pub fn gemm(alpha: f64, a: &Matrix, b: &Matrix, beta: f64, c: &mut Matrix) {
 /// }
 /// ```
 pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
+    assert_eq!(a.col, b.len(), "gemv: b.len() must equal a.col");
+    assert_eq!(a.row, c.len(), "gemv: c.len() must equal a.row");
     let m = a.row;
     let k = a.col;
     let n = 1usize;
@@ -4137,6 +4228,9 @@ pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
 
 /// General Vector-Matrix multiplication
 ///
+/// # Panics
+/// Panics if `a.len() != b.row` or `c.len() != b.col`.
+///
 /// # Example
 /// ```
 /// #[macro_use]
@@ -4152,6 +4246,8 @@ pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
 /// }
 /// ```
 pub fn gevm(alpha: f64, a: &[f64], b: &Matrix, beta: f64, c: &mut [f64]) {
+    assert_eq!(a.len(), b.row, "gevm: a.len() must equal b.row");
+    assert_eq!(b.col, c.len(), "gevm: c.len() must equal b.col");
     let m = 1usize;
     let k = a.len();
     let n = b.col;
@@ -4384,6 +4480,7 @@ pub fn lapack_dgetrf(mat: &Matrix) -> Option<DGETRF> {
 /// Peroxide version of `dgetri`
 #[cfg(feature = "O3")]
 pub fn lapack_dgetri(dgrf: &DGETRF) -> Option<Matrix> {
+    dgrf.assert_valid();
     let mut result = dgrf.fact_mat.clone();
     let ipiv = &dgrf.ipiv;
     let (n, lda) = (result.col as i32, result.row as i32);
@@ -4422,6 +4519,11 @@ pub fn lapack_dgetri(dgrf: &DGETRF) -> Option<Matrix> {
 #[allow(non_snake_case)]
 #[cfg(feature = "O3")]
 pub fn lapack_dgetrs(dgrf: &DGETRF, b: &Matrix) -> Option<Matrix> {
+    dgrf.assert_valid();
+    assert_eq!(
+        dgrf.fact_mat.col, b.row,
+        "lapack_dgetrs: b.row must equal the order of the factorized matrix"
+    );
     match b.shape {
         Row => lapack_dgetrs(dgrf, &b.change_shape()),
         Col => {
@@ -4628,6 +4730,16 @@ pub fn lapack_dpotrf(mat: &Matrix, UPLO: UPLO) -> Option<DPOTRF> {
 #[allow(non_snake_case)]
 #[cfg(feature = "O3")]
 impl DGETRF {
+    /// LAPACK uses `ipiv` as indices without checking them.
+    fn assert_valid(&self) {
+        let n = self.fact_mat.col;
+        assert_eq!(self.fact_mat.row, n, "DGETRF: matrix must be square");
+        assert!(
+            self.ipiv.len() >= n && self.ipiv[..n].iter().all(|&p| p >= 1 && p as usize <= n),
+            "DGETRF: ipiv must have {n} elements between 1 and {n}"
+        );
+    }
+
     pub fn get_P(&self) -> Vec<i32> {
         self.ipiv.clone()
     }
@@ -4687,6 +4799,10 @@ impl DGEQRF {
         let k = min(m, n);
         let lda = m;
         let tau = &self.tau;
+        assert!(
+            tau.len() >= k as usize,
+            "get_Q: tau must have at least min(row, col) elements"
+        );
         let mut lwork = -1i32;
         let mut work = vec![0f64; 1];
         let mut info = 0i32;
@@ -4863,16 +4979,16 @@ fn gecp(m: &mut Matrix) -> (Vec<usize>, Vec<usize>) {
 
         // Interchange rows
         for j in k..n {
-            unsafe {
-                std::ptr::swap(&mut m[(k, j)], &mut m[(r_k, j)]);
-            }
+            let tmp = m[(k, j)];
+            m[(k, j)] = m[(r_k, j)];
+            m[(r_k, j)] = tmp;
         }
 
         // Interchange cols
         for i in 0..n {
-            unsafe {
-                std::ptr::swap(&mut m[(i, k)], &mut m[(i, s_k)]);
-            }
+            let tmp = m[(i, k)];
+            m[(i, k)] = m[(i, s_k)];
+            m[(i, s_k)] = tmp;
         }
 
         // Form the multipliers
