@@ -297,7 +297,7 @@ impl MatrixPtr for Matrix {
     /// }
     /// ```
     unsafe fn row_ptr(&self, idx: usize) -> Vec<*const f64> {
-        assert!(idx < self.col, "Index out of range");
+        assert!(idx < self.row, "Index out of range");
         match self.shape {
             Shape::Row => {
                 let mut v: Vec<*const f64> = vec![&0f64; self.col];
