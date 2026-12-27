@@ -1,3 +1,53 @@
+# Release 0.43.2 (2026-12-27)
+
+This release fixes several memory-safety problems that could be reached from safe code, along with wrong results in `lm`, `RALS4` and some distributions. Upgrading is recommended for all users.
+
+## Behavior changes
+
+No public function signature changed, but check these points when upgrading:
+
+- `gemm` / `gemv` / `gevm` and `cgemm` / `cgemv` / `complex_gevm` now panic if the dimensions do not match exactly. This includes an output larger than needed, which happened to work before.
+- Deserializing a `Matrix` whose data length is not `row * col` now returns an error. The serialized format is unchanged.
+- `pyo3` is updated from 0.27 to 0.29. If you use the `plot` or `pyo3` feature and also depend on `pyo3` directly, update that dependency to 0.29 as well, since only one version can be linked into a program.
+
+## Soundness fixes
+
+- Close out-of-bounds accesses reachable from safe code ([#130](https://github.com/Axect/Peroxide/issues/130), [#135](https://github.com/Axect/Peroxide/pull/135)) (Thanks to [@lwz23](https://github.com/lwz23))
+  - `matrix` / `cmatrix` reject dimensions whose product overflows. In release builds, the wrapped product could pass the length check.
+  - `gemm` / `gemv` / `gevm` and their complex versions check dimensions. A mismatch could read or write out of bounds, even in the default build.
+  - With `O3`, `Vec::dot` / `par_dot` use the shorter length, as they do without `O3`. They used to read past the end of a shorter right-hand side and return a wrong value.
+  - With `O3`, `Matrix::apply` and `DGEQRF::get_Q` check the length of their inputs.
+  - `Matrix` / `ComplexMatrix` raw pointers cover the whole buffer, and pivoting no longer creates aliasing mutable references.
+- Check the pivot indices and the right-hand side in `lapack_dgetri` / `lapack_dgetrs` ([#136](https://github.com/Axect/Peroxide/pull/136))
+- Validate dimensions when a `Matrix` is deserialized with `serde` or `rkyv` ([#136](https://github.com/Axect/Peroxide/pull/136))
+
+## Bug fixes
+
+- Fix two coefficients in `RALS4`, which reduced the method to first order ([#132](https://github.com/Axect/Peroxide/pull/132)) (Thanks to [@Nezhinskiy](https://github.com/Nezhinskiy))
+- Fix the design matrix in `lm`, which panicked for inputs with two or more columns and gave wrong coefficients for row-major inputs ([#131](https://github.com/Axect/Peroxide/pull/131)) (Thanks to [@Lelevinson](https://github.com/Lelevinson))
+- Fix domain handling in `dist` and integer combinatorics in `ops` ([#112](https://github.com/Axect/Peroxide/pull/112)) (Thanks to [@binggao1230](https://github.com/binggao1230))
+  - `StudentT` `cdf` was wrong for all negative inputs.
+  - `Binomial` `pdf` overflowed from about `n = 30` and never returned for `x > n` in release builds. `cdf` panicked at `k = n` and outside the support.
+  - `Bernoulli` `pdf` returned `1 - p` for any input other than 0 and 1.
+  - `C` and `P` return 0 for `r > n`, and panic on overflow instead of wrapping silently.
+- Fix `row_mut_map`, which skipped rows of tall matrices and panicked on wide ones, and the bounds check of `row_ptr` ([#135](https://github.com/Axect/Peroxide/pull/135))
+- Fix plot styles leaking from one `savefig` call into the next ([#69](https://github.com/Axect/Peroxide/issues/69), [#129](https://github.com/Axect/Peroxide/pull/129))
+- Fix the build with `O3` and `complex` enabled together ([#136](https://github.com/Axect/Peroxide/pull/136))
+
+## New features
+
+- Add the matrix-variate distribution `MatDist::Wishart(df, scale)` with sampling, `pdf`, `ln_pdf` and `Statistics` ([#106](https://github.com/Axect/Peroxide/pull/106)) (Thanks to [@jzeuzs](https://github.com/jzeuzs))
+- Implement `Printable` for `Vec<Matrix>` ([#106](https://github.com/Axect/Peroxide/pull/106))
+
+## Dependencies
+
+- Update `pyo3` to 0.29, which fixes [GHSA-chgr-c6px-7xpp](https://github.com/advisories/GHSA-chgr-c6px-7xpp) and [GHSA-36hh-v3qg-5jq4](https://github.com/advisories/GHSA-36hh-v3qg-5jq4) ([#137](https://github.com/Axect/Peroxide/pull/137))
+
+## CI / Lint
+
+- Test `O3` together with `complex` and `parallel` ([#136](https://github.com/Axect/Peroxide/pull/136))
+- Pin Python to 3.14 in the plot job ([#128](https://github.com/Axect/Peroxide/pull/128))
+
 # Release 0.43.1 (2026-08-02)
 
 ## Bug fixes
