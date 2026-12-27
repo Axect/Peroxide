@@ -2,15 +2,19 @@ extern crate peroxide;
 #[allow(unused_imports)]
 use peroxide::fuga::*;
 
-/// Checks everything that defines a full SVD, relative to the largest singular value
+/// Checks everything that defines a full SVD
+///
+/// The error is relative to the largest singular value, so this says nothing about the accuracy of
+/// much smaller ones.
 fn check_svd(a: &Matrix) -> Vec<f64> {
     let svd = a.svd();
     let dim = |x: &Matrix| (x.col(0).len(), x.row(0).len());
     let (m, n) = dim(a);
     assert_eq!(dim(&svd.u), (m, m));
     assert_eq!(dim(&svd.vt), (n, n));
+    assert_eq!((svd.u.layout(), svd.vt.layout()), (Col, Col));
     assert_eq!(svd.s.len(), std::cmp::min(m, n));
-    assert!(svd.s.iter().all(|&s| s >= 0f64));
+    assert!(svd.s.iter().all(|&s| s >= 0f64 && s.is_finite()));
     assert!(svd.s.windows(2).all(|w| w[0] >= w[1]));
 
     let max_diff = |x: &Matrix, y: &Matrix| {
@@ -113,6 +117,35 @@ fn test_svd_extreme_scales() {
     check_svd(&ml_matrix(
         "1 1e-170 1e-300;1e-170 1e-300 1e-310;1e-160 1e-200 1e-320",
     ));
+}
+
+#[test]
+fn test_svd_independent_blocks() {
+    // Small blocks separate from a large element, above the absolute deflation floor
+    for t in [1e-20, 1e-100, 1e-200, 1e-275, 1e-290] {
+        for ratio in [1f64, 4e-2, 1e-5] {
+            // Singular values of t * [1 ratio; 0 1]
+            let h = ratio / 2f64;
+            let q = 1f64.hypot(h);
+            let first = matrix(
+                vec![1f64, 0f64, 0f64, 0f64, t, t * ratio, 0f64, 0f64, t],
+                3,
+                3,
+                Row,
+            );
+            let last = matrix(
+                vec![0f64, t, t * ratio, 0f64, 0f64, t, 1f64, 0f64, 0f64],
+                3,
+                3,
+                Row,
+            );
+            for a in [first, last] {
+                let s = check_svd(&a);
+                assert!((s[1] / t - (q + h)).abs() < 1e-14);
+                assert!((s[2] / t - (q - h)).abs() < 1e-14);
+            }
+        }
+    }
 }
 
 #[test]

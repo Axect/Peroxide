@@ -475,9 +475,9 @@
 //! pqlu.inv().print(); // Same as a.inv() but do not need an additional LU
 //! ```
 //!
-//! ## QR Decomposition (`O3` feature only)
+//! ## QR Decomposition
 //!
-//! * Use `dgeqrf` of LAPACK
+//! * Use `dgeqrf` of LAPACK with the `O3` feature, and Householder reflections without it
 //! * Return `QR` structure.
 //!     
 //!     ```ignore
@@ -3337,9 +3337,13 @@ impl LinearAlgebra<Matrix> for Matrix {
     /// It uses `dgesvd` of LAPACK with the `O3` feature, and the Golub-Reinsch algorithm without it.
     /// The signs of the singular vectors can differ between the two.
     ///
+    /// The algorithm targets a small reconstruction error relative to the largest singular value.
+    /// It doesn't guarantee relative accuracy for much smaller singular values, which can be
+    /// inaccurate or zero. Singular values near the upper limit of `f64` can overflow to infinity.
+    ///
     /// # Panics
-    /// Panics if the matrix is empty. Without `O3`, it also panics if the matrix contains NaN or
-    /// infinity.
+    /// Panics if the matrix is empty or the iteration does not converge. Without `O3`, it also
+    /// panics if the matrix contains NaN or infinity.
     ///
     /// # Examples
     /// ```
@@ -5004,17 +5008,16 @@ fn bidiagonalize(a: &mut [f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<
 /// `d` becomes the singular values, unsorted and with arbitrary signs. U is m x m.
 fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: usize) {
     let n = d.len();
-    let norm = d
-        .iter()
-        .chain(e.iter())
-        .fold(0f64, |acc, x| acc.max(x.abs()));
     let max_iter = 60 * n;
     let mut iter = 0;
 
     let mut hi = n - 1;
     while hi > 0 {
         for i in 0..hi {
-            if e[i].abs() <= f64::EPSILON * (d[i].abs() + d[i + 1].abs()) {
+            // The absolute floor avoids stagnation when the relative tolerance underflows, at the
+            // cost of relative accuracy for blocks near the smallest normal number
+            let tol = f64::EPSILON * (d[i].abs() + d[i + 1].abs());
+            if e[i].abs() <= tol.max(f64::MIN_POSITIVE) {
                 e[i] = 0f64;
             }
         }
@@ -5028,6 +5031,11 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
         iter += 1;
         assert!(iter <= max_iter, "SVD did not converge");
 
+        // Test for zeros relative to this block rather than to the entire matrix
+        let norm = d[lo..=hi]
+            .iter()
+            .chain(&e[lo..hi])
+            .fold(0f64, |acc, x| acc.max(x.abs()));
         if let Some(i) = (lo..=hi).find(|&i| d[i].abs() <= f64::EPSILON * norm) {
             d[i] = 0f64;
             if i < hi {
@@ -5061,8 +5069,9 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
         }
 
         // Golub-Kahan step: create a bulge with the shift and chase it down
-        let mut y = d[lo] * d[lo] - wilkinson_shift(&d[lo..=hi], &e[lo..hi]);
-        let mut z = d[lo] * e[lo];
+        let d_lo = d[lo] / norm;
+        let mut y = d_lo * d_lo - wilkinson_shift(&d[lo..=hi], &e[lo..hi], norm);
+        let mut z = d_lo * (e[lo] / norm);
         for k in lo..hi {
             let (c, s, r) = givens(y, z);
             if k > lo {
@@ -5088,20 +5097,16 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
     }
 }
 
-/// The SVD scales its input to 1, so anything below this is negligible. Reflections and rotations
-/// built from such values would lose their orthogonality to underflow.
-const SVD_NEGLIGIBLE: f64 = f64::MIN_POSITIVE / f64::EPSILON;
-
 /// Returns beta, tau and overwrites x with v such that (I - tau·v·v^t)·x = [beta 0 ... 0]
 fn householder(x: &mut [f64]) -> (f64, f64) {
-    let alpha = x[0];
-    let scale = x.iter().fold(0f64, |acc, t| acc.max(t.abs()));
-    let is_reduced = scale < SVD_NEGLIGIBLE || x[1..].iter().all(|&t| t == 0f64);
-    if is_reduced {
+    if x[1..].iter().all(|&t| t == 0f64) {
+        let alpha = x[0];
         x[0] = 1f64;
         return (alpha, 0f64);
     }
 
+    // Without scaling, squares of tiny elements underflow and the reflection isn't orthogonal
+    let scale = x.iter().fold(0f64, |acc, t| acc.max(t.abs()));
     x.iter_mut().for_each(|t| *t /= scale);
     let alpha = x[0];
     let beta = -dot_f64_unrolled(x, x).sqrt().copysign(alpha);
@@ -5125,11 +5130,17 @@ fn axpy(a: f64, x: &[f64], y: &mut [f64]) {
     }
 }
 
-/// Returns c, s, r such that [c s; -s c]·[a b] = [r 0], up to `SVD_NEGLIGIBLE`
+/// Returns c, s, r such that [c s; -s c]·[a b] = [r 0]
 fn givens(a: f64, b: f64) -> (f64, f64, f64) {
     let r = a.hypot(b);
-    if r < SVD_NEGLIGIBLE {
-        (1f64, 0f64, a)
+    if r == 0f64 {
+        (1f64, 0f64, 0f64)
+    } else if r < f64::MIN_POSITIVE / f64::EPSILON {
+        // r is inexact near underflow, and the rotation wouldn't be orthogonal.
+        // Scaling by a power of 2 is exact.
+        let scale = 2f64.powi(200);
+        let (c, s, r) = givens(a * scale, b * scale);
+        (c, s, r / scale)
     } else {
         (a / r, b / r, r)
     }
@@ -5160,15 +5171,18 @@ fn two_cols(mat: &mut [f64], row: usize, i: usize, j: usize) -> (&mut [f64], &mu
 /// Returns the Wilkinson shift, i.e., the eigenvalue of the 2x2 bottom right sub-matrix of B^t·B
 /// that is closer to the last element of it
 ///
-/// B is upper bidiagonal with the diagonal `d` (at least 2 elements) and the superdiagonal `e`.
-fn wilkinson_shift(d: &[f64], e: &[f64]) -> f64 {
+/// B is upper bidiagonal with the diagonal `d / scale` (at least 2 elements) and the
+/// superdiagonal `e / scale`.
+fn wilkinson_shift(d: &[f64], e: &[f64], scale: f64) -> f64 {
     let n = d.len();
-    let e_n_minus_2 = if n > 2 { e[n - 3] } else { 0f64 };
+    let (d_1, d_2) = (d[n - 2] / scale, d[n - 1] / scale);
+    let e_1 = if n > 2 { e[n - 3] / scale } else { 0f64 };
+    let e_2 = e[n - 2] / scale;
 
     // Bottom right 2x2 sub-matrix [a b; b c]
-    let a = d[n - 2].powi(2) + e_n_minus_2.powi(2);
-    let b = d[n - 2] * e[n - 2];
-    let c = d[n - 1].powi(2) + e[n - 2].powi(2);
+    let a = d_1 * d_1 + e_1 * e_1;
+    let b = d_1 * e_2;
+    let c = d_2 * d_2 + e_2 * e_2;
 
     if b == 0f64 {
         return c; // Already diagonal
