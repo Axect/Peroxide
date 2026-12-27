@@ -4735,7 +4735,9 @@ impl DGETRF {
         assert_eq!(self.fact_mat.row, n, "DGETRF: matrix must be square");
         assert!(
             self.ipiv.len() >= n && self.ipiv[..n].iter().all(|&p| p >= 1 && p as usize <= n),
-            "DGETRF: ipiv must have {n} elements between 1 and {n}"
+            "DGETRF: ipiv must have {} elements between 1 and {}",
+            n,
+            n
         );
     }
 
