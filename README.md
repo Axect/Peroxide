@@ -2,12 +2,41 @@
 
 [![On crates.io](https://img.shields.io/crates/v/peroxide.svg)](https://crates.io/crates/peroxide)
 [![On docs.rs](https://docs.rs/peroxide/badge.svg)](https://docs.rs/peroxide)
+[![JOSS](https://joss.theoj.org/papers/10.21105/joss.10366/status.svg)](https://doi.org/10.21105/joss.10366)
 [![DOI](https://zenodo.org/badge/130400565.svg)](https://zenodo.org/doi/10.5281/zenodo.10815823)
 ![github](https://github.com/Axect/Peroxide/workflows/Github/badge.svg)
 
 ![maintenance](https://img.shields.io/badge/maintenance-actively--developed-brightgreen.svg)
 
 Rust numeric library contains linear algebra, numerical analysis, statistics and machine learning tools with R, MATLAB, Python like macros.
+
+## Quickstart
+
+```bash
+cargo add peroxide   # default profile is pure Rust, no system libraries needed
+```
+
+```rust
+#[macro_use]
+extern crate peroxide;
+use peroxide::fuga::*;
+
+fn main() {
+    // R / MATLAB-style matrix literals
+    let a = ml_matrix("1 2; 3 4");
+    let b = c!(5, 6);
+
+    // matrix-vector product (BLAS-dispatched when an `O3-*` feature is on)
+    let c = &a * &b;
+
+    a.print(); // pretty-formatted matrix
+    c.print(); // [17, 39]
+    a.det().print(); // -2
+    a.inv().print();
+}
+```
+
+For accelerated linear algebra, plotting, or DataFrame I/O, enable the matching feature flag (see [Install](#install) and [Available features](#available-features)).
 
 ## Table of Contents
 
@@ -24,7 +53,6 @@ Rust numeric library contains linear algebra, numerical analysis, statistics and
   - [Pre-requisite](#pre-requisite)
   - [Install](#install)
     - [Most common combinations](#most-common-combinations)
-    - [Hello, Peroxide](#hello-peroxide)
     - [Available features](#available-features)
   - [Examples](#examples)
   - [Release notes](#release-notes)
@@ -39,7 +67,7 @@ Rust numeric library contains linear algebra, numerical analysis, statistics and
 Peroxide provides various features.
 
 - `default` - Pure Rust (No dependencies of architecture - Perfect cross compilation)
-- `O3` - BLAS & LAPACK (Perfect performance but little bit hard to set-up - Strongly recommend to look [Peroxide with BLAS](https://github.com/Axect/Peroxide_BLAS))
+- `O3-openblas` / `O3-openblas-system` / `O3-accelerate` / `O3-mkl` / `O3-netlib` - BLAS & LAPACK accelerated linear algebra; pick one backend flag (see [Pre-requisite](#pre-requisite))
 - `plot` - With matplotlib of python, we can draw any plots.
 - `complex` - With complex numbers (vector, matrix and integral)
 - `parallel` - With some parallel functions
@@ -49,7 +77,7 @@ Peroxide provides various features.
 - `serde` - serialization with [Serde](https://serde.rs/).
 - `rkyv` - serialization with [rkyv](https://rkyv.org).
 
-If you want to do high performance computation and more linear algebra, then choose `O3` feature.
+If you want to do high performance computation and more linear algebra, then choose one of the `O3-*` backend features.
 If you don't want to depend C/C++ or Fortran libraries, then choose `default` feature.
 If you want to draw plot with some great templates, then choose `plot` feature.
 
@@ -150,91 +178,20 @@ fn main() {
 
 Peroxide can do many things. 
 
-- Linear Algebra
-  - Effective Matrix structure
-  - Transpose, Determinant, Diagonal
-  - LU Decomposition, Inverse matrix, Block partitioning
-  - QR Decomposition (`O3` feature)
-  - Singular Value Decomposition (SVD) (`O3` feature)
-  - Cholesky Decomposition (`O3` feature)
-  - Reduced Row Echelon form
-  - Column, Row operations
-  - Eigenvalue, Eigenvector
-- Functional Programming
-  - Easier functional programming with `Vec<f64>`
-  - For matrix, there are three maps
-    - `fmap` : map for all elements
-    - `col_map` : map for column vectors
-    - `row_map` : map for row vectors
-- Automatic Differentiation
-  - Const-generic `Jet<N>` type for arbitrary-order forward AD
-  - Type aliases: `Dual` (1st order), `HyperDual` (2nd order)
-  - Normalized Taylor coefficients (no binomial overhead)
-  - `#[ad_function]` proc macro for automatic gradient/hessian generation
-  - Exact Jacobian via `jacobian()` function
-  - `Real` trait to constrain for `f64` and `Jet<N>`
+- Linear Algebra: effective `Matrix` structure, LU / QR / SVD / Cholesky decompositions (`O3` feature for the last three), determinant, inverse, block partitioning, reduced row echelon form, eigenvalue & eigenvector
+- Functional Programming: easier functional programming with `Vec<f64>`; matrix maps (`fmap`, `col_map`, `row_map`)
+- Automatic Differentiation: const-generic `Jet<N>` for arbitrary-order forward AD (`Dual`, `HyperDual` aliases), `#[ad_function]` proc macro, exact Jacobian via `jacobian()`, `Real` trait over `f64` and `Jet<N>`
 - Numerical Analysis
-  - Lagrange interpolation
-  - Splines
-    - Cubic Spline
-    - Cubic Hermite Spline
-      - Estimate slope via Akima
-      - Estimate slope via Quadratic interpolation
-    - B-Spline
-  - Non-linear regression
-    - Gradient Descent
-    - Levenberg Marquardt
-  - Ordinary Differential Equation (trait-based since `v0.36.0`)
-    - Explicit: Ralston 3rd / Runge-Kutta 4th / Ralston 4th / Runge-Kutta 5th
-    - Embedded: Bogacki-Shampine 3(2) / Runge-Kutta-Fehlberg 5(4) / Dormand-Prince 5(4) / Tsitouras 5(4) / Runge-Kutta-Fehlberg 8(7)
-    - Implicit: Gauss-Legendre 4th order
-  - Numerical Integration
-    - Newton-Cotes Quadrature
-    - Gauss-Legendre Quadrature (up to 30 order)
-    - Gauss-Kronrod Quadrature, adaptive: G7K15 / G10K21 / G15K31 / G20K41 / G25K51 / G30K61
-    - Gauss-Kronrod Quadrature, relative tolerance: G7K15R / G10K21R / G15K31R / G20K41R / G25K51R / G30K61R
-  - Root Finding (trait-based since `v0.37.0`): Bisection / False Position / Secant / Newton / Broyden
-- Statistics
-  - More easy random with `rand` crate
-  - Ordered Statistics
-    - Median
-    - Quantile (Matched with R quantile)
-  - Probability Distributions
-    - Bernoulli
-    - Uniform
-    - Binomial
-    - Normal
-    - Gamma
-    - Beta
-    - Student's-t
-    - Weighted Uniform
-    - LogNormal
-  - RNG algorithms
-    - Acceptance Rejection
-    - Marsaglia Polar
-    - Ziggurat
-    - Wrapper for `rand-dist` crate
-    - Piecewise Rejection Sampling
-  - Confusion Matrix & Metrics
-- Special functions
-  - Wrapper for `puruspe` crate (pure rust)
-- Utils
-  - R-like macro & functions
-  - Matlab-like macro & functions
-  - Numpy-like macro & functions
-  - Julia-like macro & functions
-- Plotting
-  - With `pyo3` & `matplotlib`
-- DataFrame
-  - Support various types simultaneously
-  - Read & Write `csv` files (`csv` feature)
-  - Read & Write `netcdf` files (`nc` feature)
-  - Read & Write `parquet` files (`parquet` feature)
-  - Shape & info: `nrow`, `ncol`, `shape`, `dtypes`, `is_empty`, `contains`
-  - Row operations: `head`, `tail`, `slice`
-  - Column operations: `select`, `rename`, `column_names`, `select_dtypes`
-  - Series statistics: `sum`, `mean`, `var`, `sd`, `min`, `max`
-  - DataFrame statistics: `describe`, `sum`, `mean`
+  - Interpolation & splines: Lagrange interpolation, Cubic / Cubic Hermite (Akima, quadratic slope estimation) / B-Spline
+  - Non-linear regression: Gradient Descent, Levenberg-Marquardt
+  - ODE (trait-based since `v0.36.0`): explicit (Ralston 3rd & 4th, Runge-Kutta 4th & 5th), embedded (Bogacki-Shampine 3(2), Runge-Kutta-Fehlberg 5(4) & 8(7), Dormand-Prince 5(4), Tsitouras 5(4)), implicit (Gauss-Legendre 4th)
+  - Numerical integration: Newton-Cotes, Gauss-Legendre (up to 30th order), adaptive Gauss-Kronrod (G7K15 through G30K61, absolute & relative tolerance variants)
+  - Root finding (trait-based since `v0.37.0`): Bisection, False Position, Secant, Newton, Broyden
+- Statistics: probability distributions (Bernoulli, Uniform, Binomial, Normal, Gamma, Beta, Student's-t, LogNormal, Weighted Uniform), RNG algorithms (Acceptance-Rejection, Marsaglia Polar, Ziggurat, Piecewise Rejection Sampling), ordered statistics (median, R-compatible quantile), confusion matrix & metrics
+- Special functions: wrapper of the pure-Rust `puruspe` crate
+- Utils: R / MATLAB / NumPy / Julia style macros & functions
+- Plotting: matplotlib-based `Plot2D` via `pyo3` (`plot` feature)
+- DataFrame: mixed-type columns; CSV / NetCDF / Parquet I/O (`csv` / `nc` / `parquet` features); shape & info, row / column operations, series & frame statistics (`describe`, `mean`, ...)
 
 ### 6. Compatible with Mathematics
 
@@ -311,25 +268,29 @@ The three groups below depend on external libraries or runtimes; install the rel
 Those crates only provide function signatures, so the link backend that supplies the actual `dgemv_` / `dpotrf_` / ... symbols must be selected separately.
 The simplest path is to enable one of the convenience flags below; each pulls in [`blas-src`](https://crates.io/crates/blas-src) and [`lapack-src`](https://crates.io/crates/lapack-src) with the matching backend.
 
-| Convenience flag  | Backend            | Typical platform / use case             |
-| ----------------- | ------------------ | --------------------------------------- |
-| `O3-openblas`     | OpenBLAS           | Linux, Windows, macOS via Homebrew      |
-| `O3-accelerate`   | Apple Accelerate   | macOS (no extra system install)         |
-| `O3-mkl`          | Intel MKL          | Intel CPUs, vendor-tuned performance    |
-| `O3-netlib`       | Netlib reference   | Portability, lowest performance         |
+| Convenience flag     | Backend                       | Build-time requirements                          |
+| -------------------- | ----------------------------- | ------------------------------------------------ |
+| `O3-openblas`        | OpenBLAS, compiled from source | C + Fortran toolchain, `make`, network access    |
+| `O3-openblas-system` | System-installed OpenBLAS      | `pkg-config` + the OpenBLAS system package       |
+| `O3-accelerate`      | Apple Accelerate               | macOS only (no extra system install)             |
+| `O3-mkl`             | Intel MKL                      | Intel's redistributable (fetched automatically)  |
+| `O3-netlib`          | Netlib reference, compiled from source | `cmake` + Fortran toolchain (lowest performance) |
 
-If you need a backend not in the list above (for example BLIS or R's BLAS), enable the bare `O3` flag and add `blas-src` / `lapack-src` to your downstream binary's `Cargo.toml` with the appropriate features yourself.
+`O3-openblas` does **not** use a system-installed OpenBLAS: the [`openblas-src`](https://crates.io/crates/openblas-src) crate downloads the OpenBLAS source tarball during the cargo build and compiles it, so it needs `gcc`, `gfortran`, `make`, and network access, but no BLAS system package.
+The download happens over HTTPS through `openblas-src`'s default `rustls` TLS backend; if you depend on `openblas-src` directly with `default-features = false` (as some older guides suggest), you must re-enable one of its `rustls` / `native-tls` features yourself or the build will fail.
 
-System libraries still need to be present on the host for `O3-openblas` and `O3-netlib`; install them with:
+`O3-openblas-system` skips the source build and links the OpenBLAS already installed on the host, discovered via `pkg-config`:
 
 | Platform              | Install                                              |
 | --------------------- | ---------------------------------------------------- |
-| Debian / Ubuntu       | `sudo apt install libopenblas-dev liblapack-dev`     |
-| Fedora / RHEL         | `sudo dnf install openblas-devel lapack-devel`       |
-| Arch Linux            | `sudo pacman -S openblas lapack`                     |
-| macOS (Homebrew)      | `brew install openblas lapack`                       |
+| Debian / Ubuntu       | `sudo apt install libopenblas-dev`                   |
+| Fedora / RHEL         | `sudo dnf install openblas-devel`                    |
+| Arch Linux            | `sudo pacman -S openblas`                            |
+| macOS (Homebrew)      | `brew install openblas`                              |
 
-`O3-accelerate` and `O3-mkl` ship their own backend (Apple's framework and Intel's redistributable, respectively), so they need no further system packages.
+If you need a backend not in the list above (for example BLIS or R's BLAS), enable the bare `O3` flag and add `blas-src` / `lapack-src` to your downstream binary's `Cargo.toml` with the appropriate features yourself.
+
+> **Note:** `O3-accelerate` only builds on Apple targets. Enabling it on Linux or Windows fails while compiling `accelerate-src` with ``error: library kind `framework` is only supported on Apple targets``; pick `O3-openblas`, `O3-mkl`, or `O3-netlib` instead. For the same reason, exclude `O3-accelerate` (and `O3-mkl` / `O3-netlib` unless their toolchains are installed) when running tools like `cargo hack --each-feature` on Linux.
 
 ### `plot` / `pyo3`: Python 3 + matplotlib
 
@@ -377,33 +338,12 @@ cargo add peroxide --features "<FEATURES>"      # opt-in features
 | Goal                                              | Command                                                                   |
 | ------------------------------------------------- | ------------------------------------------------------------------------- |
 | Linear algebra on Linux / Windows                 | `cargo add peroxide --features O3-openblas`                               |
+| Linear algebra with system OpenBLAS               | `cargo add peroxide --features O3-openblas-system`                        |
 | Linear algebra on macOS                           | `cargo add peroxide --features O3-accelerate`                             |
 | Plotting via Python / matplotlib                  | `cargo add peroxide --features plot`                                      |
 | DataFrame + Parquet I/O                           | `cargo add peroxide --features parquet`                                   |
 | Full Linux scientific stack                       | `cargo add peroxide --features "O3-openblas plot nc csv parquet serde"`   |
 | Full macOS scientific stack                       | `cargo add peroxide --features "O3-accelerate plot nc csv parquet serde"` |
-
-### Hello, Peroxide
-
-```rust
-#[macro_use]
-extern crate peroxide;
-use peroxide::fuga::*;
-
-fn main() {
-    // R / MATLAB-style matrix literals
-    let a = ml_matrix("1 2; 3 4");
-    let b = c!(5, 6);
-
-    // matrix-vector product (BLAS-dispatched when an `O3-*` feature is on)
-    let c = &a * &b;
-
-    a.print();    // pretty-formatted matrix
-    c.print();    // [17, 39]
-    a.det().print();
-    a.inv().print();
-}
-```
 
 ### Available features
 
@@ -414,7 +354,8 @@ The remaining single-crate flags exist so advanced users can pull in just one op
 
 | Flag             | Requires                | Purpose                                                       |
 | ---------------- | ----------------------- | ------------------------------------------------------------- |
-| `O3-openblas`    | OpenBLAS                | BLAS / LAPACK accelerated linear algebra (Linux / Windows)    |
+| `O3-openblas`    | OpenBLAS (from source)  | BLAS / LAPACK accelerated linear algebra (Linux / Windows)    |
+| `O3-openblas-system` | OpenBLAS (system)   | Same, linking the system-installed OpenBLAS via pkg-config    |
 | `O3-accelerate`  | Apple Accelerate        | Same, using the Accelerate framework on macOS                 |
 | `O3-mkl`         | Intel MKL               | Same, using Intel MKL                                         |
 | `O3-netlib`      | Netlib                  | Same, using the reference Netlib BLAS                         |
@@ -427,6 +368,7 @@ The remaining single-crate flags exist so advanced users can pull in just one op
 | `json`           | (pure Rust)             | JSON I/O for `DataFrame`                                      |
 | `serde`          | (pure Rust)             | `serde` (de)serialization                                     |
 | `rkyv`           | (pure Rust)             | `rkyv` zero-copy (de)serialization                            |
+| `rand`           | (pure Rust)             | Random sampling stack: distributions, RNG wrappers, `rand()` constructors. **On by default**; disable with `default-features = false` to get the deterministic core (ODE, integration, splines, linear algebra) for sandboxed targets like wasm32 |
 
 <details>
 <summary><b>Advanced: single-crate flags</b></summary>
@@ -471,11 +413,29 @@ Hey there!
 If you're using Peroxide in your research or project, you're not required to cite us.
 But if you do, we'd be really grateful! 😊
 
-To make citing Peroxide easy, we've created a DOI through Zenodo. Just click on this badge:
+Peroxide is described in a paper published in the [Journal of Open Source Software](https://doi.org/10.21105/joss.10366):
+
+[![JOSS](https://joss.theoj.org/papers/10.21105/joss.10366/status.svg)](https://doi.org/10.21105/joss.10366)
+
+```bibtex
+@article{Kim2026,
+  author    = {Kim, Tae-Geun and Comitini, Giorgio and Grage, Jonas and Joens, Benjamin and Schreiber, Marc and Sen, Soumya and Senthamarai, Russell R P and S\"{o}rng\r{a}rd, Johanna},
+  title     = {Peroxide: A Batteries-Included Numerical Computing Library for {R}ust},
+  journal   = {Journal of Open Source Software},
+  publisher = {The Open Journal},
+  volume    = {11},
+  number    = {124},
+  pages     = {10366},
+  year      = {2026},
+  doi       = {10.21105/joss.10366},
+  url       = {https://doi.org/10.21105/joss.10366}
+}
+```
+
+To cite one specific release rather than the paper, use the Zenodo archive:
 
 [![DOI](https://zenodo.org/badge/130400565.svg)](https://zenodo.org/doi/10.5281/zenodo.10815823)
 
-This will take you to the Zenodo page for Peroxide.
-At the bottom, you'll find the citation information in various formats like BibTeX, RIS, and APA.
+That badge resolves to the newest deposit, and each release page carries citation information in BibTeX, RIS, and APA.
 
 So, if you want to acknowledge the work we've put into Peroxide, citing us would be a great way to do it! Thanks for considering it, we appreciate your support! 👍

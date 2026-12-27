@@ -552,6 +552,7 @@ pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
 /// use peroxide::fuga::*;
 ///
 /// fn main() {
+///     # #[cfg(feature = "rand")] {
 ///     let a: Matrix = c!(1,2,3,4,5).into();
 ///     let noise: Matrix = Normal(0,1).sample(5).into();
 ///     let b: Matrix = &a + &noise;
@@ -560,12 +561,16 @@ pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
 ///     //        c[0]
 ///     // r[0] 0.7219
 ///     // r[1] 0.8058
+///     # }
 /// }
 /// ```
 pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
-    let mut ones = vec![1f64; input.row * input.col];
-    ones.extend(&input.data);
-    let x = matrix(ones, input.row, input.col + 1, input.shape);
+    // Design matrix: a column of ones, then the columns of the input
+    let mut data = vec![1f64; input.row];
+    for i in 0..input.col {
+        data.extend(input.col(i));
+    }
+    let x = matrix(data, input.row, input.col + 1, Col);
     &x.pseudo_inv() * target
 }
 

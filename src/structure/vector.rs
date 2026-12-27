@@ -798,6 +798,71 @@ impl Vector for Vec<f64> {
     }
 }
 
+#[cfg(not(feature = "O3"))]
+#[inline]
+fn sum_sq_f64_unrolled(xs: &[f64]) -> f64 {
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let mut s4 = 0.0f64;
+    let mut s5 = 0.0f64;
+    let mut s6 = 0.0f64;
+    let mut s7 = 0.0f64;
+    let chunks = xs.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        s0 += c[0] * c[0];
+        s1 += c[1] * c[1];
+        s2 += c[2] * c[2];
+        s3 += c[3] * c[3];
+        s4 += c[4] * c[4];
+        s5 += c[5] * c[5];
+        s6 += c[6] * c[6];
+        s7 += c[7] * c[7];
+    }
+    let mut tail = 0.0f64;
+    for &x in rem {
+        tail += x * x;
+    }
+    (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) + tail
+}
+
+#[cfg(not(feature = "O3"))]
+#[inline]
+fn dot_f64_unrolled(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len().min(ys.len());
+    let xs = &xs[..n];
+    let ys = &ys[..n];
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let mut s4 = 0.0f64;
+    let mut s5 = 0.0f64;
+    let mut s6 = 0.0f64;
+    let mut s7 = 0.0f64;
+    let xc = xs.chunks_exact(8);
+    let yc = ys.chunks_exact(8);
+    let xr = xc.remainder();
+    let yr = yc.remainder();
+    for (a, b) in xc.zip(yc) {
+        s0 += a[0] * b[0];
+        s1 += a[1] * b[1];
+        s2 += a[2] * b[2];
+        s3 += a[3] * b[3];
+        s4 += a[4] * b[4];
+        s5 += a[5] * b[5];
+        s6 += a[6] * b[6];
+        s7 += a[7] * b[7];
+    }
+    let mut tail = 0.0f64;
+    for (&a, &b) in xr.iter().zip(yr.iter()) {
+        tail += a * b;
+    }
+    (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) + tail
+}
+
 impl Normed for Vec<f64> {
     type UnsignedScalar = f64;
     fn norm(&self, kind: Norm) -> f64 {
@@ -815,7 +880,7 @@ impl Normed for Vec<f64> {
                 }
                 #[cfg(not(feature = "O3"))]
                 {
-                    self.iter().map(|x| x.powi(2)).sum::<f64>().sqrt()
+                    sum_sq_f64_unrolled(self).sqrt()
                 }
             }
             Norm::Lp(p) => {
@@ -890,7 +955,8 @@ impl InnerProduct for Vec<f64> {
     fn dot(&self, rhs: &Self) -> f64 {
         #[cfg(feature = "O3")]
         {
-            let n_i32 = self.len() as i32;
+            // Truncate to the shorter vector, as `zip` does without `O3`
+            let n_i32 = min(self.len(), rhs.len()) as i32;
             let res: f64;
             unsafe {
                 res = ddot(n_i32, self, 1, rhs, 1);
@@ -899,9 +965,7 @@ impl InnerProduct for Vec<f64> {
         }
         #[cfg(not(feature = "O3"))]
         {
-            self.iter()
-                .zip(rhs.iter())
-                .fold(0f64, |x, (y1, y2)| x + y1 * y2)
+            dot_f64_unrolled(self, rhs)
         }
     }
 }
@@ -911,7 +975,8 @@ impl ParallelInnerProduct for Vec<f64> {
     fn par_dot(&self, rhs: &Self) -> f64 {
         #[cfg(feature = "O3")]
         {
-            let n_i32 = self.len() as i32;
+            // Truncate to the shorter vector, as `zip` does without `O3`
+            let n_i32 = min(self.len(), rhs.len()) as i32;
             let res: f64;
             unsafe {
                 res = ddot(n_i32, self, 1, rhs, 1);
@@ -1158,4 +1223,32 @@ pub fn blas_daxpy_return(a: f64, x: &[f64], y: &[f64]) -> Vec<f64> {
         daxpy(n, a, x, 1, &mut result, 1);
     }
     result
+}
+
+#[cfg(all(test, not(feature = "O3")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vec_dot_and_l2_norm_boundary_lengths() {
+        for &len in &[0usize, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257] {
+            let a: Vec<f64> = (0..len).map(|i| ((i as f64) * 0.13 + 0.5).sin()).collect();
+            let b: Vec<f64> = (0..len).map(|i| ((i as f64) * 0.29 - 0.3).cos()).collect();
+            let expected_dot: f64 = a.iter().zip(b.iter()).fold(0.0, |acc, (x, y)| acc + x * y);
+            let expected_l2: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+            assert!((a.dot(&b) - expected_dot).abs() <= 1e-12 * (expected_dot.abs() + 1.0));
+            assert!((a.norm(Norm::L2) - expected_l2).abs() <= 1e-12 * (expected_l2 + 1.0));
+        }
+
+        // Unequal lengths follow zip semantics (truncated to shorter slice)
+        let short = vec![1.0, 2.0, 3.0];
+        let long = vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
+        assert_eq!(short.dot(&long), 32.0);
+        assert_eq!(long.dot(&short), 32.0);
+
+        // NaN propagation
+        let with_nan = vec![1.0, 2.0, f64::NAN, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        assert!(with_nan.norm(Norm::L2).is_nan());
+        assert!(with_nan.dot(&long).is_nan());
+    }
 }

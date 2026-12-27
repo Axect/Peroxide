@@ -1,3 +1,139 @@
+# Release 0.43.2 (2026-12-27)
+
+This release fixes several memory-safety problems that could be reached from safe code, along with wrong results in `lm`, `RALS4` and some distributions. Upgrading is recommended for all users.
+
+## Behavior changes
+
+No public function signature changed, but check these points when upgrading:
+
+- `gemm` / `gemv` / `gevm` and `cgemm` / `cgemv` / `complex_gevm` now panic if the dimensions do not match exactly. This includes an output larger than needed, which happened to work before.
+- Deserializing a `Matrix` whose data length is not `row * col` now returns an error. The serialized format is unchanged.
+- `pyo3` is updated from 0.27 to 0.29. If you use the `plot` or `pyo3` feature and also depend on `pyo3` directly, update that dependency to 0.29 as well, since only one version can be linked into a program.
+
+## Soundness fixes
+
+- Close out-of-bounds accesses reachable from safe code ([#130](https://github.com/Axect/Peroxide/issues/130), [#135](https://github.com/Axect/Peroxide/pull/135)) (Thanks to [@lwz23](https://github.com/lwz23))
+  - `matrix` / `cmatrix` reject dimensions whose product overflows. In release builds, the wrapped product could pass the length check.
+  - `gemm` / `gemv` / `gevm` and their complex versions check dimensions. A mismatch could read or write out of bounds, even in the default build.
+  - With `O3`, `Vec::dot` / `par_dot` use the shorter length, as they do without `O3`. They used to read past the end of a shorter right-hand side and return a wrong value.
+  - With `O3`, `Matrix::apply` and `DGEQRF::get_Q` check the length of their inputs.
+  - `Matrix` / `ComplexMatrix` raw pointers cover the whole buffer, and pivoting no longer creates aliasing mutable references.
+- Check the pivot indices and the right-hand side in `lapack_dgetri` / `lapack_dgetrs` ([#136](https://github.com/Axect/Peroxide/pull/136))
+- Validate dimensions when a `Matrix` is deserialized with `serde` or `rkyv` ([#136](https://github.com/Axect/Peroxide/pull/136))
+
+## Bug fixes
+
+- Fix two coefficients in `RALS4`, which reduced the method to first order ([#132](https://github.com/Axect/Peroxide/pull/132)) (Thanks to [@Nezhinskiy](https://github.com/Nezhinskiy))
+- Fix the design matrix in `lm`, which panicked for inputs with two or more columns and gave wrong coefficients for row-major inputs ([#131](https://github.com/Axect/Peroxide/pull/131)) (Thanks to [@Lelevinson](https://github.com/Lelevinson))
+- Fix domain handling in `dist` and integer combinatorics in `ops` ([#112](https://github.com/Axect/Peroxide/pull/112)) (Thanks to [@binggao1230](https://github.com/binggao1230))
+  - `StudentT` `cdf` was wrong for all negative inputs.
+  - `Binomial` `pdf` overflowed from about `n = 30` and never returned for `x > n` in release builds. `cdf` panicked at `k = n` and outside the support.
+  - `Bernoulli` `pdf` returned `1 - p` for any input other than 0 and 1.
+  - `C` and `P` return 0 for `r > n`, and panic on overflow instead of wrapping silently.
+- Fix `row_mut_map`, which skipped rows of tall matrices and panicked on wide ones, and the bounds check of `row_ptr` ([#135](https://github.com/Axect/Peroxide/pull/135))
+- Fix plot styles leaking from one `savefig` call into the next ([#69](https://github.com/Axect/Peroxide/issues/69), [#129](https://github.com/Axect/Peroxide/pull/129))
+- Fix the build with `O3` and `complex` enabled together ([#136](https://github.com/Axect/Peroxide/pull/136))
+
+## New features
+
+- Add the matrix-variate distribution `MatDist::Wishart(df, scale)` with sampling, `pdf`, `ln_pdf` and `Statistics` ([#106](https://github.com/Axect/Peroxide/pull/106)) (Thanks to [@jzeuzs](https://github.com/jzeuzs))
+- Implement `Printable` for `Vec<Matrix>` ([#106](https://github.com/Axect/Peroxide/pull/106))
+
+## Dependencies
+
+- Update `pyo3` to 0.29, which fixes [GHSA-chgr-c6px-7xpp](https://github.com/advisories/GHSA-chgr-c6px-7xpp) and [GHSA-36hh-v3qg-5jq4](https://github.com/advisories/GHSA-36hh-v3qg-5jq4) ([#137](https://github.com/Axect/Peroxide/pull/137))
+
+## CI / Lint
+
+- Test `O3` together with `complex` and `parallel` ([#136](https://github.com/Axect/Peroxide/pull/136))
+- Pin Python to 3.14 in the plot job ([#128](https://github.com/Axect/Peroxide/pull/128))
+
+# Release 0.43.1 (2026-08-02)
+
+## Bug fixes
+
+- Improve numerical stability and domain coverage of `gamma_approx` and `ln_gamma_approx` ([#105](https://github.com/Axect/Peroxide/pull/105)) (Thanks to [@jzeuzs](https://github.com/jzeuzs))
+  - `ln_gamma_approx` now applies Euler's reflection formula for `z < 0.5`, which previously only `gamma_approx` did.
+  - Poles are handled explicitly: `gamma_approx` returns `NaN` at negative integers and `ln_gamma_approx` returns `+inf` at non-positive integers.
+  - The positive-integer fast path accumulates in `f64` instead of the integer `factorial` helper, and saturates to `+inf` above `z = 171`.
+  - Adds 171 lines of tests covering poles, reflection, integer arguments and large-magnitude inputs.
+- Make `ln_gamma` exact at small integers and `gamma(-0.0)` negative infinity ([#113](https://github.com/Axect/Peroxide/pull/113))
+  - Integer arguments up to 23 route through the exact factorial path, so `ln_gamma_approx(1.0)` and `ln_gamma_approx(2.0)` return exactly `0` instead of about `-1e-11`. This matters for callers that subtract two log-gammas of equal argument.
+  - `gamma_approx(-0.0)` returns `-inf` while `gamma_approx(0.0)` returns `+inf`, matching C99 `tgamma` and SciPy.
+
+## JOSS review (#10366) cycle
+
+### Metadata
+- Add Russell R P Senthamarai to `CITATION.cff` and the manuscript author list. The manuscript and `CITATION.cff` now list the same eight named authors in the same order with matching ORCIDs.
+- Use a single SPDX identifier for the `CITATION.cff` `license` field. `MIT OR Apache-2.0` is an SPDX expression, which the Citation File Format 1.2.0 schema does not accept. Zenodo validates the file with cffconvert during GitHub release archiving, so the v0.42.0 and v0.43.0 archives failed and never received a DOI. The array form is valid per the CFF spec but Zenodo has rejected it since the InvenioRDM migration ([zenodo/zenodo#2515](https://github.com/zenodo/zenodo/issues/2515)). The crate stays dual-licensed under MIT or Apache-2.0 through `Cargo.toml` and the two `LICENSE-*` files.
+
+### Documentation
+- Apply editorial wording fixes to the manuscript ([#114](https://github.com/Axect/Peroxide/pull/114)) (Thanks to [@jbytecode](https://github.com/jbytecode))
+
+# Release 0.43.0 (2026-07-11)
+
+## Breaking changes
+
+- Make the `rand` / `rand_distr` sampling stack optional behind the default-on `rand` feature ([#88](https://github.com/Axect/Peroxide/issues/88), [#104](https://github.com/Axect/Peroxide/pull/104))
+  - Existing default-feature users are unchanged.
+  - `default-features = false` now provides a deterministic core without RNG dependencies; sampling APIs require the `rand` feature.
+  - This is a breaking change for users who already disabled default features and relied on sampling APIs.
+
+## New features
+
+- Add the `Dirichlet(α)` probability distribution ([#95](https://github.com/Axect/Peroxide/pull/95))
+- Add `O3-openblas-system` for linking a system-installed OpenBLAS through `pkg-config` ([#98](https://github.com/Axect/Peroxide/issues/98), [#107](https://github.com/Axect/Peroxide/pull/107))
+
+## Documentation
+
+- Clarify BLAS/LAPACK backend selection, OpenBLAS source versus system builds, TLS prerequisites, and HDF5 constraints ([#98](https://github.com/Axect/Peroxide/issues/98))
+- Remove the stale `Peroxide_BLAS` setup link from the main README; the archived repository is retained for historical reference
+- Replace the hand-maintained source-layout table with module-level docs.rs pointers and improve module descriptions ([#99](https://github.com/Axect/Peroxide/issues/99), [#108](https://github.com/Axect/Peroxide/pull/108))
+
+## CI / Lint
+
+- Add cargo-hack coverage for individual features and pairwise pure-Rust feature combinations ([#98](https://github.com/Axect/Peroxide/issues/98))
+- Add dedicated CI coverage for system/source OpenBLAS, no-rand `wasm32`, plotting, formatting, and clippy
+
+# Release 0.42.0 (2026-07-06)
+
+## Breaking changes
+
+- Encapsulate `Matrix` / `ComplexMatrix` fields to fix a soundness hole ([#101](https://github.com/Axect/Peroxide/issues/101), [2874984](https://github.com/Axect/Peroxide/commit/2874984))
+  - Safe code could set `row` / `col` / `data` directly and reach heap out-of-bounds reads and writes through the internal raw-pointer and BLAS paths
+  - Fields are now private and the `matrix()` / `cmatrix()` constructors assert `data.len() == row * col`
+  - Migration guide:
+    - `m.row` -> `m.nrow()`
+    - `m.col` -> `m.ncol()`
+    - `m.shape` -> `m.layout()`
+    - `m.data` -> `m.as_slice()` / `m.as_mut_slice()` / `m.into_vec()`
+    - `Matrix { data, row, col, shape }` literal -> `matrix(data, row, col, shape)`
+  - Known follow-up: `serde` / `rkyv` deserialization can still bypass the constructor validation; tracked separately
+
+## Bug fixes
+
+- Fix even-order adaptive Gauss-Kronrod rules (`G10K21` / `G20K41` / `G30K61` and their `R` variants) never early-exiting ([#93](https://github.com/Axect/Peroxide/issues/93), [febd4e2](https://github.com/Axect/Peroxide/commit/febd4e2))
+  - The Gauss-sum reconstruction assumed the odd-order node layout, so even-order rules produced a corrupted error estimate and always subdivided to `max_iter`, even for constant integrands
+  - Integrating a cubic over `[0, 1]` with `G10K21(1e-8, 20)` drops from about 87 ms to about 70 ns
+
+## New features
+
+- `MatrixTrait::shape()` returning `(usize, usize)` ([#86](https://github.com/Axect/Peroxide/issues/86), [#103](https://github.com/Axect/Peroxide/pull/103) by [@ferxades12](https://github.com/ferxades12))
+- `Matrix::trace()` and `ComplexMatrix::trace()` ([#87](https://github.com/Axect/Peroxide/issues/87), [523185d](https://github.com/Axect/Peroxide/commit/523185d))
+- `ComplexMatrix::h()`: Hermitian conjugate (conjugate transpose) ([#87](https://github.com/Axect/Peroxide/issues/87))
+- `ComplexMatrix::real()` / `imag()`: extract the real or imaginary part as a real `Matrix` ([#87](https://github.com/Axect/Peroxide/issues/87))
+- New accessors on both matrix types: `nrow()`, `ncol()`, `layout()`, `into_vec()` ([#101](https://github.com/Axect/Peroxide/issues/101))
+
+## CI / Lint
+
+- Add cargo-hack feature-combinations job: every feature builds alone, plus the pairwise powerset of the pure-Rust features ([#98](https://github.com/Axect/Peroxide/issues/98), [fcfd012](https://github.com/Axect/Peroxide/commit/fcfd012))
+- Add a blocking `cargo fmt --all --check` job and format the files added after [#96](https://github.com/Axect/Peroxide/pull/96) ([bd36784](https://github.com/Axect/Peroxide/commit/bd36784), [ec37e61](https://github.com/Axect/Peroxide/commit/ec37e61))
+
+## Documentation
+
+- Promote the Quickstart to the top of `README.md`, condense the feature inventory, and trim the `CONTRIBUTING.md` source layout to a directory-level table ([#99](https://github.com/Axect/Peroxide/issues/99), [72a9e56](https://github.com/Axect/Peroxide/commit/72a9e56))
+- Document that `O3-accelerate` only builds on Apple targets, with cargo-hack exclusion guidance ([#98](https://github.com/Axect/Peroxide/issues/98), [6d99f2f](https://github.com/Axect/Peroxide/commit/6d99f2f))
+
 # Release 0.41.2 (2026-05-16)
 
 ## Packaging

@@ -1,5 +1,6 @@
 //! Easy to print any structures
 
+#[cfg(feature = "rand")]
 use crate::statistics::dist::*;
 use crate::statistics::stat::ConfusionMatrix;
 #[allow(unused_imports)]
@@ -10,8 +11,11 @@ use crate::structure::{
     multinomial::Multinomial,
     polynomial::Polynomial,
 };
+#[cfg(feature = "rand")]
 use rand_distr::uniform::SampleUniform;
-use std::fmt::{Debug, LowerExp, UpperExp};
+#[cfg(feature = "rand")]
+use std::fmt::Debug;
+use std::fmt::{LowerExp, UpperExp};
 
 pub trait Printable {
     fn print(&self);
@@ -322,6 +326,40 @@ impl Printable for Matrix {
     }
 }
 
+impl Printable for Vec<Matrix> {
+    fn print(&self) {
+        if self.is_empty() {
+            println!("[]");
+            return;
+        }
+
+        println!("[");
+
+        for i in 0..self.len() {
+            let mat_str = self[i].to_string();
+            let indented = mat_str
+                .lines()
+                .map(|line| format!("  {}", line))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            if i != self.len() - 1 {
+                println!("{},\n", indented);
+            } else {
+                println!("{}", indented);
+            }
+        }
+
+        println!("]");
+    }
+}
+
+impl Printable for &Vec<Matrix> {
+    fn print(&self) {
+        (*self).print();
+    }
+}
+
 impl Printable for Polynomial {
     fn print(&self) {
         println!("{}", self);
@@ -355,13 +393,29 @@ impl Printable for Multinomial {
 //    }
 //}
 
+#[cfg(feature = "rand")]
 impl<T: Debug + PartialOrd + SampleUniform + Copy + Into<f64>> Printable for OPDist<T> {
     fn print(&self) {
         println!("{:?}", self);
     }
 }
 
+#[cfg(feature = "rand")]
 impl<T: Debug + PartialOrd + SampleUniform + Copy + Into<f64>> Printable for TPDist<T> {
+    fn print(&self) {
+        println!("{:?}", self);
+    }
+}
+
+#[cfg(feature = "rand")]
+impl<T: Debug + PartialOrd + SampleUniform + Copy + Into<f64>> Printable for MVDist<T> {
+    fn print(&self) {
+        println!("{:?}", self);
+    }
+}
+
+#[cfg(feature = "rand")]
+impl Printable for MatDist {
     fn print(&self) {
         println!("{:?}", self);
     }
