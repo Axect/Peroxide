@@ -39,6 +39,21 @@ Peroxide follows the [Gitflow workflow]. A few practical rules:
    ```
    The continuous integration on `push` / `pull_request` runs the default, `O3-openblas`, pure-Rust, and `plot` feature jobs, so keeping these green locally avoids round-trips.
 
+## AI-assisted contributions
+
+You may use AI tools, and we judge the result by the same standards as any other contribution.
+Reviewing takes maintainers' time, so please follow these rules for both issues and pull requests:
+
+1. **Say so.** If AI wrote a substantial part of the code or text, mention it in the description. Simple autocompletion does not count.
+2. **Understand what you submit.** Read the whole change yourself, and be ready to explain it and answer review questions in your own words.
+3. **Make it easy to check.**
+   - Bug fix: add a test that fails without the fix.
+   - Performance change: include benchmark results against `dev`, with the input sizes, CPU, `rustc` version and compiler flags.
+   - Bug report: include a reproducer that you have run yourself.
+4. **Report only what you ran.** Do not list tests or measurements that were not actually run.
+
+We may close contributions that do not follow these rules without a detailed review.
+
 ## Source layout
 
 The directories under `src/` map one-to-one to the public modules, so the module index in the [API docs](https://docs.rs/peroxide) doubles as the source map; start from a module's documentation and its `mod.rs`.
