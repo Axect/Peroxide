@@ -98,6 +98,91 @@ fn get_q_rejects_short_tau() {
     .get_Q();
 }
 
+#[cfg(feature = "O3")]
+mod lapack {
+    use super::*;
+    use peroxide::structure::matrix::{lapack_dgetrf, lapack_dgetri, lapack_dgetrs, DGETRF};
+
+    fn factorized() -> DGETRF {
+        lapack_dgetrf(&matrix(vec![1, 2, 3, 4], 2, 2, Row)).unwrap()
+    }
+
+    #[test]
+    #[should_panic(expected = "lapack_dgetrs")]
+    fn dgetrs_rejects_short_rhs() {
+        lapack_dgetrs(&factorized(), &matrix(vec![1f64], 1, 1, Col));
+    }
+
+    #[test]
+    #[should_panic(expected = "ipiv")]
+    fn dgetri_rejects_short_ipiv() {
+        let mut lu = factorized();
+        lu.ipiv.truncate(1);
+        lapack_dgetri(&lu);
+    }
+
+    #[test]
+    #[should_panic(expected = "ipiv")]
+    fn dgetrs_rejects_out_of_range_ipiv() {
+        let mut lu = factorized();
+        lu.ipiv[0] = 1000;
+        lapack_dgetrs(&lu, &matrix(vec![1, 2], 2, 1, Col));
+    }
+
+    #[test]
+    fn valid_factorization_still_works() {
+        let a = matrix(vec![1, 2, 3, 4], 2, 2, Row);
+        let id = &a * &lapack_dgetri(&factorized()).unwrap();
+        let x = lapack_dgetrs(&factorized(), &matrix(vec![5, 11], 2, 1, Row)).unwrap();
+        for (got, want) in [
+            (id[(0, 0)], 1f64),
+            (id[(0, 1)], 0f64),
+            (id[(1, 0)], 0f64),
+            (id[(1, 1)], 1f64),
+            (x[(0, 0)], 1f64),
+            (x[(1, 0)], 2f64),
+        ] {
+            assert!((got - want).abs() < 1e-12);
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_checks_dimensions() {
+    let a = matrix(vec![1, 2, 3, 4, 5, 6], 2, 3, Row);
+    let json = serde_json::to_string(&a).unwrap();
+    assert_eq!(
+        json,
+        r#"{"data":[1.0,2.0,3.0,4.0,5.0,6.0],"row":2,"col":3,"shape":"Row"}"#
+    );
+    assert_eq!(serde_json::from_str::<Matrix>(&json).unwrap(), a);
+
+    let too_wide = json.replace(r#""col":3"#, r#""col":1000"#);
+    assert!(serde_json::from_str::<Matrix>(&too_wide).is_err());
+    let wrapping = r#"{"data":[1.0,2.0],"row":2,"col":9223372036854775809,"shape":"Row"}"#;
+    assert!(serde_json::from_str::<Matrix>(wrapping).is_err());
+}
+
+#[cfg(feature = "rkyv")]
+#[test]
+fn rkyv_checks_dimensions() {
+    use rkyv::rancor::Error;
+
+    let a = matrix(vec![0f64; 6], 2, 3, Row);
+    let mut bytes = rkyv::to_bytes::<Error>(&a).unwrap();
+    assert_eq!(rkyv::from_bytes::<Matrix, Error>(&bytes).unwrap(), a);
+
+    // `col` is the only little-endian u32 equal to 3 in the archive
+    let col: Vec<usize> = (0..bytes.len())
+        .step_by(4)
+        .filter(|&i| bytes[i..i + 4] == 3u32.to_le_bytes())
+        .collect();
+    assert_eq!(col.len(), 1);
+    bytes[col[0]..col[0] + 4].copy_from_slice(&1000u32.to_le_bytes());
+    assert!(rkyv::from_bytes::<Matrix, Error>(&bytes).is_err());
+}
+
 #[test]
 fn row_mut_map_visits_every_row() {
     for shape in [Row, Col] {
