@@ -5088,12 +5088,15 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
     }
 }
 
+/// The SVD scales its input to 1, so anything below this is negligible. Reflections and rotations
+/// built from such values would lose their orthogonality to underflow.
+const SVD_NEGLIGIBLE: f64 = f64::MIN_POSITIVE / f64::EPSILON;
+
 /// Returns beta, tau and overwrites x with v such that (I - tau·v·v^t)·x = [beta 0 ... 0]
 fn householder(x: &mut [f64]) -> (f64, f64) {
     let alpha = x[0];
     let scale = x.iter().fold(0f64, |acc, t| acc.max(t.abs()));
-    // The SVD scales its input to 1, so anything this small is negligible
-    let is_reduced = scale < f64::MIN_POSITIVE / f64::EPSILON || x[1..].iter().all(|&t| t == 0f64);
+    let is_reduced = scale < SVD_NEGLIGIBLE || x[1..].iter().all(|&t| t == 0f64);
     if is_reduced {
         x[0] = 1f64;
         return (alpha, 0f64);
@@ -5122,11 +5125,11 @@ fn axpy(a: f64, x: &[f64], y: &mut [f64]) {
     }
 }
 
-/// Returns c, s, r such that [c s; -s c]·[a b] = [r 0]
+/// Returns c, s, r such that [c s; -s c]·[a b] = [r 0], up to `SVD_NEGLIGIBLE`
 fn givens(a: f64, b: f64) -> (f64, f64, f64) {
     let r = a.hypot(b);
-    if r == 0f64 {
-        (1f64, 0f64, 0f64)
+    if r < SVD_NEGLIGIBLE {
+        (1f64, 0f64, a)
     } else {
         (a / r, b / r, r)
     }

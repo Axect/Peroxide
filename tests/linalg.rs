@@ -115,6 +115,32 @@ fn test_svd_extreme_scales() {
     ));
 }
 
+#[test]
+fn test_svd_graded() {
+    // The smallest elements underflow, which must not break the orthogonality
+    let mut a = svd_sample(200, 200, Col);
+    for i in 0..200 {
+        for j in 0..200 {
+            a[(i, j)] *= 10f64.powi(-3 * (i + j) as i32);
+        }
+    }
+    check_svd(&a);
+}
+
+#[test]
+fn test_svd_sparse() {
+    // Zeros in many positions, so that the bidiagonal matrix splits and has zeros on the diagonal
+    for m in 1..13 {
+        for n in 1..13 {
+            for threshold in [0f64, 0.4, 0.8] {
+                let a = svd_sample(m, n, Col);
+                check_svd(&a.fmap(|x| if x < threshold { 0f64 } else { x }));
+                check_svd(&a.fmap(|x| if x < threshold { 0f64 } else { 1f64 }));
+            }
+        }
+    }
+}
+
 // LAPACK may return NaN instead
 #[cfg(not(feature = "O3"))]
 #[test]
