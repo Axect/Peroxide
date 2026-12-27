@@ -38,6 +38,8 @@ jobs:
         run: cargo build --verbose --features O3-openblas-system
       - name: Run tests (system OpenBLAS via pkg-config)
         run: cargo test --verbose --features O3-openblas-system
+      - name: Run tests (system OpenBLAS with complex and parallel)
+        run: cargo test --verbose --features "O3-openblas-system complex parallel"
 
   pure-rust:
     name: Pure-Rust feature set

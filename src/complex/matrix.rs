@@ -10,6 +10,8 @@ use num_complex::Complex;
 use num_traits::{One, Zero};
 use peroxide_num::{ExpLogOps, PowOps, TrigOps};
 
+#[cfg(feature = "O3")]
+use crate::traits::matrix::UPLO;
 use crate::{
     complex::C64,
     structure::matrix::{matrix, Matrix, Shape},
