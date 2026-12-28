@@ -254,6 +254,25 @@ impl GKIntegrable for f64 {
 ///     * `G20K41R`
 ///     * `G25K51R`
 ///     * `G30K61R`
+///
+/// # Infinite intervals
+///
+/// `a` and `b` can be `f64::INFINITY` or `f64::NEG_INFINITY` for the Gauss-Kronrod methods. The
+/// interval is then mapped to (0, 1] by `x = (1 - t) / t`, measured from the finite end or from 0.
+///
+/// A peak that is narrow or far from there can be missed, since the first evaluation points are
+/// spread over the entire interval. If you know where it is, split the interval at the peak.
+///
+/// ```
+/// use peroxide::fuga::*;
+/// use std::f64::consts::PI;
+///
+/// fn main() {
+///     let inf = f64::INFINITY;
+///     let s: f64 = integrate(|x: f64| (-x * x).exp(), (-inf, inf), G7K15R(1e-10, 20));
+///     assert!((s - PI.sqrt()).abs() < 1e-9);
+/// }
+/// ```
 pub fn integrate<F, Y>(f: F, (a, b): (f64, f64), method: Integral) -> Y
 where
     F: Fn(f64) -> Y + Copy,
@@ -263,6 +282,30 @@ where
         Integral::GaussLegendre(n) => gauss_legendre_quadrature(f, n, (a, b)),
         Integral::NewtonCotes(n) => newton_cotes_quadrature(f, n, (a, b)),
         method => gauss_kronrod_quadrature_optimized(f, (a, b), method),
+    }
+}
+
+/// Maps an integral over an infinite interval to `quad` over (0, 1)
+fn integrate_infinite<F, Y, Q>(f: F, (a, b): (f64, f64), quad: Q) -> Y
+where
+    F: Fn(f64) -> Y,
+    Y: GLKIntegrable,
+    Q: Fn(&dyn Fn(f64) -> Y) -> Y,
+{
+    if a == b {
+        return Y::ZERO;
+    }
+    if a > b {
+        return integrate_infinite(f, (b, a), quad) * -1f64;
+    }
+    // x = (1 - t) / t, dx = dt / t^2
+    let on_half_line = |g: &dyn Fn(f64) -> Y| quad(&|t: f64| g((1f64 - t) / t) * (1f64 / (t * t)));
+    if b.is_finite() {
+        on_half_line(&|x| f(b - x))
+    } else if a.is_finite() {
+        on_half_line(&|x| f(a + x))
+    } else {
+        on_half_line(&|x| f(x) + f(-x))
     }
 }
 
@@ -322,12 +365,19 @@ where
     S: Into<f64>,
     Y: GKIntegrable,
 {
+    let (a, b) = (a.into(), b.into());
+    if a.is_infinite() || b.is_infinite() {
+        return integrate_infinite(f, (a, b), |g| {
+            gauss_kronrod_quadrature(g, (0f64, 1f64), method)
+        });
+    }
+
     let (g, k) = method.get_gauss_kronrod_order();
     let tol = method.get_tol();
     let max_iter = method.get_max_iter();
     let mut I = Y::ZERO;
     let mut S: Vec<(f64, f64, f64, u32)> = vec![];
-    S.push((a.into(), b.into(), tol, max_iter));
+    S.push((a, b, tol, max_iter));
 
     while let Some((a, b, tol, max_iter)) = S.pop() {
         let G = gauss_legendre_quadrature(f, g as usize, (a, b));
@@ -382,6 +432,12 @@ where
     // Handle zero-width interval initially
     if a_f64 == b_f64 {
         return Y::ZERO;
+    }
+
+    if a_f64.is_infinite() || b_f64.is_infinite() {
+        return integrate_infinite(f, (a_f64, b_f64), |g| {
+            gauss_kronrod_quadrature_optimized(g, (0f64, 1f64), method)
+        });
     }
 
     // Push the initial interval onto the stack

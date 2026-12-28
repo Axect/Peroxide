@@ -163,3 +163,39 @@ fn test_endpoint_independence() {
     let right: f64 = integrate(f, (1.7, 3.0), m());
     assert_close(full, left + right);
 }
+
+#[test]
+fn test_infinite_intervals() {
+    let inf = f64::INFINITY;
+    type Case = (fn(f64) -> f64, (f64, f64), f64);
+    let cases: [Case; 7] = [
+        (|x| (-x * x).exp(), (-inf, inf), PI.sqrt()),
+        (|x| (-x).exp(), (0.0, inf), 1.0),
+        (|x| (-x).exp(), (3.0, inf), (-3f64).exp()),
+        (|x| x.exp(), (-inf, -1.0), (-1f64).exp()),
+        // Slowly decaying
+        (|x| 1.0 / (1.0 + x * x), (-inf, inf), PI),
+        (|x| 1.0 / (x * x), (2.0, inf), 0.5),
+        // Reversed
+        (|x| (-x).exp(), (inf, 0.0), -1.0),
+    ];
+    for (f, interval, expected) in cases {
+        for m in gk_methods(1e-10) {
+            assert_close(integrate(f, interval, m), expected);
+            assert_close(gauss_kronrod_quadrature(f, interval, m), expected);
+        }
+        assert_close(integrate(f, interval, G7K15(1e-12, 20)), expected);
+    }
+    assert_eq!(integrate(|x: f64| x, (inf, inf), G7K15(1e-8, 20)), 0.0);
+}
+
+#[cfg(feature = "complex")]
+#[test]
+fn test_infinite_interval_complex() {
+    // Fourier transform of a Gaussian
+    let f = |x: f64| C64::new(0.0, 2.0 * x).exp() * (-x * x).exp();
+    let interval = (f64::NEG_INFINITY, f64::INFINITY);
+    let r: C64 = integrate(f, interval, G15K31(1e-12, 20));
+    assert_close(r.re, PI.sqrt() / E);
+    assert_close(r.im, 0.0);
+}
