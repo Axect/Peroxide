@@ -1723,9 +1723,12 @@ pub(crate) fn max_abs_sum<T: Copy>(
             }
         }
     }
-    // Unlike `f64::max`, this keeps NaN
-    sums.into_iter()
-        .fold(0f64, |m, s| if s > m || s.is_nan() { s } else { m })
+    max_or_nan(sums.into_iter())
+}
+
+/// Maximum of non-negative numbers. Unlike `f64::max`, this keeps NaN.
+fn max_or_nan(xs: impl Iterator<Item = f64>) -> f64 {
+    xs.fold(0f64, |m, x| if x > m || x.is_nan() { x } else { m })
 }
 
 impl Normed for Matrix {
@@ -1770,7 +1773,7 @@ impl Normed for Matrix {
             Norm::LInf => max_abs_sum(&self.data, self.row, self.shape == Row, f64::abs),
             Norm::L2 => {
                 // Scaled, since the elements of A^T A can overflow or underflow
-                let scale = max_abs_sum(&self.data, self.data.len(), true, f64::abs);
+                let scale = max_or_nan(self.data.iter().map(|x| x.abs()));
                 if scale == 0f64 || !scale.is_finite() {
                     return scale;
                 }
@@ -4743,8 +4746,14 @@ impl DGETRF {
         u
     }
 
+    /// Reciprocal condition number in the L1 norm
+    ///
+    /// Returns `None` if the matrix is not square.
     pub fn get_cond(&self) -> Option<f64> {
         let A = &self.fact_mat;
+        if A.row != A.col {
+            return None;
+        }
         let lda = A.row as i32;
         let n = A.col as i32;
         // Norm of the original matrix. A = PLU, and P doesn't change the L1 norm.

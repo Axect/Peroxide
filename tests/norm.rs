@@ -98,4 +98,8 @@ fn reciprocal_condition_number() {
     for m in [a.clone(), a.change_shape()].iter() {
         close(lapack_dgetrf(m).unwrap().get_cond().unwrap(), rcond);
     }
+
+    for a in [ml_matrix("1 0;0 1;1 1"), ml_matrix("1 0 1;0 1 1")].iter() {
+        assert!(lapack_dgetrf(a).unwrap().get_cond().is_none());
+    }
 }
