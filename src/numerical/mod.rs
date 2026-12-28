@@ -6,6 +6,7 @@ pub mod interp;
 pub mod newton;
 pub mod ode;
 pub mod optimize;
+mod qags;
 pub mod root;
 pub mod spline;
 pub mod utils;

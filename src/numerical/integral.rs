@@ -1,3 +1,4 @@
+use crate::numerical::qags::qags;
 use crate::structure::polynomial::{lagrange_polynomial, Calculus, Polynomial};
 use crate::traits::fp::FPVector;
 use crate::util::non_macro::seq;
@@ -19,6 +20,10 @@ pub enum Integral {
     G20K41R(f64, u32),
     G25K51R(f64, u32),
     G30K61R(f64, u32),
+    /// Adaptive quadrature with extrapolation: absolute tolerance, maximum number of subintervals
+    QAGS(f64, u32),
+    /// Same as `QAGS`, but with a relative tolerance
+    QAGSR(f64, u32),
 }
 
 impl Integral {
@@ -44,6 +49,8 @@ impl Integral {
             Integral::G20K41R(tol, _) => *tol,
             Integral::G25K51R(tol, _) => *tol,
             Integral::G30K61R(tol, _) => *tol,
+            Integral::QAGS(tol, _) => *tol,
+            Integral::QAGSR(tol, _) => *tol,
             _ => panic!("This method does not have a tolerance."),
         }
     }
@@ -62,6 +69,8 @@ impl Integral {
             Integral::G20K41R(_, max_iter) => *max_iter,
             Integral::G25K51R(_, max_iter) => *max_iter,
             Integral::G30K61R(_, max_iter) => *max_iter,
+            Integral::QAGS(_, max_iter) => *max_iter,
+            Integral::QAGSR(_, max_iter) => *max_iter,
             _ => panic!("This method does not have a maximum number of iterations."),
         }
     }
@@ -80,6 +89,8 @@ impl Integral {
             Integral::G20K41R(_, _) => (20, 41),
             Integral::G25K51R(_, _) => (25, 51),
             Integral::G30K61R(_, _) => (30, 61),
+            Integral::QAGS(_, _) => (10, 21),
+            Integral::QAGSR(_, _) => (10, 21),
             _ => panic!("This method does not have a Gauss-Kronrod order."),
         }
     }
@@ -93,6 +104,7 @@ impl Integral {
                 | Integral::G20K41R(_, _)
                 | Integral::G25K51R(_, _)
                 | Integral::G30K61R(_, _)
+                | Integral::QAGSR(_, _)
         )
     }
 
@@ -110,6 +122,8 @@ impl Integral {
             Integral::G20K41R(_, max_iter) => Integral::G20K41R(tol, *max_iter),
             Integral::G25K51R(_, max_iter) => Integral::G25K51R(tol, *max_iter),
             Integral::G30K61R(_, max_iter) => Integral::G30K61R(tol, *max_iter),
+            Integral::QAGS(_, max_iter) => Integral::QAGS(tol, *max_iter),
+            Integral::QAGSR(_, max_iter) => Integral::QAGSR(tol, *max_iter),
             _ => panic!("This method does not have a tolerance."),
         }
     }
@@ -128,6 +142,8 @@ impl Integral {
             Integral::G20K41R(tol, _) => Integral::G20K41R(*tol, max_iter),
             Integral::G25K51R(tol, _) => Integral::G25K51R(*tol, max_iter),
             Integral::G30K61R(tol, _) => Integral::G30K61R(*tol, max_iter),
+            Integral::QAGS(tol, _) => Integral::QAGS(*tol, max_iter),
+            Integral::QAGSR(tol, _) => Integral::QAGSR(*tol, max_iter),
             _ => panic!("This method does not have a maximum number of iterations."),
         }
     }
@@ -255,6 +271,29 @@ impl GKIntegrable for f64 {
 ///     * `G20K41R`
 ///     * `G25K51R`
 ///     * `G30K61R`
+/// * Gauss-Kronrod Quadrature with extrapolation (QAGS of QUADPACK)
+///     * `QAGS(tol, max_subintervals)`
+///     * `QAGSR(rtol, max_subintervals)`
+///
+/// # Singularities
+///
+/// `QAGS` and `QAGSR` use extrapolation, which speeds up the convergence for many integrands that
+/// diverge at an end of the interval, or that decay slowly towards infinity. 50 to 200 is a good
+/// start for `max_subintervals`. If the tolerance isn't reached, the estimate that seems best is
+/// returned without a warning.
+///
+/// Split the interval at singularities inside of it. If `f` returns NaN or infinity at an evaluation
+/// point, so does `integrate`. These points are inside of the interval, but rounding can place them
+/// at an end if the interval is tiny compared to its distance from 0.
+///
+/// ```
+/// use peroxide::fuga::*;
+///
+/// fn main() {
+///     let s: f64 = integrate(|x: f64| x.ln() / x.sqrt(), (0f64, 1f64), QAGSR(1e-10, 100));
+///     assert!((s + 4f64).abs() < 1e-9);
+/// }
+/// ```
 ///
 /// # Infinite intervals
 ///
@@ -397,6 +436,9 @@ where
             gauss_kronrod_quadrature(g, (0f64, 1f64), method)
         });
     }
+    if let Integral::QAGS(tol, limit) | Integral::QAGSR(tol, limit) = method {
+        return qags(f, (a, b), tol, method.is_relative(), limit);
+    }
 
     let (g, k) = method.get_gauss_kronrod_order();
     let tol = method.get_tol();
@@ -452,7 +494,7 @@ where
     let is_relative = method.is_relative(); // Use relative tolerance?
 
     let mut I = Y::ZERO; // Accumulator for the integral result
-    let mut S: Vec<(f64, f64, f64, u32)> = Vec::with_capacity(max_iter as usize + 10); // Stack for subintervals: (a, b, tolerance, depth)
+    let mut S: Vec<(f64, f64, f64, u32)> = vec![]; // Stack for subintervals: (a, b, tolerance, depth)
 
     let a_f64 = a.into();
     let b_f64 = b.into();
@@ -466,6 +508,9 @@ where
         return integrate_infinite(f, (a_f64, b_f64), |g| {
             gauss_kronrod_quadrature_optimized(g, (0f64, 1f64), method)
         });
+    }
+    if let Integral::QAGS(tol, limit) | Integral::QAGSR(tol, limit) = method {
+        return qags(f, (a_f64, b_f64), tol, method.is_relative(), limit);
     }
 
     // Push the initial interval onto the stack
@@ -688,7 +733,7 @@ where
     s
 }
 
-fn gauss_legendre_table(n: usize) -> (&'static [f64], &'static [f64]) {
+pub(crate) fn gauss_legendre_table(n: usize) -> (&'static [f64], &'static [f64]) {
     let root: &'static [f64] = match n {
         2 => &LEGENDRE_ROOT_2[..],
         3 => &LEGENDRE_ROOT_3[..],
@@ -775,7 +820,7 @@ where
     s
 }
 
-fn kronrod_table(n: usize) -> (&'static [f64], &'static [f64]) {
+pub(crate) fn kronrod_table(n: usize) -> (&'static [f64], &'static [f64]) {
     let node: &'static [f64] = match n {
         15 => &KRONROD_NODES_15[..],
         21 => &KRONROD_NODES_21[..],
