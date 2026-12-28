@@ -203,6 +203,19 @@ fn test_infinite_interval_propagates_non_finite_values() {
 }
 
 #[test]
+fn test_values_close_to_overflow() {
+    for m in gk_methods(1e-10) {
+        let r = integrate(
+            |x: f64| 1e308 / (1.0 + x) / (1.0 + x),
+            (0.0, f64::INFINITY),
+            m,
+        );
+        assert_close(r / 1e308, 1.0);
+        assert_close(integrate(|_: f64| 1e308, (0.0, 1.0), m) / 1e308, 1.0);
+    }
+}
+
+#[test]
 #[should_panic(expected = "NaN")]
 fn test_infinite_interval_rejects_nan_bound() {
     integrate(

@@ -264,8 +264,8 @@ impl GKIntegrable for f64 {
 /// A peak that is narrow or far from there can be missed, since the first evaluation points are
 /// spread over the entire interval. If you know where it is, split the interval at the peak.
 ///
-/// * If `f` returns NaN or infinity anywhere, so does `integrate`. Note that factors can overflow far
-///   from the origin: use `(x - x * x).exp()` instead of `x.exp() * (-x * x).exp()`.
+/// * If `f` returns NaN or infinity at an evaluation point, so does `integrate`. Note that factors
+///   can overflow far from the origin: use `(x - x * x).exp()` instead of `x.exp() * (-x * x).exp()`.
 /// * For a huge finite end, like 1e30, `f` can't be resolved close to it, since `a + x` is rounded.
 ///   Shift the variable in that case.
 /// * From -infinity to infinity, `f(x) + f(-x)` is integrated. The result can be finite even if the
@@ -577,11 +577,11 @@ where
     }
 
     // 5. Calculate Kronrod sum (K)
-    let mut kronrod_sum = Y::ZERO;
+    // The weights add up to 2, so scale them first. Otherwise, the sum can overflow for a finite K.
+    let mut K = Y::ZERO;
     for i in 0..k {
-        kronrod_sum = kronrod_sum + f_evals[i].clone() * kronrod_weights[i];
+        K = K + f_evals[i].clone() * (kronrod_weights[i] * xh);
     }
-    let K = kronrod_sum * xh;
 
     // 6. Calculate Gauss sum (G) using stored evaluations and Gauss weights
     // The Gauss nodes are a subset of the Kronrod nodes, but their position
@@ -590,19 +590,19 @@ where
     // - even g: 0.0 is a Kronrod-only node; +/- xg_j maps to center +/- (2j - 1)
     let kronrod_center_idx = k / 2; // Index of 0.0 node in Kronrod/f_evals
 
-    let mut gauss_sum;
+    let mut G;
     let num_gauss_pairs;
     let node_offset_parity; // Kronrod offset of pair j is 2j - node_offset_parity
     let gauss_weight_base; // Gauss weight index of pair j is gauss_weight_base + j
     if g % 2 == 1 {
         // Center node contribution with the true center Gauss weight
-        gauss_sum = f_evals[kronrod_center_idx].clone() * gauss_weights[g / 2];
+        G = f_evals[kronrod_center_idx].clone() * (gauss_weights[g / 2] * xh);
         num_gauss_pairs = (g - 1) / 2;
         node_offset_parity = 0;
         gauss_weight_base = g / 2;
     } else {
         // Even-order Gauss rules have no node at 0.0: every node is paired
-        gauss_sum = Y::ZERO;
+        G = Y::ZERO;
         num_gauss_pairs = g / 2;
         node_offset_parity = 1;
         gauss_weight_base = g / 2 - 1;
@@ -638,14 +638,11 @@ where
         let f_neg = f_evals[kronrod_node_neg_idx].clone();
 
         // Retrieve the Gauss weight for the pair
-        let weight_g_pair = gauss_weights[gauss_weight_pair_idx];
+        let weight_g_pair = gauss_weights[gauss_weight_pair_idx] * xh;
 
         // Add contribution: (f(+x) + f(-x)) * w_pair
-        let f_sum_pair = f_pos + f_neg;
-        gauss_sum = gauss_sum + f_sum_pair * weight_g_pair;
+        G = G + f_pos * weight_g_pair + f_neg * weight_g_pair;
     }
-
-    let G = gauss_sum * xh;
 
     // 7. Calculate Error Estimate (G - K)
     let error_estimate = G.clone() - K.clone();
