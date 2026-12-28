@@ -1,6 +1,6 @@
 # Release 0.43.3 (2026-12-28)
 
-This release fixes wrong results of `solve_mat` and of matrix norms, which were returned without any error. Upgrading is recommended for all users.
+This release fixes wrong results of `solve_mat`, matrix norms and quantiles, which were returned without any error. Upgrading is recommended for all users.
 
 ## Bug fixes
 
@@ -12,6 +12,9 @@ This release fixes wrong results of `solve_mat` and of matrix norms, which were 
   - `ComplexMatrix`: `F`, `Lpq`, `L1` and `LInf` were wrong.
   - `Vec<f64>`: `Lp` was wrong or NaN for negative elements, unless `p` is an even integer.
 - Fix `DGETRF::get_cond` (`O3`), which returned a wrong reciprocal condition number ([#149](https://github.com/Axect/Peroxide/pull/149))
+- Fix `median` and `quantile`, which could return a neighboring value if the position of the quantile is a whole number ([#148](https://github.com/Axect/Peroxide/pull/148)) (Thanks to [@ardazeybek-dev](https://github.com/ardazeybek-dev))
+  - For example, the median of `0, 1, .., 97` was 49 instead of 48.5. This affects 64 of the lengths up to 1000.
+  - Quantiles slightly below 1 no longer panic.
 
 ## Behavior changes
 
