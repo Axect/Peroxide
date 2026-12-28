@@ -1,3 +1,42 @@
+# Release 0.44.0 (2026-12-29)
+
+This release adds SVD without `O3`, the matrix exponential, Hessians, and integration over infinite intervals and with singularities.
+
+## Breaking changes
+
+- `Integral` has the new variants `QAGS` and `QAGSR`. An exhaustive `match` on it needs them, or a wildcard arm.
+- Samples of `WeightedUniform` for a fixed seed change if the widths of the intervals differ, since the old samples followed a wrong distribution.
+
+## New features
+
+- `svd` works without `O3`, by the Golub-Reinsch algorithm ([#34](https://github.com/Axect/Peroxide/issues/34), [#111](https://github.com/Axect/Peroxide/pull/111)) (Thanks to [@fersuarezz](https://github.com/fersuarezz))
+  - The signs of singular vectors can differ from those with `O3`. `O3` still uses LAPACK.
+- Add `thin_svd` for `Matrix`, which is much faster than `svd` if the numbers of rows and columns are very different ([#143](https://github.com/Axect/Peroxide/pull/143))
+- Add `hessian`, by automatic differentiation ([#37](https://github.com/Axect/Peroxide/issues/37), [#142](https://github.com/Axect/Peroxide/pull/142))
+- Add `expm`, the matrix exponential, for `Matrix` and `ComplexMatrix` ([#134](https://github.com/Axect/Peroxide/issues/134), [#146](https://github.com/Axect/Peroxide/pull/146))
+- Add `iter` and `IntoIterator` for `Matrix` and `ComplexMatrix`, row by row for both layouts ([#134](https://github.com/Axect/Peroxide/issues/134), [#146](https://github.com/Axect/Peroxide/pull/146))
+- The Gauss-Kronrod methods of `integrate` accept `f64::INFINITY` and `f64::NEG_INFINITY` as bounds. Before, the result was 0 ([#81](https://github.com/Axect/Peroxide/issues/81), [#147](https://github.com/Axect/Peroxide/pull/147))
+- Add the integration methods `QAGS` and `QAGSR`, which handle integrable singularities at the ends of the interval and slowly decaying integrands ([#81](https://github.com/Axect/Peroxide/issues/81), [#150](https://github.com/Axect/Peroxide/pull/150))
+
+## Performance
+
+- Speed up `dot` and the L2 norm of `Vec<f64>` without `O3`, by about 3x for 64 elements and 4x to 7x from 1024 elements ([#133](https://github.com/Axect/Peroxide/pull/133)) (Thanks to [@offlineartisan](https://github.com/offlineartisan))
+  - The last digits of the results can change.
+
+## Bug fixes
+
+- Fix a segmentation fault of `svd` with `O3` for matrices with tens of thousands of rows or columns ([#143](https://github.com/Axect/Peroxide/pull/143))
+- Fix `Beta`, `Gamma` and `LogNormal` ([#144](https://github.com/Axect/Peroxide/pull/144)) (Thanks to [@EnzoLaurenceau](https://github.com/EnzoLaurenceau))
+  - `pdf` of `Beta` and `Gamma` was wrong for large parameters, and `pdf` and `cdf` were wrong or panicked outside of the support.
+- Fix `WeightedUniform` ([#153](https://github.com/Axect/Peroxide/pull/153)) (Thanks to [@FilipNowakowicz](https://github.com/FilipNowakowicz))
+  - `cdf` was a step function, sampling ignored the widths of the intervals, and `pdf` was not 0 in intervals of zero weight.
+- `integrate` with a Gauss-Kronrod method no longer returns 0 if the values are close to the largest `f64`, and `gauss_kronrod_quadrature` with a relative tolerance no longer subdivides intervals where `f` is 0 down to the maximum depth ([#147](https://github.com/Axect/Peroxide/pull/147))
+- Fix the message of the panic for invalid pivot indices in `lapack_dgetri` / `lapack_dgetrs` ([#111](https://github.com/Axect/Peroxide/pull/111))
+
+## Dependencies
+
+- Require `puruspe` 0.4.5, which fixes `cdf` of `Beta` and `Gamma` for large parameters
+
 # Release 0.43.3 (2026-12-28)
 
 This release fixes wrong results of `solve_mat`, matrix norms and quantiles, which were returned without any error. Upgrading is recommended for all users.
