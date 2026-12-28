@@ -494,7 +494,7 @@ where
     let is_relative = method.is_relative(); // Use relative tolerance?
 
     let mut I = Y::ZERO; // Accumulator for the integral result
-    let mut S: Vec<(f64, f64, f64, u32)> = Vec::with_capacity(max_iter as usize + 10); // Stack for subintervals: (a, b, tolerance, depth)
+    let mut S: Vec<(f64, f64, f64, u32)> = vec![]; // Stack for subintervals: (a, b, tolerance, depth)
 
     let a_f64 = a.into();
     let b_f64 = b.into();
