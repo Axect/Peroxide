@@ -127,6 +127,9 @@ impl ComplexMatrix {
     /// It is computed by scaling and squaring with Padé approximants. For the exponential of
     /// each element, use `exp` of [`ExpLogOps`].
     ///
+    /// If the magnitudes of the eigenvalues differ by a factor of about 1e15 or more, the result can
+    /// be inaccurate for the small ones, unless the matrix is triangular.
+    ///
     /// # Panics
     /// Panics if the matrix is not square, or contains NaN or infinity.
     ///
@@ -143,7 +146,7 @@ impl ComplexMatrix {
     /// assert!((u[(0, 1)] - C64::new(0f64, -t.sin())).norm() < 1e-15);
     /// ```
     pub fn expm(&self) -> Self {
-        crate::numerical::expm::expm(self, C64::norm, |a, b| a * b)
+        crate::numerical::expm::expm(self, C64::norm, C64::exp, |a, b| a * b)
     }
 
     /// Iterator over the elements, row by row

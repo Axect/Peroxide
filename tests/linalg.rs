@@ -362,6 +362,16 @@ fn test_expm_special_matrices() {
 
     // The powers overflow
     assert_expm(&(eye(2) * -1e60), &[0f64; 4], 0f64);
+
+    // Many squarings are needed for only one of the elements
+    let a = matrix(vec![-1e30, 0f64, 0f64, 1f64], 2, 2, Row);
+    assert_expm(&a, &[0f64, 0f64, 0f64, 1f64.exp()], 1e-15);
+
+    // Close to the largest number: nilpotent, and with an infinite norm
+    let a = matrix(vec![0f64, 1e308, 0f64, 0f64], 2, 2, Row);
+    assert_expm(&a, &[1f64, 1e308, 0f64, 1f64], 1e-15);
+    let a = matrix(vec![-1e308, 0f64, 1e308, 0f64], 2, 2, Row);
+    assert_expm(&a, &[0f64, 0f64, 1f64, 1f64], 1e-13);
 }
 
 #[test]

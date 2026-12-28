@@ -832,6 +832,9 @@ impl Matrix {
     /// It is computed by scaling and squaring with Padé approximants. For the exponential of
     /// each element, use `exp` of [`ExpLogOps`].
     ///
+    /// If the magnitudes of the eigenvalues differ by a factor of about 1e15 or more, the result can
+    /// be inaccurate for the small ones, unless the matrix is triangular.
+    ///
     /// # Panics
     /// Panics if the matrix is not square, or contains NaN or infinity.
     ///
@@ -846,7 +849,7 @@ impl Matrix {
     /// assert_eq!(a.expm(), r); // Nearly equal
     /// ```
     pub fn expm(&self) -> Self {
-        crate::numerical::expm::expm(self, f64::abs, |a, b| a * b)
+        crate::numerical::expm::expm(self, f64::abs, f64::exp, |a, b| a * b)
     }
 
     /// Iterator over the elements, row by row

@@ -47,14 +47,19 @@ const PADE_13: [f64; 14] = [
 
 /// Scaling and squaring with Padé approximants
 ///
-/// `abs` is the absolute value of a scalar, and `mul` the product of matrices. The latter isn't
+/// `abs` and `exp` are the functions of a scalar, and `mul` is the product of matrices, which isn't
 /// a bound `&M: Mul<&M>`, since the compiler then overflows with the `parquet` feature.
 ///
 /// # Reference
 /// * A. H. Al-Mohy and N. J. Higham, *A New Scaling and Squaring Algorithm for the Matrix
 ///   Exponential*, SIAM J. Matrix Anal. Appl. 31, 970 (2009)
 #[allow(non_snake_case)]
-pub(crate) fn expm<M>(A: &M, abs: fn(M::Scalar) -> f64, mul: fn(&M, &M) -> M) -> M
+pub(crate) fn expm<M>(
+    A: &M,
+    abs: fn(M::Scalar) -> f64,
+    exp: fn(M::Scalar) -> M::Scalar,
+    mul: fn(&M, &M) -> M,
+) -> M
 where
     M: MatrixTrait + Clone,
     M::Scalar: Copy
@@ -74,14 +79,15 @@ where
         return A.clone();
     }
 
-    // The powers up to A^8 can't overflow if the norm is at most 2^120
-    let excess = norm_1(A, abs).log2().ceil() - 120f64;
+    // The powers up to A^8 can't overflow if the norm is at most 2^120. The norm itself can.
+    let excess = norm_1(&scaled(A, 64), abs).log2().ceil() + 64f64 - 120f64;
     let pre_scale = if excess > 0f64 && !is_power_8_finite(A, abs, mul) {
         excess as i32
     } else {
         0
     };
-    let A = scaled(A, pre_scale);
+    let original = A;
+    let A = scaled(original, pre_scale);
 
     let A2 = mul(&A, &A);
     let A4 = mul(&A2, &A2);
@@ -90,7 +96,7 @@ where
     let eta = norm_1(&A4, abs).powf(0.25).max(d6);
     // The products keep the layout of A, so that they can be added up by their buffers
     let low_order = |pade: &[f64], powers: &[&M]| {
-        let (U, V) = pade_terms(pade, powers);
+        let (U, V) = pade_terms(&normalized(pade), powers);
         (mul(&A, &U), V)
     };
 
@@ -118,9 +124,10 @@ where
                 &scaled(&A4, 4 * s),
                 &scaled(&A6, 6 * s),
             ];
-            let (mut U, mut V) = pade_terms(&PADE_13[..8], &powers);
+            let pade = normalized(&PADE_13);
+            let (mut U, mut V) = pade_terms(&pade[..8], &powers);
             // The terms above A^7 have the common factor A^6
-            let mut high = PADE_13[6..].to_vec();
+            let mut high = pade[6..].to_vec();
             high[0] = 0f64;
             high[1] = 0f64;
             let (U_high, V_high) = pade_terms(&high, &powers);
@@ -136,16 +143,40 @@ where
     let mut Q = V;
     add_scaled(&mut Q, -1f64, &U);
     let mut E = solve(&Q, &P, abs);
-    for _ in 0..squarings + pre_scale {
+
+    // The diagonal of a triangular matrix is known. Without this, small elements are lost if
+    // another one needs many squarings.
+    let is_zero = |i, j| abs(original[(i, j)]) == 0f64;
+    let is_triangular = (0..n).all(|i| (0..i).all(|j| is_zero(i, j)))
+        || (0..n).all(|i| (0..i).all(|j| is_zero(j, i)));
+    let set_diagonal = |E: &mut M, s: i32| {
+        if is_triangular {
+            let c = M::Scalar::from(2f64.powi(-s));
+            for i in 0..n {
+                E[(i, i)] = exp(c * original[(i, i)]);
+            }
+        }
+    };
+    let squarings = squarings + pre_scale;
+    set_diagonal(&mut E, squarings);
+    for s in (0..squarings).rev() {
         E = mul(&E, &E);
+        set_diagonal(&mut E, s);
     }
     E
 }
 
+/// Divides the coefficients by a power of 2, so that U and V don't overflow for a huge A
+///
+/// This is exact, and doesn't change the approximant.
+fn normalized(pade: &[f64]) -> Vec<f64> {
+    let c = 2f64.powi(-pade[0].log2().ceil() as i32);
+    pade.iter().map(|x| c * x).collect()
+}
+
 /// Solves Q X = P by Gaussian elimination with partial pivoting
 ///
-/// `solve_mat` uses complete pivoting without `O3`, which is slower, and less accurate if the
-/// columns differ greatly in magnitude.
+/// `solve_mat` uses complete pivoting without `O3`, which is slower.
 #[allow(non_snake_case)]
 fn solve<M>(Q: &M, P: &M, abs: fn(M::Scalar) -> f64) -> M
 where
