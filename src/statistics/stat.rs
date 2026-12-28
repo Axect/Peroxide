@@ -629,15 +629,17 @@ impl OrderedStat for Vec<f64> {
 
 fn quantile_mut(v: &mut [f64], q: f64, t: QType) -> f64 {
     let l = v.len();
-    let p = 1f64 / (l as f64);
-    let k = (q / p) as usize;
+    // Position of the quantile. The product may be slightly off a whole number.
+    let h = q * l as f64;
+    let is_whole = (h - h.round()).abs() <= 4f64 * f64::EPSILON * h;
+    let k = if is_whole { h.round() } else { h } as usize;
     match t {
         Type1 => {
             let k = if q == 0f64 {
                 0
-            } else if q == 1f64 {
+            } else if k == l {
                 l - 1
-            } else if q - (k as f64) * p > 0f64 {
+            } else if !is_whole {
                 k
             } else {
                 k - 1
@@ -648,10 +650,10 @@ fn quantile_mut(v: &mut [f64], q: f64, t: QType) -> f64 {
             if q == 0f64 {
                 let k = 0;
                 *kth_by(v, k, |x, y| x.partial_cmp(y).unwrap())
-            } else if q == 1f64 {
+            } else if k == l {
                 let k = l - 1;
                 *kth_by(v, k, |x, y| x.partial_cmp(y).unwrap())
-            } else if q - (k as f64) * p > 0f64 {
+            } else if !is_whole {
                 *kth_by(v, k, |x, y| x.partial_cmp(y).unwrap())
             } else {
                 let prev = *kth_by(v, k - 1, |x, y| x.partial_cmp(y).unwrap());
