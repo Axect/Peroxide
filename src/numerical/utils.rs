@@ -69,7 +69,8 @@ pub fn jacobian<F: Fn(&Vec<AD>) -> Vec<AD>>(f: F, x: &[f64]) -> Matrix {
 ///
 /// So the rounding error of `$H_{ij}$` is relative to the largest of these terms, and an
 /// off-diagonal element much smaller than `$H_{ii}$` or `$H_{jj}$` can be lost completely.
-/// Rescaling the variables helps only if `$H_{ii}$` and `$H_{jj}$` differ greatly in magnitude.
+/// Rescaling the variables may help when `$H_{ii}$` and `$H_{jj}$` differ greatly in magnitude,
+/// but it cannot generally recover such an element.
 ///
 /// # Type
 /// `(F, &[f64]) -> Matrix where F: Fn(&Vec<AD>) -> AD`
