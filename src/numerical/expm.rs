@@ -81,7 +81,7 @@ where
 
     // The powers up to A^8 can't overflow if the norm is at most 2^120. The norm itself can.
     let excess = norm_1(&scaled(A, 64), abs).log2().ceil() + 64f64 - 120f64;
-    let pre_scale = if excess > 0f64 && !is_power_8_finite(A, abs, mul) {
+    let pre_scale = if excess > 0f64 && !are_powers_finite(A, abs, mul) {
         excess as i32
     } else {
         0
@@ -274,17 +274,20 @@ where
     }
 }
 
+/// Checks the powers up to A^8, and their norms
 #[allow(non_snake_case)]
-fn is_power_8_finite<M>(A: &M, abs: fn(M::Scalar) -> f64, mul: fn(&M, &M) -> M) -> bool
+fn are_powers_finite<M>(A: &M, abs: fn(M::Scalar) -> f64, mul: fn(&M, &M) -> M) -> bool
 where
     M: MatrixTrait,
     M::Scalar: Copy,
 {
     let A2 = mul(A, A);
     let A4 = mul(&A2, &A2);
+    let A6 = mul(&A2, &A4);
     let A8 = mul(&A4, &A4);
-    // An overflow in A^2 or A^4 results in infinity or NaN in A^8 as well
-    A8.as_slice().iter().all(|&x| abs(x).is_finite())
+    [A2, A4, A6, A8]
+        .iter()
+        .all(|m| m.as_slice().iter().all(|&x| abs(x).is_finite()) && norm_1(m, abs).is_finite())
 }
 
 /// 2^(-s) * m

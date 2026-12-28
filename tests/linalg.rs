@@ -367,6 +367,10 @@ fn test_expm_special_matrices() {
     let a = matrix(vec![-1e30, 0f64, 0f64, 1f64], 2, 2, Row);
     assert_expm(&a, &[0f64, 0f64, 0f64, 1f64.exp()], 1e-15);
 
+    // The elements of A^8 are finite, but not its norm
+    let a = ml_matrix("-1 0 16;0 -1 16;0 0 -1") * 2f64.powi(127);
+    assert_expm(&a, &[0f64; 9], 0f64);
+
     // Close to the largest number: nilpotent, and with an infinite norm
     let a = matrix(vec![0f64, 1e308, 0f64, 0f64], 2, 2, Row);
     assert_expm(&a, &[1f64, 1e308, 0f64, 1f64], 1e-15);

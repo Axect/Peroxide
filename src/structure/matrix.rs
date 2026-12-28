@@ -832,8 +832,8 @@ impl Matrix {
     /// It is computed by scaling and squaring with Padé approximants. For the exponential of
     /// each element, use `exp` of [`ExpLogOps`].
     ///
-    /// If the magnitudes of the eigenvalues differ by a factor of about 1e15 or more, the result can
-    /// be inaccurate for the small ones, unless the matrix is triangular.
+    /// A matrix with a huge norm needs many squarings, which can make the result inaccurate if the
+    /// scales in the matrix differ greatly. For triangular matrices, the diagonal is always accurate.
     ///
     /// # Panics
     /// Panics if the matrix is not square, or contains NaN or infinity.
