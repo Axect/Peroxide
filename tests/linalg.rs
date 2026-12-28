@@ -3,6 +3,42 @@ extern crate peroxide;
 use peroxide::fuga::*;
 use peroxide::traits::matrix::SVD;
 
+#[test]
+fn test_solve_mat() {
+    // Complete pivoting swaps the columns 0 and 1, and then 1 and 2
+    let a = ml_matrix("1 9 2;3 1 8;4 2 1");
+    let x = ml_matrix("1 -2;3 4;-5 6");
+    let b = &a * &x;
+    for a in [a.clone(), a.change_shape()] {
+        for sk in [LU, WAZ] {
+            assert_eq!(a.solve_mat(&b, sk), x);
+        }
+    }
+
+    for n in 1..=10 {
+        let a = svd_sample(n, n, Row);
+        let x = svd_sample(n, 3, Col);
+        let diff = a.solve_mat(&(&a * &x), LU) - x;
+        assert!(diff.norm(Norm::F) < 1e-10, "n = {}", n);
+    }
+}
+
+#[cfg(feature = "complex")]
+#[test]
+fn test_complex_solve_mat() {
+    use peroxide::complex::matrix::cmatrix;
+
+    let complex = |re: &str, im: &str| {
+        let (re, im) = (ml_matrix(re), ml_matrix(im));
+        let data = re.as_slice().iter().zip(im.as_slice());
+        let data: Vec<C64> = data.map(|(&re, &im)| C64::new(re, im)).collect();
+        cmatrix(data, re.nrow(), re.ncol(), re.layout())
+    };
+    let a = complex("1 9 2;3 1 8;4 2 1", "0 1 -1;2 0 1;1 -1 0");
+    let x = complex("1 -2;3 4;-5 6", "2 0;-1 1;0 3");
+    assert_eq!(a.solve_mat(&(&a * &x), LU), x);
+}
+
 /// Checks everything that defines a full SVD
 ///
 /// The error is relative to the largest singular value, so this says nothing about the accuracy of
