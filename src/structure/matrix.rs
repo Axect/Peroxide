@@ -1703,10 +1703,48 @@ impl Vector for Matrix {
     }
 }
 
+/// Largest sum of absolute values among the `count` rows or columns of a matrix
+///
+/// `contiguous` tells whether the elements of one row or column are adjacent in `data`.
+pub(crate) fn max_abs_sum<T: Copy>(
+    data: &[T],
+    count: usize,
+    contiguous: bool,
+    abs: impl Fn(T) -> f64,
+) -> f64 {
+    if data.is_empty() {
+        return 0f64;
+    }
+    let mut sums = vec![0f64; count];
+    if contiguous {
+        for (s, line) in sums.iter_mut().zip(data.chunks_exact(data.len() / count)) {
+            *s = line.iter().map(|&x| abs(x)).sum();
+        }
+    } else {
+        for line in data.chunks_exact(count) {
+            for (s, &x) in sums.iter_mut().zip(line) {
+                *s += abs(x);
+            }
+        }
+    }
+    max_or_nan(sums.into_iter())
+}
+
+/// Maximum of non-negative numbers. Unlike `f64::max`, this keeps NaN.
+fn max_or_nan(xs: impl Iterator<Item = f64>) -> f64 {
+    xs.fold(0f64, |m, x| if x > m || x.is_nan() { x } else { m })
+}
+
 impl Normed for Matrix {
     type UnsignedScalar = f64;
 
     /// Norm of Matrix
+    ///
+    /// * `F`: Frobenius norm
+    /// * `L1`: Largest absolute column sum
+    /// * `LInf`: Largest absolute row sum
+    /// * `L2`: Largest singular value
+    /// * `Lpq(p, q)`: `p`-norm of each column, then `q`-norm of the results
     ///
     /// # Example
     /// ```
@@ -1729,46 +1767,23 @@ impl Normed for Matrix {
                 for j in 0..self.col {
                     let mut s_row = 0f64;
                     for i in 0..self.row {
-                        s_row += self[(i, j)].powi(p as i32);
+                        s_row += self[(i, j)].abs().powf(p);
                     }
                     s += s_row.powf(q / p);
                 }
                 s.powf(1f64 / q)
             }
-            Norm::L1 => {
-                let mut m = f64::MIN;
-                match self.shape {
-                    Row => self.change_shape().norm(Norm::L1),
-                    Col => {
-                        for c in 0..self.col {
-                            let s = self.col(c).iter().sum();
-                            if s > m {
-                                m = s;
-                            }
-                        }
-                        m
-                    }
-                }
-            }
-            Norm::LInf => {
-                let mut m = f64::MIN;
-                match self.shape {
-                    Col => self.change_shape().norm(Norm::LInf),
-                    Row => {
-                        for r in 0..self.row {
-                            let s = self.row(r).iter().sum();
-                            if s > m {
-                                m = s;
-                            }
-                        }
-                        m
-                    }
-                }
-            }
+            Norm::L1 => max_abs_sum(&self.data, self.col, self.shape == Col, f64::abs),
+            Norm::LInf => max_abs_sum(&self.data, self.row, self.shape == Row, f64::abs),
             Norm::L2 => {
-                let a = &self.t() * self;
-                let eig = eigen(&a, EigenMethod::Jacobi);
-                eig.eigenvalue.norm(Norm::LInf)
+                // Scaled, since the elements of A^T A can overflow or underflow
+                let scale = max_or_nan(self.data.iter().map(|x| x.abs()));
+                if scale == 0f64 || !scale.is_finite() {
+                    return scale;
+                }
+                let a = self.fmap(|x| x / scale);
+                let eig = eigen(&(&a.t() * &a), EigenMethod::Jacobi);
+                scale * eig.eigenvalue.norm(Norm::LInf).sqrt()
             }
             Norm::Lp(_) => unimplemented!(),
         }
@@ -1809,48 +1824,14 @@ impl ParallelNormed for Matrix {
                     .into_par_iter()
                     .map(|j| {
                         let s_row = (0..self.row)
-                            .map(|i| self[(i, j)].powi(p as i32))
+                            .map(|i| self[(i, j)].abs().powf(p))
                             .sum::<f64>();
                         s_row.powf(q / p)
                     })
                     .sum::<f64>();
                 s.powf(1f64 / q)
             }
-            Norm::L1 => {
-                let mut m = f64::MIN;
-                match self.shape {
-                    Row => self.change_shape().norm(Norm::L1),
-                    Col => {
-                        for c in 0..self.col {
-                            let s = self.col(c).par_iter().sum();
-                            if s > m {
-                                m = s;
-                            }
-                        }
-                        m
-                    }
-                }
-            }
-            Norm::LInf => {
-                let mut m = f64::MIN;
-                match self.shape {
-                    Col => self.change_shape().norm(Norm::LInf),
-                    Row => {
-                        for r in 0..self.row {
-                            let s = self.row(r).iter().sum();
-                            if s > m {
-                                m = s;
-                            }
-                        }
-                        m
-                    }
-                }
-            }
-            Norm::L2 => {
-                let a = &self.t() * self;
-                let eig = eigen(&a, EigenMethod::Jacobi);
-                eig.eigenvalue.norm(Norm::LInf)
-            }
+            Norm::L1 | Norm::LInf | Norm::L2 => self.norm(kind),
             Norm::Lp(_) => unimplemented!(),
         }
     }
@@ -4827,11 +4808,18 @@ impl DGETRF {
         u
     }
 
+    /// Reciprocal condition number in the L1 norm
+    ///
+    /// Returns `None` if the matrix is not square.
     pub fn get_cond(&self) -> Option<f64> {
         let A = &self.fact_mat;
+        if A.row != A.col {
+            return None;
+        }
         let lda = A.row as i32;
         let n = A.col as i32;
-        let anorm = A.norm(Norm::L1);
+        // Norm of the original matrix. A = PLU, and P doesn't change the L1 norm.
+        let anorm = (self.get_L() * self.get_U()).norm(Norm::L1);
         let mut work = vec![0f64; 4 * A.col];
         let mut iwork = vec![0i32; A.col];
         let mut info = 0i32;

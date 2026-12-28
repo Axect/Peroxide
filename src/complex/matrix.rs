@@ -14,7 +14,7 @@ use peroxide_num::{ExpLogOps, PowOps, TrigOps};
 use crate::traits::matrix::UPLO;
 use crate::{
     complex::C64,
-    structure::matrix::{matrix, Matrix, Shape},
+    structure::matrix::{matrix, max_abs_sum, Matrix, Shape},
     traits::fp::{FPMatrix, FPVector},
     traits::general::Algorithm,
     traits::math::{InnerProduct, LinearOp, MatrixProduct, Norm, Normed, Vector},
@@ -877,54 +877,20 @@ impl Normed for ComplexMatrix {
 
     fn norm(&self, kind: Norm) -> Self::UnsignedScalar {
         match kind {
-            Norm::F => {
-                let mut s = Complex::zero();
-                for i in 0..self.data.len() {
-                    s += self.data[i].powi(2);
-                }
-                s.sqrt().re
-            }
+            Norm::F => self.data.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt(),
             Norm::Lpq(p, q) => {
-                let mut s = Complex::zero();
+                let mut s = 0f64;
                 for j in 0..self.col {
-                    let mut s_row = Complex::zero();
+                    let mut s_row = 0f64;
                     for i in 0..self.row {
-                        s_row += self[(i, j)].powi(p as i32);
+                        s_row += C64::norm(self[(i, j)]).powf(p);
                     }
                     s += s_row.powf(q / p);
                 }
-                s.powf(1f64 / q).re
+                s.powf(1f64 / q)
             }
-            Norm::L1 => {
-                let mut m = Complex::zero();
-                match self.shape {
-                    Shape::Row => self.change_shape().norm(Norm::L1),
-                    Shape::Col => {
-                        for c in 0..self.col {
-                            let s: C64 = self.col(c).iter().sum();
-                            if s.re > m.re {
-                                m = s;
-                            }
-                        }
-                        m.re
-                    }
-                }
-            }
-            Norm::LInf => {
-                let mut m = Complex::zero();
-                match self.shape {
-                    Shape::Col => self.change_shape().norm(Norm::LInf),
-                    Shape::Row => {
-                        for r in 0..self.row {
-                            let s: C64 = self.row(r).iter().sum();
-                            if s.re > m.re {
-                                m = s;
-                            }
-                        }
-                        m.re
-                    }
-                }
-            }
+            Norm::L1 => max_abs_sum(&self.data, self.col, self.shape == Shape::Col, C64::norm),
+            Norm::LInf => max_abs_sum(&self.data, self.row, self.shape == Shape::Row, C64::norm),
             Norm::L2 => {
                 unimplemented!()
             }

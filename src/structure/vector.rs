@@ -888,7 +888,10 @@ impl Normed for Vec<f64> {
                     "lp norm is only defined for p>=1, the given value was p={}",
                     p
                 );
-                self.iter().map(|x| x.powf(p)).sum::<f64>().powf(1f64 / p)
+                self.iter()
+                    .map(|x| x.abs().powf(p))
+                    .sum::<f64>()
+                    .powf(1f64 / p)
             }
             Norm::LInf => self.iter().fold(0f64, |x, y| x.max(y.abs())),
             Norm::F => unimplemented!(),
@@ -936,7 +939,7 @@ impl ParallelNormed for Vec<f64> {
                     p
                 );
                 self.par_iter()
-                    .map(|x| x.powf(p))
+                    .map(|x| x.abs().powf(p))
                     .sum::<Self::UnsignedScalar>()
                     .powf(1_f64 / p)
             }
