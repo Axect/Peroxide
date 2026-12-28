@@ -1,3 +1,23 @@
+# Release 0.43.3 (2026-12-28)
+
+This release fixes wrong results of `solve_mat` and of matrix norms, which were returned without any error. Upgrading is recommended for all users.
+
+## Bug fixes
+
+- Fix `solve_mat` with `SolveKind::LU`, which could return wrong solutions for 3 x 3 and larger matrices ([#145](https://github.com/Axect/Peroxide/pull/145))
+  - This affects `Matrix` without `O3`, `ComplexMatrix` with any features, and the functions `solve` and `csolve`.
+  - `SolveKind::WAZ`, `inv`, `solve` for a vector, and `Matrix` with `O3` were correct.
+- Fix norms, which ignored the sign or the complex absolute value of the elements ([#149](https://github.com/Axect/Peroxide/pull/149))
+  - `Matrix`: `L1`, `LInf` and `Lpq` were wrong for negative elements, and `L2` returned the square of the norm. `Lpq` truncated `p` to an integer. The same holds for `par_norm`.
+  - `ComplexMatrix`: `F`, `Lpq`, `L1` and `LInf` were wrong.
+  - `Vec<f64>`: `Lp` was wrong or NaN for negative elements, unless `p` is an even integer.
+- Fix `DGETRF::get_cond` (`O3`), which returned a wrong reciprocal condition number ([#149](https://github.com/Axect/Peroxide/pull/149))
+
+## Behavior changes
+
+- `L1`, `LInf` and `L2` of a matrix with a NaN element are NaN. `L1` and `LInf` ignored NaN before.
+- `DGETRF::get_cond` returns `None` for non-square matrices.
+
 # Release 0.43.2 (2026-12-27)
 
 This release fixes several memory-safety problems that could be reached from safe code, along with wrong results in `lm`, `RALS4` and some distributions. Upgrading is recommended for all users.
