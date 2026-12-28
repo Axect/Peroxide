@@ -299,9 +299,22 @@ fn test_qags_limits() {
             assert!((r - PI).abs() < tol, "limit {}: {}", limit, r);
         }
     }
+}
 
-    let r = integrate(|_: f64| 1e308, (0.0, 1.0), QAGSR(1e-10, 100));
-    assert_close(r / 1e308, 1.0);
+#[test]
+fn test_qags_close_to_overflow() {
+    let m = QAGSR(1e-10, 100);
+    assert_close(integrate(|_: f64| 1e308, (0.0, 1.0), m) / 1e308, 1.0);
+
+    // Only the error estimate overflows
+    let r = integrate(|x: f64| 1e308 * (1000.0 * (x - 0.48)).tanh(), (0.0, 1.0), m);
+    assert_close(r / 1e308, 0.04);
+
+    // The sum of the ends overflows, and then their difference
+    let r = integrate(|x: f64| 1.0 / x, (1e308, 1.5e308), m);
+    assert_close(r, 1.5f64.ln());
+    let r = integrate(|x: f64| (x / 1e308).powi(2) / 1e308, (-1e308, 1e308), m);
+    assert_close(r, 2.0 / 3.0);
 }
 
 #[cfg(feature = "complex")]

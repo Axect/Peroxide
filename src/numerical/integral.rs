@@ -279,8 +279,8 @@ impl GKIntegrable for f64 {
 ///
 /// `QAGS` and `QAGSR` use extrapolation, which speeds up the convergence for many integrands that
 /// diverge at an end of the interval, or that decay slowly towards infinity. 50 to 200 is a good
-/// start for `max_subintervals`. If the tolerance isn't reached, the last estimate is returned
-/// without a warning.
+/// start for `max_subintervals`. If the tolerance isn't reached, the estimate that seems best is
+/// returned without a warning.
 ///
 /// Split the interval at singularities inside of it. If `f` returns NaN or infinity at an evaluation
 /// point, so does `integrate`. These points are inside of the interval, but rounding can place them

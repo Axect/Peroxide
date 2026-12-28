@@ -20,18 +20,32 @@ struct Estimate<Y> {
     asc: f64,
 }
 
+/// (a + b) / 2, also if a + b overflows
+fn midpoint(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    if sum.is_finite() {
+        0.5 * sum
+    } else {
+        0.5 * a + 0.5 * b
+    }
+}
+
 fn estimate<F, Y>(f: &F, a: f64, b: f64) -> Estimate<Y>
 where
     F: Fn(f64) -> Y,
     Y: GKIntegrable,
 {
     let (_, nodes) = kronrod_table(21);
-    let center = 0.5 * (a + b);
-    let half = 0.5 * (b - a);
+    let center = midpoint(a, b);
+    let half = midpoint(-a, b);
 
     let mut ys: Vec<Y> = nodes.iter().map(|&x| f(center + half * x)).collect();
     let result = estimate_from_values(&ys, half);
-    if result.value.is_finite() || ys.iter().any(|y| !y.is_finite()) {
+    let is_finite = result.value.is_finite()
+        && [result.error, result.abs, result.asc]
+            .iter()
+            .all(|x| x.is_finite());
+    if is_finite || ys.iter().any(|y| !y.is_finite()) {
         return result;
     }
     // The weights add up to 2, so the sums can overflow even if the integral doesn't
@@ -72,7 +86,7 @@ fn estimate_from_values<Y: GKIntegrable>(ys: &[Y], half: f64) -> Estimate<Y> {
 
     let mut error = (kronrod.clone() - gauss).gk_norm() * half.abs();
     if asc != 0f64 && error != 0f64 {
-        error = asc * (200f64 * error / asc).powf(1.5).min(1f64);
+        error = asc * (200f64 * (error / asc)).powf(1.5).min(1f64);
     }
     if abs > f64::MIN_POSITIVE / (50f64 * EPS) {
         error = error.max(50f64 * EPS * abs);
@@ -222,7 +236,7 @@ where
     let tolerance = |y: &Y| if is_relative { tol * y.gk_norm() } else { tol };
 
     let first = estimate(&f, a, b);
-    let is_exact = first.error <= 100f64 * EPS * first.abs;
+    let is_exact = first.error.is_finite() && first.error <= 100f64 * EPS * first.abs;
     let is_converged = first.error <= tolerance(&first.value) && first.error != first.asc;
     if !first.value.is_finite() || is_exact || is_converged || first.error == 0f64 || limit <= 1 {
         return first.value;
@@ -260,7 +274,7 @@ where
 
     for iteration in 2..=limit {
         let old = intervals.remove(next);
-        let c = 0.5 * (old.a + old.b);
+        let c = midpoint(old.a, old.b);
         let level = old.level + 1;
         let left = estimate(&f, old.a, c);
         let right = estimate(&f, c, old.b);
