@@ -781,6 +781,15 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
     }
 }
 
+/// `x * ln(y)`, and 0 for `x = 0` even if `y = 0`
+fn x_ln_y(x: f64, y: f64) -> f64 {
+    if x == 0f64 {
+        0f64
+    } else {
+        x * y.ln()
+    }
+}
+
 /// RNG for TPDist
 impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
     fn sample_with_rng<R: Rng + Clone>(&self, rng: &mut R, n: usize) -> Vec<f64> {
@@ -920,17 +929,23 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
             Beta(a, b) => {
                 let a_f64 = (*a).into();
                 let b_f64 = (*b).into();
-                1f64 / beta(a_f64, b_f64)
-                    * x.into().powf(a_f64 - 1f64)
-                    * (1f64 - x.into()).powf(b_f64 - 1f64)
+                let x: f64 = x.into();
+                if x < 0f64 || x > 1f64 {
+                    return 0f64;
+                }
+                // log-space: 1 / B(a, b) overflows for large a and b
+                let ln_beta = ln_gamma(a_f64) + ln_gamma(b_f64) - ln_gamma(a_f64 + b_f64);
+                (x_ln_y(a_f64 - 1f64, x) + x_ln_y(b_f64 - 1f64, 1f64 - x) - ln_beta).exp()
             }
             Gamma(a, b) => {
                 let a_f64 = (*a).into();
                 let b_f64 = (*b).into();
-                1f64 / gamma(a_f64)
-                    * b_f64.powf(a_f64)
-                    * x.into().powf(a_f64 - 1f64)
-                    * E.powf(-b_f64 * x.into())
+                let x: f64 = x.into();
+                if x < 0f64 {
+                    return 0f64;
+                }
+                // log-space: gamma(a) and x^(a - 1) overflow for large a
+                (a_f64 * b_f64.ln() + x_ln_y(a_f64 - 1f64, x) - b_f64 * x - ln_gamma(a_f64)).exp()
             }
             LogNormal(mu, sigma) => {
                 let mu_f64 = (*mu).into();
@@ -978,15 +993,31 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
                 let a: f64 = (*a).into();
                 let b: f64 = (*b).into();
 
-                inc_beta(a, b, x)
+                if x <= 0f64 {
+                    0f64
+                } else if x >= 1f64 {
+                    1f64
+                } else {
+                    inc_beta(a, b, x)
+                }
             }
             Gamma(a, b) => {
                 let a: f64 = (*a).into();
                 let b: f64 = (*b).into();
 
-                inc_gamma(a, b * x)
+                if x <= 0f64 {
+                    0f64
+                } else {
+                    inc_gamma(a, b * x)
+                }
             }
-            LogNormal(mu, sigma) => phi((x.ln() - (*mu).into()) / (*sigma).into()),
+            LogNormal(mu, sigma) => {
+                if x <= 0f64 {
+                    0f64
+                } else {
+                    phi((x.ln() - (*mu).into()) / (*sigma).into())
+                }
+            }
         }
     }
 }
