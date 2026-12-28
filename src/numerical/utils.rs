@@ -60,14 +60,16 @@ pub fn jacobian<F: Fn(&Vec<AD>) -> Vec<AD>>(f: F, x: &[f64]) -> Matrix {
 /// : Hessian matrix of a scalar function using Automatic Differentiation
 ///
 /// There is no truncation error, unlike finite differences. It calls `f` `$n(n+1)/2$` times for
-/// `$n$` variables.
+/// `$n$` variables. Use `powi` for integer powers of a base that can be zero or negative, since
+/// `powf` of `AD` is computed through `ln`.
 ///
 /// The off-diagonal elements come from second derivatives along `$e_i + e_j$`:
 ///
 /// `$$H_{ij} = \frac{1}{2}\left(D^2_{e_i + e_j} f - H_{ii} - H_{jj}\right)$$`
 ///
-/// So the rounding error of `$H_{ij}$` is relative to the largest of these terms. If
-/// `$H_{ii}$` or `$H_{jj}$` is much larger than `$H_{ij}$`, rescale the variables.
+/// So the rounding error of `$H_{ij}$` is relative to the largest of these terms, and an
+/// off-diagonal element much smaller than `$H_{ii}$` or `$H_{jj}$` can be lost completely.
+/// Rescaling the variables helps only if `$H_{ii}$` and `$H_{jj}$` differ greatly in magnitude.
 ///
 /// # Type
 /// `(F, &[f64]) -> Matrix where F: Fn(&Vec<AD>) -> AD`
@@ -107,7 +109,8 @@ pub fn hessian<F: Fn(&Vec<AD>) -> AD>(f: F, x: &[f64]) -> Matrix {
         H[(i, i)] = f(&x_ad).ddx();
         for j in 0..i {
             x_ad[j][1] = 1f64;
-            let h = (f(&x_ad).ddx() - H[(i, i)] - H[(j, j)]) / 2f64;
+            // The Taylor coefficient is half of the second derivative, which can overflow
+            let h = f(&x_ad)[2] - H[(i, i)] / 2f64 - H[(j, j)] / 2f64;
             H[(i, j)] = h;
             H[(j, i)] = h;
             x_ad[j][1] = 0f64;

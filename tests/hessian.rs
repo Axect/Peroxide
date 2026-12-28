@@ -67,6 +67,13 @@ fn test_hessian_quadratic_form() {
 }
 
 #[test]
+fn test_hessian_large_cross_term() {
+    // The second derivative along e_0 + e_1 is 2e308, which overflows
+    let h = hessian(|v: &Vec<AD>| v[0] * v[1] * 1e308, &[0f64, 0f64]);
+    assert_close(&h, &[vec![0f64, 1e308], vec![1e308, 0f64]], 0f64);
+}
+
+#[test]
 fn test_hessian_degenerate() {
     let one = hessian(|v: &Vec<AD>| v[0].powi(3), &[2f64]);
     assert_close(&one, &[vec![12f64]], 0f64);
