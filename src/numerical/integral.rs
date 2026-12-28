@@ -1,6 +1,7 @@
 use crate::structure::polynomial::{lagrange_polynomial, Calculus, Polynomial};
 use crate::traits::fp::FPVector;
 use crate::util::non_macro::seq;
+use std::cell::RefCell;
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Integral {
@@ -254,6 +255,32 @@ impl GKIntegrable for f64 {
 ///     * `G20K41R`
 ///     * `G25K51R`
 ///     * `G30K61R`
+///
+/// # Infinite intervals
+///
+/// `a` and `b` can be `f64::INFINITY` or `f64::NEG_INFINITY` for the Gauss-Kronrod methods. The
+/// interval is then mapped to (0, 1] by `x = (1 - t) / t`, measured from the finite end or from 0.
+///
+/// A peak that is narrow or far from there can be missed, since the first evaluation points are
+/// spread over the entire interval. If you know where it is, split the interval at the peak.
+///
+/// * If `f` returns NaN or infinity at an evaluation point, so does `integrate`. Note that factors
+///   can overflow far from the origin: use `(x - x * x).exp()` instead of `x.exp() * (-x * x).exp()`.
+/// * For a huge finite end, like 1e30, `f` can't be resolved close to it, since `a + x` is rounded.
+///   Shift the variable in that case.
+/// * From -infinity to infinity, `f(x) + f(-x)` is integrated. The result can be finite even if the
+///   integral diverges, for example 0 for `f(x) = x`.
+///
+/// ```
+/// use peroxide::fuga::*;
+/// use std::f64::consts::PI;
+///
+/// fn main() {
+///     let inf = f64::INFINITY;
+///     let s: f64 = integrate(|x: f64| (-x * x).exp(), (-inf, inf), G7K15R(1e-10, 20));
+///     assert!((s - PI.sqrt()).abs() < 1e-9);
+/// }
+/// ```
 pub fn integrate<F, Y>(f: F, (a, b): (f64, f64), method: Integral) -> Y
 where
     F: Fn(f64) -> Y + Copy,
@@ -263,6 +290,48 @@ where
         Integral::GaussLegendre(n) => gauss_legendre_quadrature(f, n, (a, b)),
         Integral::NewtonCotes(n) => newton_cotes_quadrature(f, n, (a, b)),
         method => gauss_kronrod_quadrature_optimized(f, (a, b), method),
+    }
+}
+
+/// Maps an integral over an infinite interval to `quad` over (0, 1)
+fn integrate_infinite<F, Y, Q>(f: F, (a, b): (f64, f64), quad: Q) -> Y
+where
+    F: Fn(f64) -> Y,
+    Y: GKIntegrable,
+    Q: Fn(&dyn Fn(f64) -> Y) -> Y,
+{
+    assert!(
+        !a.is_nan() && !b.is_nan(),
+        "integrate: bounds must not be NaN"
+    );
+    if a == b {
+        return Y::ZERO;
+    }
+    if a > b {
+        return integrate_infinite(f, (b, a), quad) * -1f64;
+    }
+    // `quad` can skip values that aren't finite, so keep the first one, and stop the subdivision
+    let not_finite = RefCell::new(None);
+    // x = (1 - t) / t, dx = dt / t^2
+    let on_half_line = |g: &dyn Fn(f64) -> Y| {
+        let result = quad(&|t: f64| {
+            if not_finite.borrow().is_some() {
+                return Y::ZERO;
+            }
+            let y = g((1f64 - t) / t) * (1f64 / (t * t));
+            if !y.is_finite() {
+                *not_finite.borrow_mut() = Some(y.clone());
+            }
+            y
+        });
+        not_finite.borrow_mut().take().unwrap_or(result)
+    };
+    if b.is_finite() {
+        on_half_line(&|x| f(b - x))
+    } else if a.is_finite() {
+        on_half_line(&|x| f(a + x))
+    } else {
+        on_half_line(&|x| f(x) + f(-x))
     }
 }
 
@@ -322,12 +391,19 @@ where
     S: Into<f64>,
     Y: GKIntegrable,
 {
+    let (a, b) = (a.into(), b.into());
+    if a.is_infinite() || b.is_infinite() {
+        return integrate_infinite(f, (a, b), |g| {
+            gauss_kronrod_quadrature(g, (0f64, 1f64), method)
+        });
+    }
+
     let (g, k) = method.get_gauss_kronrod_order();
     let tol = method.get_tol();
     let max_iter = method.get_max_iter();
     let mut I = Y::ZERO;
     let mut S: Vec<(f64, f64, f64, u32)> = vec![];
-    S.push((a.into(), b.into(), tol, max_iter));
+    S.push((a, b, tol, max_iter));
 
     while let Some((a, b, tol, max_iter)) = S.pop() {
         let G = gauss_legendre_quadrature(f, g as usize, (a, b));
@@ -338,7 +414,9 @@ where
         } else {
             tol
         };
-        if (G.clone() - K).is_within_tol(tol_curr) || a == b || max_iter == 0 {
+        let error = G.clone() - K;
+        // The error and a relative tolerance are both 0 where f is 0
+        if error.is_within_tol(tol_curr) || error.gk_norm() == 0f64 || a == b || max_iter == 0 {
             if !G.is_finite() {
                 return G;
             }
@@ -382,6 +460,12 @@ where
     // Handle zero-width interval initially
     if a_f64 == b_f64 {
         return Y::ZERO;
+    }
+
+    if a_f64.is_infinite() || b_f64.is_infinite() {
+        return integrate_infinite(f, (a_f64, b_f64), |g| {
+            gauss_kronrod_quadrature_optimized(g, (0f64, 1f64), method)
+        });
     }
 
     // Push the initial interval onto the stack
@@ -492,12 +576,36 @@ where
         f_evals.push(f(xm + xh * node));
     }
 
+    let (G, K) = gauss_kronrod_sums(&f_evals, gauss_weights, kronrod_weights);
+    let (mut G, mut K) = (G * xh, K * xh);
+    if !(G.is_finite() && K.is_finite()) && f_evals.iter().all(|y| y.is_finite()) {
+        // The weights add up to 2, so the sums can overflow even if G and K don't
+        for y in f_evals.iter_mut() {
+            *y = y.clone() * 0.0625;
+        }
+        let sums = gauss_kronrod_sums(&f_evals, gauss_weights, kronrod_weights);
+        G = sums.0 * xh * 16f64;
+        K = sums.1 * xh * 16f64;
+    }
+
+    let error_estimate = G.clone() - K.clone();
+
+    (G, K, error_estimate)
+}
+
+/// Weighted sums of the values at the Kronrod nodes, for the Gauss and the Kronrod rule
+fn gauss_kronrod_sums<Y>(f_evals: &[Y], gauss_weights: &[f64], kronrod_weights: &[f64]) -> (Y, Y)
+where
+    Y: GKIntegrable,
+{
+    let g = gauss_weights.len();
+    let k = f_evals.len();
+
     // 5. Calculate Kronrod sum (K)
     let mut kronrod_sum = Y::ZERO;
     for i in 0..k {
         kronrod_sum = kronrod_sum + f_evals[i].clone() * kronrod_weights[i];
     }
-    let K = kronrod_sum * xh;
 
     // 6. Calculate Gauss sum (G) using stored evaluations and Gauss weights
     // The Gauss nodes are a subset of the Kronrod nodes, but their position
@@ -561,12 +669,7 @@ where
         gauss_sum = gauss_sum + f_sum_pair * weight_g_pair;
     }
 
-    let G = gauss_sum * xh;
-
-    // 7. Calculate Error Estimate (G - K)
-    let error_estimate = G.clone() - K.clone();
-
-    (G, K, error_estimate)
+    (gauss_sum, kronrod_sum)
 }
 
 // =============================================================================

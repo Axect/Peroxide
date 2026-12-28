@@ -163,3 +163,75 @@ fn test_endpoint_independence() {
     let right: f64 = integrate(f, (1.7, 3.0), m());
     assert_close(full, left + right);
 }
+
+#[test]
+fn test_infinite_intervals() {
+    let inf = f64::INFINITY;
+    type Case = (fn(f64) -> f64, (f64, f64), f64);
+    let cases: [Case; 7] = [
+        (|x| (-x * x).exp(), (-inf, inf), PI.sqrt()),
+        (|x| (-x).exp(), (0.0, inf), 1.0),
+        (|x| (-x).exp(), (3.0, inf), (-3f64).exp()),
+        (|x| x.exp(), (-inf, -1.0), (-1f64).exp()),
+        // Slowly decaying
+        (|x| 1.0 / (1.0 + x * x), (-inf, inf), PI),
+        (|x| 1.0 / (x * x), (2.0, inf), 0.5),
+        // Reversed
+        (|x| (-x).exp(), (inf, 0.0), -1.0),
+    ];
+    for (f, interval, expected) in cases {
+        for m in gk_methods(1e-10) {
+            assert_close(integrate(f, interval, m), expected);
+            assert_close(gauss_kronrod_quadrature(f, interval, m), expected);
+        }
+        assert_close(integrate(f, interval, G7K15(1e-12, 20)), expected);
+    }
+    assert_eq!(integrate(|x: f64| x, (inf, inf), G7K15(1e-8, 20)), 0.0);
+}
+
+#[test]
+fn test_infinite_interval_propagates_non_finite_values() {
+    // NaN only far from the origin, and everywhere
+    let fs: [fn(f64) -> f64; 2] = [|x| x.exp() * (-x * x).exp(), |_| f64::NAN];
+    for f in fs {
+        for m in [G7K15R(1e-8, 50), G7K15(1e-8, 50)] {
+            let interval = (0.0, f64::INFINITY);
+            assert!(integrate(f, interval, m).is_nan());
+            assert!(gauss_kronrod_quadrature(f, interval, m).is_nan());
+        }
+    }
+}
+
+#[test]
+fn test_values_close_to_overflow() {
+    for m in gk_methods(1e-10) {
+        let r = integrate(
+            |x: f64| 1e308 / (1.0 + x) / (1.0 + x),
+            (0.0, f64::INFINITY),
+            m,
+        );
+        assert_close(r / 1e308, 1.0);
+        assert_close(integrate(|_: f64| 1e308, (0.0, 1.0), m) / 1e308, 1.0);
+    }
+}
+
+#[test]
+#[should_panic(expected = "NaN")]
+fn test_infinite_interval_rejects_nan_bound() {
+    integrate(
+        |x: f64| (-x * x).exp(),
+        (f64::NAN, f64::INFINITY),
+        G7K15(1e-8, 20),
+    );
+}
+
+#[cfg(feature = "complex")]
+#[test]
+fn test_infinite_interval_complex() {
+    // Fourier transform of a Gaussian
+    let f = |x: f64| C64::new(0.0, 2.0 * x).exp() * (-x * x).exp();
+    let interval = (f64::NEG_INFINITY, f64::INFINITY);
+    let r: C64 = integrate(f, interval, G15K31(1e-12, 20));
+    assert_close(r.re, PI.sqrt() / E);
+    assert_close(r.im, 0.0);
+}
