@@ -14,7 +14,7 @@ use peroxide_num::{ExpLogOps, PowOps, TrigOps};
 use crate::traits::matrix::UPLO;
 use crate::{
     complex::C64,
-    structure::matrix::{matrix, Matrix, Shape},
+    structure::matrix::{matrix, Matrix, MatrixIter, Shape},
     traits::fp::{FPMatrix, FPVector},
     traits::general::Algorithm,
     traits::math::{InnerProduct, LinearOp, MatrixProduct, Norm, Normed, Vector},
@@ -54,6 +54,29 @@ pub struct ComplexMatrix {
     pub(crate) row: usize,
     pub(crate) col: usize,
     pub(crate) shape: Shape,
+}
+
+impl<'a> IntoIterator for &'a ComplexMatrix {
+    type Item = &'a C64;
+    type IntoIter = MatrixIter<'a, C64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Row by row, like [`ComplexMatrix::iter`]
+impl IntoIterator for ComplexMatrix {
+    type Item = C64;
+    type IntoIter = std::vec::IntoIter<C64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        if self.shape == Shape::Row || self.data.is_empty() {
+            self.data.into_iter()
+        } else {
+            self.change_shape().data.into_iter()
+        }
+    }
 }
 
 impl ComplexMatrix {
@@ -97,6 +120,38 @@ impl ComplexMatrix {
     /// ```
     pub fn trace(&self) -> C64 {
         self.diag().into_iter().sum()
+    }
+
+    /// Matrix exponential
+    ///
+    /// It is computed by scaling and squaring with Padé approximants. For the exponential of
+    /// each element, use `exp` of [`ExpLogOps`].
+    ///
+    /// # Panics
+    /// Panics if the matrix is not square, or contains NaN or infinity.
+    ///
+    /// # Examples
+    /// ```rust
+    /// use peroxide::fuga::*;
+    /// use peroxide::complex::matrix::cmatrix;
+    ///
+    /// // exp(-i t X) = cos(t) I - i sin(t) X for the Pauli matrix X
+    /// let t = 0.5f64;
+    /// let (o, x) = (C64::new(0f64, 0f64), C64::new(0f64, -t));
+    /// let u = cmatrix(vec![o, x, x, o], 2, 2, Row).expm();
+    /// assert!((u[(0, 0)] - C64::new(t.cos(), 0f64)).norm() < 1e-15);
+    /// assert!((u[(0, 1)] - C64::new(0f64, -t.sin())).norm() < 1e-15);
+    /// ```
+    pub fn expm(&self) -> Self {
+        crate::numerical::expm::expm(self, C64::norm, |a, b| a * b)
+    }
+
+    /// Iterator over the elements, row by row
+    ///
+    /// The order doesn't depend on the layout. To visit the elements in storage order, use
+    /// [`as_slice`](MatrixTrait::as_slice) or [`as_mut_slice`](MatrixTrait::as_mut_slice).
+    pub fn iter(&self) -> MatrixIter<'_, C64> {
+        MatrixIter::new(&self.data, self.row, self.col, self.shape)
     }
 
     /// Hermitian conjugate (conjugate transpose)

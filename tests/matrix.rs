@@ -179,3 +179,38 @@ fn test_trace() {
     // layout independence
     assert_eq!(a.change_shape().trace(), 5f64);
 }
+
+#[test]
+fn test_iter_is_row_by_row() {
+    let a = ml_matrix("1 2 3;4 5 6");
+    let expected = [1f64, 2f64, 3f64, 4f64, 5f64, 6f64];
+    for a in [a.clone(), a.change_shape()] {
+        assert!(a.iter().eq(&expected));
+        assert!((&a).into_iter().rev().eq(expected.iter().rev()));
+        assert_eq!(a.iter().len(), 6);
+        assert_eq!(a.iter().nth(4), Some(&5f64));
+
+        let mut sum = 0f64;
+        for x in &a {
+            sum += x;
+        }
+        assert_eq!(sum, 21f64);
+        assert_eq!(a.into_iter().collect::<Vec<f64>>(), expected);
+    }
+
+    let empty = matrix(Vec::<f64>::new(), 0, 3, Col);
+    assert_eq!(empty.iter().next(), None);
+    assert_eq!(empty.into_iter().next(), None);
+}
+
+#[cfg(feature = "complex")]
+#[test]
+fn test_complex_iter_is_row_by_row() {
+    use peroxide::complex::matrix::cmatrix;
+
+    let z = |x: f64| C64::new(x, -x);
+    let a = cmatrix(vec![z(1f64), z(3f64), z(2f64), z(4f64)], 2, 2, Col);
+    let expected = [z(1f64), z(2f64), z(3f64), z(4f64)];
+    assert!(a.iter().eq(&expected));
+    assert_eq!(a.into_iter().collect::<Vec<C64>>(), expected);
+}

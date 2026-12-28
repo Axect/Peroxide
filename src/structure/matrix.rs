@@ -826,6 +826,124 @@ impl Matrix {
     pub fn trace(&self) -> f64 {
         self.diag().iter().sum()
     }
+
+    /// Matrix exponential
+    ///
+    /// It is computed by scaling and squaring with Padé approximants. For the exponential of
+    /// each element, use `exp` of [`ExpLogOps`].
+    ///
+    /// # Panics
+    /// Panics if the matrix is not square, or contains NaN or infinity.
+    ///
+    /// # Examples
+    /// ```
+    /// use peroxide::fuga::*;
+    ///
+    /// // Generator of rotations
+    /// let t = 0.5;
+    /// let a = matrix(vec![0f64, -t, t, 0f64], 2, 2, Row);
+    /// let r = matrix(vec![t.cos(), -t.sin(), t.sin(), t.cos()], 2, 2, Row);
+    /// assert_eq!(a.expm(), r); // Nearly equal
+    /// ```
+    pub fn expm(&self) -> Self {
+        crate::numerical::expm::expm(self, f64::abs, |a, b| a * b)
+    }
+
+    /// Iterator over the elements, row by row
+    ///
+    /// The order doesn't depend on the layout. To visit the elements in storage order, use
+    /// [`as_slice`](MatrixTrait::as_slice) or [`as_mut_slice`](MatrixTrait::as_mut_slice).
+    ///
+    /// # Examples
+    /// ```
+    /// use peroxide::fuga::*;
+    ///
+    /// let a = matrix(vec![1f64, 3f64, 2f64, 4f64], 2, 2, Col);
+    /// assert_eq!(a.iter().sum::<f64>(), 10f64);
+    /// assert_eq!(a.into_iter().collect::<Vec<f64>>(), vec![1f64, 2f64, 3f64, 4f64]);
+    /// ```
+    pub fn iter(&self) -> MatrixIter<'_, f64> {
+        MatrixIter::new(&self.data, self.row, self.col, self.shape)
+    }
+}
+
+/// Iterator over the elements of a matrix, row by row
+///
+/// It is created by `iter` of `Matrix` or `ComplexMatrix`.
+#[derive(Debug, Clone)]
+pub struct MatrixIter<'a, T> {
+    data: &'a [T],
+    row: usize,
+    col: usize,
+    shape: Shape,
+    range: std::ops::Range<usize>,
+}
+
+impl<'a, T> MatrixIter<'a, T> {
+    pub(crate) fn new(data: &'a [T], row: usize, col: usize, shape: Shape) -> Self {
+        MatrixIter {
+            data,
+            row,
+            col,
+            shape,
+            range: 0..data.len(),
+        }
+    }
+
+    /// The `k`-th element row by row
+    fn get(&self, k: usize) -> &'a T {
+        match self.shape {
+            Row => &self.data[k],
+            Col => &self.data[k % self.col * self.row + k / self.col],
+        }
+    }
+}
+
+impl<'a, T> Iterator for MatrixIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.range.next().map(|k| self.get(k))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.range.size_hint()
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.range.nth(n).map(|k| self.get(k))
+    }
+}
+
+impl<T> DoubleEndedIterator for MatrixIter<'_, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.range.next_back().map(|k| self.get(k))
+    }
+}
+
+impl<T> ExactSizeIterator for MatrixIter<'_, T> {}
+
+impl<'a> IntoIterator for &'a Matrix {
+    type Item = &'a f64;
+    type IntoIter = MatrixIter<'a, f64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Row by row, like [`Matrix::iter`]
+impl IntoIterator for Matrix {
+    type Item = f64;
+    type IntoIter = std::vec::IntoIter<f64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        if self.shape == Row || self.data.is_empty() {
+            self.data.into_iter()
+        } else {
+            self.change_shape().data.into_iter()
+        }
+    }
 }
 
 // =============================================================================

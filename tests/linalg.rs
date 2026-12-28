@@ -308,3 +308,89 @@ fn test_solve() {
         assert!(eq_vec(&x, &d, 1e-6));
     }
 }
+
+fn assert_expm(a: &Matrix, expected: &[f64], tol: f64) {
+    for a in [a.clone(), a.change_shape()] {
+        for (x, e) in a.expm().iter().zip(expected) {
+            assert!((x - e).abs() <= tol * e.abs(), "{} != {}", x, e);
+        }
+    }
+}
+
+#[test]
+fn test_expm_rotation() {
+    // Every order of the approximant, and squaring
+    for t in [1e-3, 0.1, 0.5, 1.5, 3f64, 50f64] {
+        let (s, c) = t.sin_cos();
+        let a = matrix(vec![0f64, -t, t, 0f64], 2, 2, Row);
+        assert_expm(&a, &[c, -s, s, c], 1e-13);
+    }
+}
+
+#[test]
+fn test_expm_reference_values() {
+    // Reference values from mpmath
+    let a = ml_matrix("1 9 2;3 1 8;4 2 1");
+    let expected = [
+        8683.604657258258,
+        11066.707148642452,
+        11570.16732579419,
+        7617.977607051326,
+        9708.580802694043,
+        10150.260176565336,
+        5459.496142821087,
+        6957.774671333156,
+        7274.262457284054,
+    ];
+    assert_expm(&a, &expected, 1e-13);
+}
+
+#[test]
+fn test_expm_special_matrices() {
+    assert_expm(&zeros(3, 3), eye(3).as_slice(), 0f64);
+    assert_expm(&ml_matrix("2"), &[2f64.exp()], 1e-15);
+
+    // Nilpotent: I + A + A^2 / 2
+    let a = ml_matrix("0 1 2;0 0 3;0 0 0");
+    let expected = [1f64, 1f64, 3.5, 0f64, 1f64, 3f64, 0f64, 0f64, 1f64];
+    assert_expm(&a, &expected, 1e-15);
+
+    // The norm is much larger than the eigenvalues
+    let a = matrix(vec![1f64, 1e6, 0f64, -1f64], 2, 2, Row);
+    let (e, s) = (1f64.exp(), 1f64.sinh());
+    assert_expm(&a, &[e, 1e6 * s, 0f64, 1f64 / e], 1e-14);
+
+    // The powers overflow
+    assert_expm(&(eye(2) * -1e60), &[0f64; 4], 0f64);
+}
+
+#[test]
+#[should_panic(expected = "square")]
+fn test_expm_rejects_non_square() {
+    zeros(2, 3).expm();
+}
+
+#[test]
+#[should_panic(expected = "NaN")]
+fn test_expm_rejects_nan() {
+    matrix(vec![1f64, f64::NAN, 2f64, 3f64], 2, 2, Row).expm();
+}
+
+#[cfg(feature = "complex")]
+#[test]
+fn test_complex_expm() {
+    use peroxide::complex::matrix::cmatrix;
+
+    // exp(-i t (X + Z) / sqrt(2)) = cos(t) I - i sin(t) (X + Z) / sqrt(2) for Pauli matrices
+    for t in [1e-3, 0.5, 3f64, 50f64] {
+        let r = 0.5f64.sqrt();
+        let h = |c: f64| C64::new(0f64, -c * r);
+        let a = cmatrix(vec![h(t), h(t), h(t), h(-t)], 2, 2, Col);
+        let (s, c) = t.sin_cos();
+        let c = C64::new(c, 0f64);
+        let expected = [c + h(s), h(s), h(s), c + h(-s)];
+        for (x, e) in a.expm().iter().zip(&expected) {
+            assert!((x - e).norm() < 1e-13, "t = {}: {} != {}", t, x, e);
+        }
+    }
+}
