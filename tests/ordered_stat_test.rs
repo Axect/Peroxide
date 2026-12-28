@@ -77,3 +77,28 @@ fn quantile_length_test() {
 
     assert!(q1.iter().zip(q2.iter()).all(|(x, y)| *x == *y));
 }
+
+#[test]
+fn median_of_all_lengths_test() {
+    for n in 1..=1000 {
+        let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        assert_eq!(x.median(), (n - 1) as f64 / 2f64, "length {}", n);
+    }
+}
+
+#[test]
+fn quantile_at_whole_position_test() {
+    // q * n is a whole number k, so Type1 is the k-th value and Type2 is the
+    // mean of the k-th and the next value.
+    for (n, q, k) in [
+        (10, 0.3, 3),
+        (35, 0.2, 7),
+        (55, 0.8, 44),
+        (70, 0.1, 7),
+        (98, 0.5, 49),
+    ] {
+        let x: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+        assert_eq!(x.quantile(q, Type1), k as f64, "n = {}, q = {}", n, q);
+        assert_eq!(x.quantile(q, Type2), k as f64 + 0.5, "n = {}, q = {}", n, q);
+    }
+}
