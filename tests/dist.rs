@@ -71,6 +71,48 @@ fn test_binomial_cdf_domain() {
 }
 
 #[test]
+fn test_beta_gamma_lognormal_off_support() {
+    let b = Beta(2.0, 5.0);
+    let g = Gamma(2.0, 1.0);
+    let l = LogNormal(0.0, 1.0);
+
+    // pdf was negative or positive, cdf panicked
+    for x in [-3.0, -1.0, -0.5] {
+        assert_eq!(b.pdf(x), 0f64);
+        assert_eq!(b.cdf(x), 0f64);
+        assert_eq!(g.pdf(x), 0f64);
+        assert_eq!(g.cdf(x), 0f64);
+        assert_eq!(l.pdf(x), 0f64);
+        assert_eq!(l.cdf(x), 0f64);
+    }
+    for x in [1.5, 3.0] {
+        assert_eq!(b.pdf(x), 0f64);
+        assert_eq!(b.cdf(x), 1f64);
+    }
+
+    // The ends of the support
+    assert!(nearly_eq(Beta(1.0, 3.0).pdf(0.0), 3f64));
+    assert!(nearly_eq(Beta(3.0, 1.0).pdf(1.0), 3f64));
+    assert_eq!(Beta(0.5, 3.0).pdf(0.0), f64::INFINITY);
+    assert!(nearly_eq(Gamma(1.0, 2.0).pdf(0.0), 2f64));
+    assert_eq!(Gamma(0.5, 2.0).pdf(0.0), f64::INFINITY);
+}
+
+#[test]
+fn test_beta_gamma_pdf_large_parameters() {
+    // Reference values from scipy.stats. Gamma was inf or NaN, Beta was inf.
+    assert!(nearly_eq(Gamma(150.0, 1.0).pdf(150.0), 0.03255540945683455));
+    assert!(nearly_eq(Gamma(172.0, 1.0).pdf(160.0), 0.02106792794873016));
+    assert!(nearly_eq(Gamma(100.0, 3.0).pdf(30.0), 0.07773608475047353));
+    assert!(nearly_eq(
+        Gamma(1000.0, 1.0).pdf(1000.0),
+        0.012614611348719664
+    ));
+    assert!(nearly_eq(Beta(1000.0, 1000.0).pdf(0.5), 35.678022291708636));
+    assert!(nearly_eq(Beta(600.0, 400.0).pdf(0.61), 21.06219818079109));
+}
+
+#[test]
 fn test_dirichlet() {
     let dir = MVDist::Dirichlet(vec![1.0, 2.0, 3.0]);
     dir.sample(10).print();
