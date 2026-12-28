@@ -102,3 +102,11 @@ fn quantile_at_whole_position_test() {
         assert_eq!(x.quantile(q, Type2), k as f64 + 0.5, "n = {}, q = {}", n, q);
     }
 }
+
+#[test]
+fn quantile_close_to_one_test() {
+    let x: Vec<f64> = (1..=10).map(|i| i as f64).collect();
+    let q = 1f64 - f64::EPSILON / 2f64;
+    assert_eq!(x.quantile(q, Type1), 10f64);
+    assert_eq!(x.quantile(q, Type2), 10f64);
+}

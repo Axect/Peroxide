@@ -637,7 +637,7 @@ fn quantile_mut(v: &mut [f64], q: f64, t: QType) -> f64 {
         Type1 => {
             let k = if q == 0f64 {
                 0
-            } else if q == 1f64 {
+            } else if k == l {
                 l - 1
             } else if !is_whole {
                 k
@@ -650,7 +650,7 @@ fn quantile_mut(v: &mut [f64], q: f64, t: QType) -> f64 {
             if q == 0f64 {
                 let k = 0;
                 *kth_by(v, k, |x, y| x.partial_cmp(y).unwrap())
-            } else if q == 1f64 {
+            } else if k == l {
                 let k = l - 1;
                 *kth_by(v, k, |x, y| x.partial_cmp(y).unwrap())
             } else if !is_whole {
