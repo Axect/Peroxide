@@ -220,7 +220,7 @@ pub use rand::prelude::*;
 // =============================================================================
 pub use crate::numerical::integral::Integral::{
     GaussLegendre, NewtonCotes, G10K21, G10K21R, G15K31, G15K31R, G20K41, G20K41R, G25K51, G25K51R,
-    G30K61, G30K61R, G7K15, G7K15R,
+    G30K61, G30K61R, G7K15, G7K15R, QAGS, QAGSR,
 };
 pub use crate::numerical::spline::SlopeMethod::{Akima, Quadratic};
 pub use crate::statistics::stat::Metric::*;

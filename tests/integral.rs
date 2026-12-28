@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::f64::consts::{E, FRAC_PI_2, PI};
 
 use peroxide::fuga::*;
@@ -234,4 +235,94 @@ fn test_infinite_interval_complex() {
     let r: C64 = integrate(f, interval, G15K31(1e-12, 20));
     assert_close(r.re, PI.sqrt() / E);
     assert_close(r.im, 0.0);
+}
+
+#[test]
+fn test_qags_singularities() {
+    let inf = f64::INFINITY;
+    type Case = (fn(f64) -> f64, (f64, f64), f64);
+    let cases: [Case; 12] = [
+        (|x| 1.0 / x.sqrt(), (0.0, 1.0), 2.0),
+        (|x| x.ln() / x.sqrt(), (0.0, 1.0), -4.0),
+        (|x| x.powf(-0.9), (0.0, 1.0), 10.0),
+        // At the upper end, at both ends, and away from 0
+        (|x| 1.0 / (1.0 - x).sqrt(), (0.0, 1.0), 2.0),
+        (|x| 1.0 / (x * (1.0 - x)).sqrt(), (0.0, 1.0), PI),
+        (|x| 1.0 / (x - 1.0).sqrt(), (1.0, 2.0), 2.0),
+        // Reversed
+        (|x| 1.0 / x.sqrt(), (1.0, 0.0), -2.0),
+        // Slowly decaying
+        (|x| x.powf(-1.5), (1.0, inf), 2.0),
+        (|x| (-x).exp() / x.sqrt(), (0.0, inf), 1.772453850905516),
+        // Smooth, oscillating, and with a jump
+        (|x| (-x * x).exp(), (-inf, inf), 1.772453850905516),
+        (|x| (50.0 * x).sin(), (0.0, 3.0), 0.006014983870432491),
+        (|x| if x < 0.3 { 0.0 } else { 1.0 }, (0.0, 1.0), 0.7),
+    ];
+    for (f, interval, expected) in cases {
+        for m in [QAGSR(1e-10, 100), QAGS(1e-10, 100)] {
+            assert_close(integrate(f, interval, m), expected);
+            assert_close(gauss_kronrod_quadrature(f, interval, m), expected);
+        }
+    }
+}
+
+#[test]
+fn test_qags_limits() {
+    let count = Cell::new(0);
+    let f = |x: f64| {
+        count.set(count.get() + 1);
+        1.0 / x
+    };
+    // Diverges: 21 evaluations for the first interval, and 42 for each bisection
+    let r: f64 = gauss_kronrod_quadrature_optimized(f, (0.0, 1.0), QAGS(1e-10, 10));
+    assert!(r.is_finite());
+    assert_eq!(count.get(), 21 + 9 * 42);
+
+    let r = integrate(|_: f64| f64::NAN, (0.0, 1.0), QAGS(1e-10, 100));
+    assert!(r.is_nan());
+    assert_eq!(integrate(|_: f64| 0.0, (0.0, 1.0), QAGSR(1e-10, 100)), 0.0);
+
+    // Empty interval at a singularity
+    let f = |x: f64| 1.0 / x.sqrt();
+    assert_eq!(integrate(f, (0.0, 0.0), QAGS(1e-10, 100)), 0.0);
+    assert_eq!(
+        gauss_kronrod_quadrature(f, (0.0, 0.0), QAGS(1e-10, 100)),
+        0.0
+    );
+
+    // Every limit
+    for limit in (0..50).chain([u32::MAX]) {
+        for m in [QAGS(1e-10, limit), QAGSR(1e-10, limit)] {
+            let r = integrate(|x: f64| 1.0 / (x * (1.0 - x)).sqrt(), (0.0, 1.0), m);
+            let tol = if limit < 20 { 1.0 } else { 1e-9 };
+            assert!((r - PI).abs() < tol, "limit {}: {}", limit, r);
+        }
+    }
+}
+
+#[test]
+fn test_qags_close_to_overflow() {
+    let m = QAGSR(1e-10, 100);
+    assert_close(integrate(|_: f64| 1e308, (0.0, 1.0), m) / 1e308, 1.0);
+
+    // Only the error estimate overflows
+    let r = integrate(|x: f64| 1e308 * (1000.0 * (x - 0.48)).tanh(), (0.0, 1.0), m);
+    assert_close(r / 1e308, 0.04);
+
+    // The sum of the ends overflows, and then their difference
+    let r = integrate(|x: f64| 1.0 / x, (1e308, 1.5e308), m);
+    assert_close(r, 1.5f64.ln());
+    let r = integrate(|x: f64| (x / 1e308).powi(2) / 1e308, (-1e308, 1e308), m);
+    assert_close(r, 2.0 / 3.0);
+}
+
+#[cfg(feature = "complex")]
+#[test]
+fn test_qags_complex() {
+    // Fresnel integrals. Reference values from scipy
+    let f = |x: f64| C64::new(0.0, x).exp() / x.sqrt();
+    let r: C64 = integrate(f, (0.0, 1.0), QAGSR(1e-12, 100));
+    assert_close(r.re, 1.809048475800544);
+    assert_close(r.im, 0.620536603446763);
 }
