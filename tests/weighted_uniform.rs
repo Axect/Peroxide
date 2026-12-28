@@ -15,6 +15,43 @@ fn test_stats() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn test_cdf_inside_interval() -> Result<(), Box<dyn std::error::Error>> {
+    let unif = WeightedUniform::new(vec![2f64, 1f64], vec![0f64, 3f64, 6f64])?;
+    let x = [-1f64, 0f64, 1.5, 3f64, 4.5, 6f64, 7f64];
+    let expected = [0f64, 0f64, 3f64 / 9f64, 6f64 / 9f64, 7.5 / 9f64, 1f64, 1f64];
+    for (x, y) in x.iter().zip(expected.iter()) {
+        assert!((unif.cdf(*x) - y).abs() < 1e-15, "cdf({})", x);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_zero_weight_gap() -> Result<(), Box<dyn std::error::Error>> {
+    let unif = WeightedUniform::new(vec![1f64, 0f64, 3f64], vec![0f64, 1f64, 2f64, 3f64])?;
+    assert_eq!(unif.pdf(0.5), 0.25);
+    assert_eq!(unif.pdf(1.5), 0f64);
+    assert_eq!(unif.pdf(2.5), 0.75);
+    assert_eq!(unif.cdf(1.5), 0.25);
+    assert_eq!(unif.cdf(2.5), 0.625);
+
+    Ok(())
+}
+
+#[test]
+fn test_sample_unequal_widths() -> Result<(), Box<dyn std::error::Error>> {
+    // Equal densities on [0, 1] and [1, 10] are the uniform distribution on [0, 10]
+    let unif = WeightedUniform::new(vec![1f64, 1f64], vec![0f64, 1f64, 10f64])?;
+    let mut rng = smallrng_from_seed(42);
+    let sample = unif.sample_with_rng(&mut rng, 100_000);
+    let frac = sample.iter().filter(|&&x| x < 1f64).count() as f64 / 1e5;
+    assert!((frac - unif.cdf(1f64)).abs() < 0.01, "frac: {}", frac);
+    assert!((sample.mean() - unif.mean()).abs() < 0.05);
+
+    Ok(())
+}
+
+#[test]
 fn test_max_pool_1d() -> Result<(), Box<dyn std::error::Error>> {
     let w = WeightedUniform::from_max_pool_1d(f, (-2f64, 3f64), 10, 1e-5)?;
     println!("{:?}", w.intervals());

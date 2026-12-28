@@ -1024,7 +1024,14 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
 
 impl RNG for WeightedUniform<f64> {
     fn sample_with_rng<R: Rng + Clone>(&self, rng: &mut R, n: usize) -> Vec<f64> {
-        let w = WeightedAliasIndex::new(self.weights.clone()).unwrap();
+        // The weights are densities, so an interval has probability weight * width
+        let probs: Vec<f64> = self
+            .weights
+            .iter()
+            .zip(self.intervals.iter())
+            .map(|(w, (a, b))| w * (b - a))
+            .collect();
+        let w = WeightedAliasIndex::new(probs).unwrap();
         let mut rng_clip = rng.clone();
         let ics: Vec<usize> = w.sample_iter(&mut rng_clip).take(n).collect();
         *rng = rng_clip;
@@ -1043,21 +1050,19 @@ impl RNG for WeightedUniform<f64> {
             return 0f64;
         }
         let idx = find_interval(self.intervals(), x);
+        if x < self.intervals[idx].0 {
+            // x is in a gap left by an interval of zero weight
+            return 0f64;
+        }
         self.weights[idx] / self.sum
     }
 
     fn cdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64 {
         let x: f64 = x.into();
-        if x < self.intervals[0].0 {
-            return 0f64;
-        } else if x > self.intervals[self.intervals.len() - 1].1 {
-            return 1f64;
-        }
-        let idx = find_interval(self.intervals(), x);
-        self.weights[0..=idx]
+        self.weights
             .iter()
-            .zip(self.intervals[0..=idx].iter())
-            .fold(0f64, |acc, (w, (a, b))| acc + w * (b - a))
+            .zip(self.intervals.iter())
+            .fold(0f64, |acc, (w, (a, b))| acc + w * (x.max(*a).min(*b) - a))
             / self.sum
     }
 }
