@@ -3735,7 +3735,7 @@ impl LinearAlgebra<Matrix> for Matrix {
                     }
                     let z = l.forward_subs(&v);
                     let mut y = u.back_subs(&z);
-                    for (r, &s) in q.iter().enumerate() {
+                    for (r, &s) in q.iter().enumerate().rev() {
                         y.swap(r, s);
                     }
                     unsafe {
