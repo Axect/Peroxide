@@ -4679,10 +4679,10 @@ fn lapack_dgesvd_job(mat: &Matrix, job: u8) -> Option<DGESVD> {
             let lda = m;
             let mut s = vec![0f64; m.min(n) as usize];
             let ldu = m;
-            // The lengths can exceed i32::MAX even if the dimensions don't
-            let mut u = vec![0f64; ldu as usize * u_col as usize];
+            // The lengths can overflow even if the dimensions don't
+            let mut u = vec![0f64; (ldu as usize).checked_mul(u_col as usize)?];
             let ldvt = vt_row;
-            let mut vt = vec![0f64; ldvt as usize * n as usize];
+            let mut vt = vec![0f64; (ldvt as usize).checked_mul(n as usize)?];
             let mut work = vec![0f64; mat.col];
             let lwork = -1i32;
             let mut info = 0i32;
