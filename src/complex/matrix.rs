@@ -128,7 +128,8 @@ impl ComplexMatrix {
     /// each element, use `exp` of [`ExpLogOps`].
     ///
     /// A matrix with a huge norm needs many squarings, which can make the result inaccurate if the
-    /// scales in the matrix differ greatly. For triangular matrices, the diagonal is always accurate.
+    /// scales in the matrix differ greatly. For triangular matrices, the diagonal is recomputed from
+    /// the exponential of a scalar at each squaring.
     ///
     /// # Panics
     /// Panics if the matrix is not square, or contains NaN or infinity.
