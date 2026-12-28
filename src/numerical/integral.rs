@@ -1,6 +1,7 @@
 use crate::structure::polynomial::{lagrange_polynomial, Calculus, Polynomial};
 use crate::traits::fp::FPVector;
 use crate::util::non_macro::seq;
+use std::cell::RefCell;
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Integral {
@@ -263,6 +264,13 @@ impl GKIntegrable for f64 {
 /// A peak that is narrow or far from there can be missed, since the first evaluation points are
 /// spread over the entire interval. If you know where it is, split the interval at the peak.
 ///
+/// * If `f` returns NaN or infinity anywhere, so does `integrate`. Note that factors can overflow far
+///   from the origin: use `(x - x * x).exp()` instead of `x.exp() * (-x * x).exp()`.
+/// * For a huge finite end, like 1e30, `f` can't be resolved close to it, since `a + x` is rounded.
+///   Shift the variable in that case.
+/// * From -infinity to infinity, `f(x) + f(-x)` is integrated. The result can be finite even if the
+///   integral diverges, for example 0 for `f(x) = x`.
+///
 /// ```
 /// use peroxide::fuga::*;
 /// use std::f64::consts::PI;
@@ -289,17 +297,35 @@ where
 fn integrate_infinite<F, Y, Q>(f: F, (a, b): (f64, f64), quad: Q) -> Y
 where
     F: Fn(f64) -> Y,
-    Y: GLKIntegrable,
+    Y: GKIntegrable,
     Q: Fn(&dyn Fn(f64) -> Y) -> Y,
 {
+    assert!(
+        !a.is_nan() && !b.is_nan(),
+        "integrate: bounds must not be NaN"
+    );
     if a == b {
         return Y::ZERO;
     }
     if a > b {
         return integrate_infinite(f, (b, a), quad) * -1f64;
     }
+    // `quad` can skip values that aren't finite, so keep the first one, and stop the subdivision
+    let not_finite = RefCell::new(None);
     // x = (1 - t) / t, dx = dt / t^2
-    let on_half_line = |g: &dyn Fn(f64) -> Y| quad(&|t: f64| g((1f64 - t) / t) * (1f64 / (t * t)));
+    let on_half_line = |g: &dyn Fn(f64) -> Y| {
+        let result = quad(&|t: f64| {
+            if not_finite.borrow().is_some() {
+                return Y::ZERO;
+            }
+            let y = g((1f64 - t) / t) * (1f64 / (t * t));
+            if !y.is_finite() {
+                *not_finite.borrow_mut() = Some(y.clone());
+            }
+            y
+        });
+        not_finite.borrow_mut().take().unwrap_or(result)
+    };
     if b.is_finite() {
         on_half_line(&|x| f(b - x))
     } else if a.is_finite() {
@@ -388,7 +414,9 @@ where
         } else {
             tol
         };
-        if (G.clone() - K).is_within_tol(tol_curr) || a == b || max_iter == 0 {
+        let error = G.clone() - K;
+        // The error and a relative tolerance are both 0 where f is 0
+        if error.is_within_tol(tol_curr) || error.gk_norm() == 0f64 || a == b || max_iter == 0 {
             if !G.is_finite() {
                 return G;
             }

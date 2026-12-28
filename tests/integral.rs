@@ -189,6 +189,29 @@ fn test_infinite_intervals() {
     assert_eq!(integrate(|x: f64| x, (inf, inf), G7K15(1e-8, 20)), 0.0);
 }
 
+#[test]
+fn test_infinite_interval_propagates_non_finite_values() {
+    // NaN only far from the origin, and everywhere
+    let fs: [fn(f64) -> f64; 2] = [|x| x.exp() * (-x * x).exp(), |_| f64::NAN];
+    for f in fs {
+        for m in [G7K15R(1e-8, 50), G7K15(1e-8, 50)] {
+            let interval = (0.0, f64::INFINITY);
+            assert!(integrate(f, interval, m).is_nan());
+            assert!(gauss_kronrod_quadrature(f, interval, m).is_nan());
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "NaN")]
+fn test_infinite_interval_rejects_nan_bound() {
+    integrate(
+        |x: f64| (-x * x).exp(),
+        (f64::NAN, f64::INFINITY),
+        G7K15(1e-8, 20),
+    );
+}
+
 #[cfg(feature = "complex")]
 #[test]
 fn test_infinite_interval_complex() {
