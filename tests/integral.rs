@@ -282,6 +282,26 @@ fn test_qags_limits() {
     let r = integrate(|_: f64| f64::NAN, (0.0, 1.0), QAGS(1e-10, 100));
     assert!(r.is_nan());
     assert_eq!(integrate(|_: f64| 0.0, (0.0, 1.0), QAGSR(1e-10, 100)), 0.0);
+
+    // Empty interval at a singularity
+    let f = |x: f64| 1.0 / x.sqrt();
+    assert_eq!(integrate(f, (0.0, 0.0), QAGS(1e-10, 100)), 0.0);
+    assert_eq!(
+        gauss_kronrod_quadrature(f, (0.0, 0.0), QAGS(1e-10, 100)),
+        0.0
+    );
+
+    // Every limit
+    for limit in (0..50).chain([u32::MAX]) {
+        for m in [QAGS(1e-10, limit), QAGSR(1e-10, limit)] {
+            let r = integrate(|x: f64| 1.0 / (x * (1.0 - x)).sqrt(), (0.0, 1.0), m);
+            let tol = if limit < 20 { 1.0 } else { 1e-9 };
+            assert!((r - PI).abs() < tol, "limit {}: {}", limit, r);
+        }
+    }
+
+    let r = integrate(|_: f64| 1e308, (0.0, 1.0), QAGSR(1e-10, 100));
+    assert_close(r / 1e308, 1.0);
 }
 
 #[cfg(feature = "complex")]

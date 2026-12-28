@@ -25,32 +25,52 @@ where
     F: Fn(f64) -> Y,
     Y: GKIntegrable,
 {
-    let (weights, nodes) = kronrod_table(21);
-    let (gauss_weights, _) = gauss_legendre_table(10);
+    let (_, nodes) = kronrod_table(21);
     let center = 0.5 * (a + b);
     let half = 0.5 * (b - a);
 
-    let ys: Vec<Y> = nodes.iter().map(|&x| f(center + half * x)).collect();
+    let mut ys: Vec<Y> = nodes.iter().map(|&x| f(center + half * x)).collect();
+    let result = estimate_from_values(&ys, half);
+    if result.value.is_finite() || ys.iter().any(|y| !y.is_finite()) {
+        return result;
+    }
+    // The weights add up to 2, so the sums can overflow even if the integral doesn't
+    for y in ys.iter_mut() {
+        *y = y.clone() * 0.0625;
+    }
+    let result = estimate_from_values(&ys, half);
+    Estimate {
+        value: result.value * 16f64,
+        error: result.error * 16f64,
+        abs: result.abs * 16f64,
+        asc: result.asc * 16f64,
+    }
+}
+
+fn estimate_from_values<Y: GKIntegrable>(ys: &[Y], half: f64) -> Estimate<Y> {
+    let (weights, _) = kronrod_table(21);
+    let (gauss_weights, _) = gauss_legendre_table(10);
     let mut kronrod = Y::ZERO;
     let mut gauss = Y::ZERO;
     let mut abs = 0f64;
     for (i, (y, &w)) in ys.iter().zip(weights).enumerate() {
-        let w = w * half;
         kronrod = kronrod + y.clone() * w;
-        abs += w.abs() * y.gk_norm();
+        abs += w * y.gk_norm();
         // Every second node belongs to the Gauss rule
         if i % 2 == 1 {
-            gauss = gauss + y.clone() * (gauss_weights[i / 2] * half);
+            gauss = gauss + y.clone() * gauss_weights[i / 2];
         }
     }
-    let mean = kronrod.clone() * (1f64 / (b - a));
+    let mean = kronrod.clone() * 0.5;
     let asc = ys
         .iter()
         .zip(weights)
-        .map(|(y, w)| (w * half).abs() * (y.clone() - mean.clone()).gk_norm())
+        .map(|(y, w)| w * (y.clone() - mean.clone()).gk_norm())
         .sum::<f64>();
+    let abs = abs * half.abs();
+    let asc = asc * half.abs();
 
-    let mut error = (kronrod.clone() - gauss).gk_norm();
+    let mut error = (kronrod.clone() - gauss).gk_norm() * half.abs();
     if asc != 0f64 && error != 0f64 {
         error = asc * (200f64 * error / asc).powf(1.5).min(1f64);
     }
@@ -58,7 +78,7 @@ where
         error = error.max(50f64 * EPS * abs);
     }
     Estimate {
-        value: kronrod,
+        value: kronrod * half,
         error,
         abs,
         asc,
@@ -146,7 +166,7 @@ impl<Y: GKIntegrable> Extrapolation<Y> {
             if i > 0 {
                 s = s + inverse(delta1);
             }
-            if s.gk_norm() * e1.gk_norm() <= 1e-4 {
+            if s.gk_norm() * e1.gk_norm() <= 1e-4 || !s.is_finite() {
                 // Irregular behavior of the table
                 last = 2 * i;
                 break;
@@ -196,6 +216,9 @@ where
     F: Fn(f64) -> Y,
     Y: GKIntegrable,
 {
+    if a == b {
+        return Y::ZERO;
+    }
     let tolerance = |y: &Y| if is_relative { tol * y.gk_norm() } else { tol };
 
     let first = estimate(&f, a, b);
@@ -324,7 +347,13 @@ where
         if !is_extrapolation_inexact && large_error > large_tolerance {
             // Bisect the next large interval, if there is one
             let n = intervals.len();
-            let max_next = (n - 1).min(limit as usize + 1 - n.min(limit as usize));
+            let limit = limit as usize;
+            // The errors of the last intervals don't matter if only a few bisections are left
+            let max_next = if n > 2 + limit / 2 {
+                limit - n + 2
+            } else {
+                n - 1
+            };
             if let Some(i) = (next..=max_next).find(|&i| intervals[i].level < max_level) {
                 next = i;
                 continue;
