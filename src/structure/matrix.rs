@@ -637,6 +637,8 @@ use crate::util::{
 };
 use peroxide_num::{ExpLogOps, Numeric, PowOps, TrigOps};
 use std::cmp::{max, min};
+#[cfg(feature = "O3")]
+use std::convert::TryFrom;
 pub use std::error::Error;
 use std::fmt;
 use std::ops::{Add, Div, Index, IndexMut, Mul, Neg, Sub};
@@ -4658,13 +4660,16 @@ fn unwrap_dgesvd(opt_dgesvd: Option<DGESVD>) -> SVD<Matrix> {
 #[allow(non_snake_case)]
 #[cfg(feature = "O3")]
 fn lapack_dgesvd_job(mat: &Matrix, job: u8) -> Option<DGESVD> {
+    if mat.data.is_empty() {
+        return None;
+    }
     match mat.shape {
         Row => lapack_dgesvd_job(&mat.change_shape(), job),
         Col => {
             let jobu = job;
             let jobvt = job;
-            let m = mat.row as i32;
-            let n = mat.col as i32;
+            let m = i32::try_from(mat.row).ok()?;
+            let n = i32::try_from(mat.col).ok()?;
             let (u_col, vt_row) = if job == b'A' {
                 (m, n)
             } else {
@@ -4674,9 +4679,10 @@ fn lapack_dgesvd_job(mat: &Matrix, job: u8) -> Option<DGESVD> {
             let lda = m;
             let mut s = vec![0f64; m.min(n) as usize];
             let ldu = m;
-            let mut u = vec![0f64; (ldu * u_col) as usize];
+            // The lengths can exceed i32::MAX even if the dimensions don't
+            let mut u = vec![0f64; ldu as usize * u_col as usize];
             let ldvt = vt_row;
-            let mut vt = vec![0f64; (ldvt * n) as usize];
+            let mut vt = vec![0f64; ldvt as usize * n as usize];
             let mut work = vec![0f64; mat.col];
             let lwork = -1i32;
             let mut info = 0i32;
