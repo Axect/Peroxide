@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::f64::consts::{E, FRAC_PI_2, PI};
 
 use peroxide::fuga::*;
@@ -199,6 +200,19 @@ fn test_infinite_interval_propagates_non_finite_values() {
             assert!(integrate(f, interval, m).is_nan());
             assert!(gauss_kronrod_quadrature(f, interval, m).is_nan());
         }
+    }
+}
+
+#[test]
+fn test_values_close_to_overflow() {
+    for m in gk_methods(1e-10) {
+        let r = integrate(
+            |x: f64| 1e308 / (1.0 + x) / (1.0 + x),
+            (0.0, f64::INFINITY),
+            m,
+        );
+        assert_close(r / 1e308, 1.0);
+        assert_close(integrate(|_: f64| 1e308, (0.0, 1.0), m) / 1e308, 1.0);
     }
 }
 
