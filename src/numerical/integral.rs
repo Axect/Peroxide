@@ -385,12 +385,24 @@ where
     Y: NCIntegrable,
 {
     // The coefficients of the polynomial cancel badly far from 0, so center the interval there
-    let center = (a + b) / 2f64;
     let half = (b - a) / 2f64;
+    let center = a + half;
     let node_x: Vec<f64> = (0..=n)
         .map(|i| half * (2f64 * i as f64 / n as f64 - 1f64))
         .collect();
-    let node_y = Y::compute_node_y(|x| f(center + x), &node_x);
+    let node_y = Y::compute_node_y(
+        |x| {
+            // `f` may be undefined outside of the interval, so don't round its ends
+            if x == -half {
+                f(a)
+            } else if x == half {
+                f(b)
+            } else {
+                f(center + x)
+            }
+        },
+        &node_x,
+    );
     let p = Y::compute_polynomial(&node_x, &node_y);
     let q = Y::integrate_polynomial(&p);
 

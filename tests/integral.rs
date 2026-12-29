@@ -350,3 +350,15 @@ fn test_newton_cotes_away_from_zero() {
         }
     }
 }
+
+#[test]
+fn test_newton_cotes_stays_in_the_interval() {
+    // 0.25 - 0.15 is less than 0.1, where the square root is NaN
+    let f = |x: f64| (x - 0.1).sqrt() + (0.4 - x).sqrt();
+    for interval in [(0.1, 0.4), (0.4, 0.1)] {
+        for n in 1..12 {
+            let r: f64 = integrate(f, interval, NewtonCotes(n));
+            assert!(r.is_finite(), "{:?}, n = {}", interval, n);
+        }
+    }
+}
