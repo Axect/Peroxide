@@ -1,7 +1,6 @@
 use crate::numerical::qags::qags;
 use crate::structure::polynomial::{lagrange_polynomial, Calculus, Polynomial};
 use crate::traits::fp::FPVector;
-use crate::util::non_macro::seq;
 use std::cell::RefCell;
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -375,18 +374,27 @@ where
 }
 
 /// Newton Cotes Quadrature
+///
+/// Integrates the polynomial through `n + 1` equally spaced nodes.
+///
+/// More nodes don't always help: the interpolation is unstable for large `n`. Prefer `n <= 10`, or
+/// one of the Gauss methods.
 pub fn newton_cotes_quadrature<F, Y>(f: F, n: usize, (a, b): (f64, f64)) -> Y
 where
     F: Fn(f64) -> Y,
     Y: NCIntegrable,
 {
-    let h = (b - a) / (n as f64);
-    let node_x = seq(a, b, h);
-    let node_y = Y::compute_node_y(f, &node_x);
+    // The coefficients of the polynomial cancel badly far from 0, so center the interval there
+    let center = (a + b) / 2f64;
+    let half = (b - a) / 2f64;
+    let node_x: Vec<f64> = (0..=n)
+        .map(|i| half * (2f64 * i as f64 / n as f64 - 1f64))
+        .collect();
+    let node_y = Y::compute_node_y(|x| f(center + x), &node_x);
     let p = Y::compute_polynomial(&node_x, &node_y);
     let q = Y::integrate_polynomial(&p);
 
-    Y::evaluate_polynomial(&q, b) - Y::evaluate_polynomial(&q, a)
+    Y::evaluate_polynomial(&q, half) - Y::evaluate_polynomial(&q, -half)
 }
 
 /// Gauss Legendre Quadrature
