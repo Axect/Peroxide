@@ -767,6 +767,9 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
                 let _odd_nu = (nu + 1f64) / 2f64;
                 let even_nu = nu / 2f64;
 
+                if x.is_nan() {
+                    return x;
+                }
                 if x == 0f64 {
                     return 0.5;
                 }

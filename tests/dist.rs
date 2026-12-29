@@ -370,6 +370,7 @@ fn student_t_lower_tail() {
         let p = StudentT(nu).cdf(x);
         assert!((p / expected - 1f64).abs() < 1e-9, "nu={nu}, x={x}: {p}");
     }
+    assert!(StudentT(3f64).cdf(f64::NAN).is_nan());
 }
 
 #[test]
