@@ -326,3 +326,104 @@ fn test_qags_complex() {
     assert_close(r.re, 1.809048475800544);
     assert_close(r.im, 0.620536603446763);
 }
+
+fn count_evaluations(
+    f: impl Fn(f64) -> f64,
+    interval: (f64, f64),
+    method: Integral,
+) -> (f64, usize) {
+    let count = Cell::new(0usize);
+    let g = |x: f64| {
+        count.set(count.get() + 1);
+        f(x)
+    };
+    let result = integrate(g, interval, method);
+    (result, count.get())
+}
+
+#[test]
+fn test_tolerance_below_rounding_errors() {
+    // These used to bisect up to 2^20 times
+    for m in gk_methods(1e-16) {
+        let (s, n) = count_evaluations(|x| x.powi(3), (-1.0, 1.1), m);
+        assert_close(s, (1.1f64.powi(4) - 1.0) / 4.0);
+        assert!(n < 1000, "{:?}: {} evaluations", m, n);
+        // The integral is 0, so the relative tolerance is as well
+        let (s, n) = count_evaluations(f64::sin, (0.0, 2.0 * PI), m);
+        assert_close(s, 0.0);
+        assert!(n < 1000, "{:?}: {} evaluations", m, n);
+        let (s, n) = count_evaluations(|x| 1.0 / (1e-6 + x * x), (-1.0, 1.0), m);
+        assert!((s / (2e3 * 1e3f64.atan()) - 1.0).abs() < 1e-14);
+        assert!(n < 10000, "{:?}: {} evaluations", m, n);
+    }
+}
+
+#[test]
+fn test_tails_do_not_need_relative_precision() {
+    let inf = f64::INFINITY;
+    for m in gk_methods(1e-10) {
+        for interval in [(-10.0, 10.0), (-inf, inf)] {
+            let (s, n) = count_evaluations(|x| (-x * x).exp(), interval, m);
+            assert_close(s, PI.sqrt());
+            assert!(n < 1000, "{:?}, {:?}: {} evaluations", interval, m, n);
+        }
+    }
+}
+
+#[test]
+fn test_reversed_interval() {
+    // Reversed intervals used to be never bisected
+    for m in gk_methods(1e-12) {
+        let forward: f64 = integrate(|x: f64| (50.0 * x).cos(), (0.0, 1.0), m);
+        let backward: f64 = integrate(|x: f64| (50.0 * x).cos(), (1.0, 0.0), m);
+        assert_close(forward, 50f64.sin() / 50.0);
+        assert_close(backward, -forward);
+    }
+}
+
+#[test]
+fn test_error_after_a_large_cancelled_estimate() {
+    // The first estimate is dominated by a peak that is much larger than the integral
+    let f = |x: f64| 1e12 * (50.0 * PI * x).cos() + x.sqrt();
+    for m in gk_methods(1e-6) {
+        let s: f64 = integrate(f, (0.0, 1.0), m);
+        assert!((s - 2.0 / 3.0).abs() < 1e-2, "{:?}: {}", m, s);
+    }
+}
+
+#[test]
+fn test_isolated_non_finite_value() {
+    // The midpoint is a node, but not after the first bisection
+    let f = |x: f64| if x == 0.5 { f64::NAN } else { x };
+    for m in gk_methods(1e-10) {
+        assert_close(integrate(f, (0.0, 1.0), m), 0.5);
+    }
+}
+
+#[test]
+fn test_error_estimate_around_a_kink() {
+    // Gauss and Kronrod sums agree by chance for some positions of the kink
+    for tol in [1e-4, 1e-6, 1e-8] {
+        for m in gk_methods(tol) {
+            let missed = (0..1000)
+                .map(|i| (i as f64 + 0.1234) / 1000.0)
+                .filter(|&c| {
+                    let s: f64 = integrate(|x: f64| (x - c).abs(), (0.0, 1.0), m);
+                    let exact = (c * c + (1.0 - c) * (1.0 - c)) / 2.0;
+                    (s - exact).abs() > tol * exact
+                })
+                .count();
+            assert!(missed < 40, "{:?}: {} of 1000", m, missed);
+        }
+    }
+}
+
+#[test]
+fn test_oscillation_close_to_overflow() {
+    // The integral of |f| over the weights overflows, but not the integral of f
+    let exact = 1.7e308 * (50f64.sin() / 50.0);
+    for m in gk_methods(1e-10) {
+        let s: f64 = integrate(|x: f64| 1.7e308 * (50.0 * x).cos(), (0.0, 1.0), m);
+        assert!((s / exact - 1.0).abs() < 1e-9, "{:?}: {:e}", m, s);
+    }
+}
