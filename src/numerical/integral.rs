@@ -2,6 +2,8 @@ use crate::numerical::qags::qags;
 use crate::structure::polynomial::{lagrange_polynomial, Calculus, Polynomial};
 use crate::traits::fp::FPVector;
 use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Integral {
@@ -274,6 +276,11 @@ impl GKIntegrable for f64 {
 ///     * `QAGS(tol, max_subintervals)`
 ///     * `QAGSR(rtol, max_subintervals)`
 ///
+/// `tol` is the tolerance for the error estimate of the entire integral, and `rtol` is the same
+/// relative to the integral. The estimate isn't a strict bound. `max_iter` limits how often a part of
+/// the interval is bisected. The best estimate is returned without a warning if this limit or the
+/// rounding errors prevent a smaller error.
+///
 /// # Singularities
 ///
 /// `QAGS` and `QAGSR` use extrapolation, which speeds up the convergence for many integrands that
@@ -499,7 +506,13 @@ where
     unit_kronrod_quadrature(|x| f(x * (b - a) / 2f64 + (a + b) / 2f64), n) * ((b - a) / 2f64)
 }
 
-#[allow(non_snake_case)]
+/// Globally adaptive Gauss Kronrod Quadrature
+///
+/// Bisects the subinterval with the largest error estimate until the sum of the estimates is within
+/// the tolerance. A subinterval isn't bisected further after `max_iter` bisections, or if its error
+/// estimate is as small as the rounding errors, or if about a million others can be bisected as well.
+/// The sum doesn't include such subintervals, so the
+/// result can miss the tolerance without a warning.
 pub fn gauss_kronrod_quadrature_optimized<F, T, S, Y>(f: F, (a, b): (T, S), method: Integral) -> Y
 where
     F: Fn(f64) -> Y,
@@ -507,234 +520,273 @@ where
     S: Into<f64>,
     Y: GKIntegrable, // Requires Clone, Add, Sub, Mul<f64>, ZERO, gk_norm, is_finite
 {
-    // Extract parameters from the method enum
-    let (g, k) = method.get_gauss_kronrod_order();
-    let tol = method.get_tol(); // Base tolerance
-    let max_iter = method.get_max_iter(); // Max recursion depth
-    let is_relative = method.is_relative(); // Use relative tolerance?
-
-    let mut I = Y::ZERO; // Accumulator for the integral result
-    let mut S: Vec<(f64, f64, f64, u32)> = vec![]; // Stack for subintervals: (a, b, tolerance, depth)
-
-    let a_f64 = a.into();
-    let b_f64 = b.into();
-
-    // Handle zero-width interval initially
-    if a_f64 == b_f64 {
+    let (a, b) = (a.into(), b.into());
+    if a == b {
         return Y::ZERO;
     }
-
-    if a_f64.is_infinite() || b_f64.is_infinite() {
-        return integrate_infinite(f, (a_f64, b_f64), |g| {
+    if a.is_infinite() || b.is_infinite() {
+        return integrate_infinite(f, (a, b), |g| {
             gauss_kronrod_quadrature_optimized(g, (0f64, 1f64), method)
         });
     }
     if let Integral::QAGS(tol, limit) | Integral::QAGSR(tol, limit) = method {
-        return qags(f, (a_f64, b_f64), tol, method.is_relative(), limit);
+        return qags(f, (a, b), tol, method.is_relative(), limit);
     }
 
-    // Push the initial interval onto the stack
-    S.push((a_f64, b_f64, tol, max_iter));
-
-    // Adaptive quadrature loop
-    while let Some((a_curr, b_curr, tol_curr, iter_left)) = S.pop() {
-        // Call the helper function to get G, K, and error estimate for the current interval
-        // This performs all necessary function evaluations efficiently
-        let (G, K, error_estimate_raw) =
-            compute_gauss_kronrod_sums_stored(&f, (a_curr, b_curr), g as usize, k as usize);
-
-        // Calculate the norm of the error estimate |G - K|
-        let error_norm = error_estimate_raw.gk_norm();
-
-        // Determine the tolerance threshold for this interval
-        let current_tolerance_threshold = if is_relative {
-            // Scale relative tolerance by the norm of the higher-order estimate (K)
-            tol_curr * K.clone().gk_norm()
+    let (g, k) = method.get_gauss_kronrod_order();
+    let rule = GaussKronrodRule::new(g as usize, k as usize);
+    let tol = method.get_tol();
+    let threshold = |integral: &Y| {
+        if method.is_relative() {
+            tol * integral.gk_norm()
         } else {
-            // Use absolute tolerance directly
-            tol_curr
-        };
+            tol
+        }
+    };
 
-        // Check termination conditions for this interval:
-        // 1. Error is within tolerance
-        // 2. Interval width is zero (or numerically close)
-        // 3. Maximum iteration depth reached
-        if error_norm <= current_tolerance_threshold || a_curr == b_curr || iter_left == 0 {
-            // Interval meets criteria, add its contribution to the total integral I
-            // Prefer the higher-order Kronrod estimate (K) if it's finite.
-            if !K.is_finite() {
-                // If K is not finite, check G
-                if G.is_finite() {
-                    // If K is not finite but G is, add G
-                    I = I + G.clone();
+    // Sum over the subintervals that can't be improved
+    let mut finished = Y::ZERO;
+    // Subintervals that can be improved, the largest error first
+    let mut heap: BinaryHeap<Panel<Y>> = BinaryHeap::new();
+    // Subintervals with an estimate that isn't finite. They have to be bisected in any case.
+    let mut not_finite: Vec<Panel<Y>> = Vec::new();
+
+    // Running estimates over all subintervals, without the errors of the finished ones
+    let mut integral = Y::ZERO;
+    let mut error = 0f64;
+    // `error` when it was last summed up from scratch
+    let mut error_ref = 0f64;
+
+    let mut next = [Some(rule.panel(&f, (a, b), method.get_max_iter())), None];
+    loop {
+        for panel in next.iter_mut().filter_map(Option::take) {
+            let is_finite = panel.is_finite();
+            if panel.is_finished() {
+                if let Some(value) = panel.best_estimate() {
+                    integral = integral + value.clone();
+                    finished = finished + value;
+                }
+            } else if is_finite {
+                integral = integral + panel.kronrod.clone();
+                if heap.len() < MAX_PANELS {
+                    error += panel.error;
+                    heap.push(panel);
+                } else {
+                    finished = finished + panel.kronrod;
                 }
             } else {
-                // K is finite, add it to the total integral
-                I = I + K.clone();
+                not_finite.push(panel);
             }
+        }
+
+        let worst = if let Some(panel) = not_finite.pop() {
+            panel
         } else {
-            // Interval does not meet criteria, subdivide it
-            let c = (a_curr + b_curr) * 0.5; // Midpoint
-
-            // Avoid infinite loops if midpoint calculation doesn't change due to precision
-            if c <= a_curr || c >= b_curr {
-                // Cannot subdivide further, precision limit reached.
-                // Add the best estimate (K if finite, else G if finite) for this interval and stop subdividing.
-                if !K.is_finite() {
-                    if G.is_finite() {
-                        I = I + G.clone();
-                    }
-                } else {
-                    I = I + K.clone();
+            // The running sums lose digits if a much larger term was removed from them
+            if !(error > threshold(&integral) && error >= 1e-8 * error_ref) {
+                integral = heap
+                    .iter()
+                    .fold(finished.clone(), |s, p| s + p.kronrod.clone());
+                error = heap.iter().map(|p| p.error).sum();
+                error_ref = error;
+                if error <= threshold(&integral) {
+                    return integral;
                 }
-                continue; // Skip pushing to stack
             }
+            if heap.len() >= MAX_PANELS {
+                return integral;
+            }
+            match heap.pop() {
+                Some(panel) => {
+                    integral = integral - panel.kronrod.clone();
+                    error -= panel.error;
+                    panel
+                }
+                None => return integral,
+            }
+        };
 
-            // Tolerance propagation for subintervals: divide by sqrt(2)
-            // This is often preferred over dividing by 2 for better error distribution.
-            let next_tol = tol_curr / std::f64::consts::SQRT_2;
-            let next_iter = iter_left - 1; // Decrement remaining iterations
-
-            // Push the two subintervals onto the stack for further processing
-            S.push((a_curr, c, next_tol, next_iter)); // Left subinterval [a, c]
-            S.push((c, b_curr, next_tol, next_iter)); // Right subinterval [c, b]
+        let c = worst.midpoint();
+        let mut left = rule.panel(&f, (worst.a, c), worst.iter_left - 1);
+        let mut right = rule.panel(&f, (c, worst.b), worst.iter_left - 1);
+        if worst.is_finite() && left.is_finite() && right.is_finite() {
+            // Gauss and Kronrod sums can agree by chance, for example around a kink. So the error of
+            // the worse half is at least the change by the bisection.
+            let change = worst.kronrod - left.kronrod.clone() - right.kronrod.clone();
+            let panel = if left.error > right.error {
+                &mut left
+            } else {
+                &mut right
+            };
+            if panel.error > panel.round_off {
+                panel.error = panel.error.max(change.gk_norm());
+            }
         }
+        next = [Some(left), Some(right)];
     }
-
-    I
 }
 
-/// Helper function to compute G and K integrals reusing function evaluations.
-/// Optimized to store all function evaluations.
-/// Returns (Gauss Integral G, Kronrod Integral K, Error Estimate G - K).
-#[allow(non_snake_case)]
-fn compute_gauss_kronrod_sums_stored<F, Y>(
-    f: F,
-    (a, b): (f64, f64),
-    g: usize, // Gauss order
-    k: usize, // Kronrod order
-) -> (Y, Y, Y)
-where
-    F: Fn(f64) -> Y,
-    Y: GKIntegrable,
-{
-    // 1. Get Kronrod nodes and weights
-    // Assumes nodes ordered [-xn,...,0,...,+xn] and weights correspond.
-    let (kronrod_weights, kronrod_nodes) = kronrod_table(k);
-    // 2. Get Gauss weights
-    // Assumes weights ordered [-wgn,...,wg0,...,+wgn] and symmetric w(+x) == w(-x).
-    let (gauss_weights, _gauss_nodes_unused) = gauss_legendre_table(g);
-
-    // 3. Calculate interval midpoint and half-length
-    let xm = (a + b) * 0.5;
-    let xh = (b - a) * 0.5;
-
-    // Handle zero interval length
-    if xh == 0.0 {
-        let center_f = f(xm);
-        return (center_f.clone(), center_f, Y::ZERO);
-    }
-
-    // 4. Evaluate f at all Kronrod nodes and store results (matching node order)
-    let mut f_evals = Vec::with_capacity(k);
-    for &node in kronrod_nodes.iter().take(k) {
-        f_evals.push(f(xm + xh * node));
-    }
-
-    let (G, K) = gauss_kronrod_sums(&f_evals, gauss_weights, kronrod_weights);
-    let (mut G, mut K) = (G * xh, K * xh);
-    if !(G.is_finite() && K.is_finite()) && f_evals.iter().all(|y| y.is_finite()) {
-        // The weights add up to 2, so the sums can overflow even if G and K don't
-        for y in f_evals.iter_mut() {
-            *y = y.clone() * 0.0625;
-        }
-        let sums = gauss_kronrod_sums(&f_evals, gauss_weights, kronrod_weights);
-        G = sums.0 * xh * 16f64;
-        K = sums.1 * xh * 16f64;
-    }
-
-    let error_estimate = G.clone() - K.clone();
-
-    (G, K, error_estimate)
-}
-
-/// Weighted sums of the values at the Kronrod nodes, for the Gauss and the Kronrod rule
-fn gauss_kronrod_sums<Y>(f_evals: &[Y], gauss_weights: &[f64], kronrod_weights: &[f64]) -> (Y, Y)
-where
-    Y: GKIntegrable,
-{
-    let g = gauss_weights.len();
-    let k = f_evals.len();
-
-    // 5. Calculate Kronrod sum (K)
-    let mut kronrod_sum = Y::ZERO;
-    for i in 0..k {
-        kronrod_sum = kronrod_sum + f_evals[i].clone() * kronrod_weights[i];
-    }
-
-    // 6. Calculate Gauss sum (G) using stored evaluations and Gauss weights
-    // The Gauss nodes are a subset of the Kronrod nodes, but their position
-    // relative to the Kronrod center node (0.0) depends on the parity of g:
-    // - odd g: 0.0 is a Gauss node; +/- xg_j maps to Kronrod indices center +/- 2j
-    // - even g: 0.0 is a Kronrod-only node; +/- xg_j maps to center +/- (2j - 1)
-    let kronrod_center_idx = k / 2; // Index of 0.0 node in Kronrod/f_evals
-
-    let mut gauss_sum;
-    let num_gauss_pairs;
-    let node_offset_parity; // Kronrod offset of pair j is 2j - node_offset_parity
-    let gauss_weight_base; // Gauss weight index of pair j is gauss_weight_base + j
-    if g % 2 == 1 {
-        // Center node contribution with the true center Gauss weight
-        gauss_sum = f_evals[kronrod_center_idx].clone() * gauss_weights[g / 2];
-        num_gauss_pairs = (g - 1) / 2;
-        node_offset_parity = 0;
-        gauss_weight_base = g / 2;
+fn center_and_half_width(a: f64, b: f64) -> (f64, f64) {
+    let (sum, width) = (a + b, b - a);
+    // Halve first only if necessary, since that can round tiny values
+    let center = if sum.is_finite() {
+        sum * 0.5
     } else {
-        // Even-order Gauss rules have no node at 0.0: every node is paired
-        gauss_sum = Y::ZERO;
-        num_gauss_pairs = g / 2;
-        node_offset_parity = 1;
-        gauss_weight_base = g / 2 - 1;
+        a * 0.5 + b * 0.5
+    };
+    let half_width = if width.is_finite() {
+        width * 0.5
+    } else {
+        b * 0.5 - a * 0.5
+    };
+    (center, half_width)
+}
+
+/// Limits the memory for functions that can't be integrated to the tolerance, like noise
+const MAX_PANELS: usize = 1 << 20;
+
+/// Subinterval of the adaptive Gauss-Kronrod quadrature
+struct Panel<Y> {
+    a: f64,
+    b: f64,
+    gauss: Y,
+    kronrod: Y,
+    /// Error estimate, at least the norm of `gauss - kronrod`
+    error: f64,
+    /// Estimate of the rounding errors in `kronrod`
+    round_off: f64,
+    iter_left: u32,
+}
+
+impl<Y: GKIntegrable> Panel<Y> {
+    fn midpoint(&self) -> f64 {
+        center_and_half_width(self.a, self.b).0
     }
 
-    // Contribution from paired Gauss nodes (+/- xg_j)
-    for j in 1..=num_gauss_pairs {
-        let offset = 2 * j - node_offset_parity;
-        if offset > kronrod_center_idx {
-            panic!(
-                "Kronrod node index underflow. k={}, center_idx={}, j={}",
-                k, kronrod_center_idx, j
-            );
-        }
-
-        // Indices in f_evals corresponding to the Kronrod nodes hosting +/- xg_j
-        let kronrod_node_pos_idx = kronrod_center_idx + offset;
-        let kronrod_node_neg_idx = kronrod_center_idx - offset;
-
-        // Index in gauss_weights for the symmetric weight of the pair +/- xg_j
-        let gauss_weight_pair_idx = gauss_weight_base + j;
-
-        // Safety checks
-        if kronrod_node_pos_idx >= k || kronrod_node_neg_idx >= k {
-            panic!("Kronrod node index for Gauss sum out of bounds. Check mapping/indices. k={}, pos_idx={}, neg_idx={}", k, kronrod_node_pos_idx, kronrod_node_neg_idx);
-        }
-        if gauss_weight_pair_idx >= g {
-            panic!("Gauss weight index out of bounds. Check gauss_weights structure. g={}, weight_idx={}", g, gauss_weight_pair_idx);
-        }
-
-        // Retrieve stored function evaluations
-        let f_pos = f_evals[kronrod_node_pos_idx].clone();
-        let f_neg = f_evals[kronrod_node_neg_idx].clone();
-
-        // Retrieve the Gauss weight for the pair
-        let weight_g_pair = gauss_weights[gauss_weight_pair_idx];
-
-        // Add contribution: (f(+x) + f(-x)) * w_pair
-        let f_sum_pair = f_pos + f_neg;
-        gauss_sum = gauss_sum + f_sum_pair * weight_g_pair;
+    fn is_finite(&self) -> bool {
+        self.gauss.is_finite()
+            && self.kronrod.is_finite()
+            && self.error.is_finite()
+            && self.round_off.is_finite()
     }
 
-    (gauss_sum, kronrod_sum)
+    /// Whether a bisection is impossible or useless
+    fn is_finished(&self) -> bool {
+        let c = self.midpoint();
+        let can_bisect = self.a.min(self.b) < c && c < self.a.max(self.b);
+        self.iter_left == 0 || !can_bisect || (self.is_finite() && self.error <= self.round_off)
+    }
+
+    /// The Kronrod sum, or the Gauss sum if only that is finite
+    fn best_estimate(self) -> Option<Y> {
+        if self.kronrod.is_finite() {
+            Some(self.kronrod)
+        } else if self.gauss.is_finite() {
+            Some(self.gauss)
+        } else {
+            None
+        }
+    }
+}
+
+impl<Y> PartialEq for Panel<Y> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl<Y> Eq for Panel<Y> {}
+
+impl<Y> PartialOrd for Panel<Y> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<Y> Ord for Panel<Y> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.error.total_cmp(&other.error)
+    }
+}
+
+/// Nodes and weights of a Gauss-Kronrod pair
+struct GaussKronrodRule {
+    nodes: &'static [f64],
+    kronrod_weights: &'static [f64],
+    gauss_weights: &'static [f64],
+}
+
+impl GaussKronrodRule {
+    fn new(g: usize, k: usize) -> Self {
+        let (kronrod_weights, nodes) = kronrod_table(k);
+        let (gauss_weights, _) = gauss_legendre_table(g);
+        Self {
+            nodes,
+            kronrod_weights,
+            gauss_weights,
+        }
+    }
+
+    fn panel<F, Y>(&self, f: &F, (a, b): (f64, f64), iter_left: u32) -> Panel<Y>
+    where
+        F: Fn(f64) -> Y,
+        Y: GKIntegrable,
+    {
+        let (_, half) = center_and_half_width(a, b);
+        let (gauss, kronrod, norm) = self.sums(f, (a, b));
+        let (mut gauss, mut kronrod) = (gauss * half, kronrod * half);
+        let mut norm = norm * half.abs();
+        let is_finite = gauss.is_finite() && kronrod.is_finite() && norm.is_finite();
+        // A NaN stays a NaN
+        if !is_finite && !norm.is_nan() {
+            // The weights add up to 2, so the sums can overflow even if the integral doesn't
+            let sums = self.sums(&|x| f(x) * 0.0625, (a, b));
+            gauss = sums.0 * half * 16f64;
+            kronrod = sums.1 * half * 16f64;
+            norm = sums.2 * half.abs() * 16f64;
+        }
+        let round_off = 50f64 * f64::EPSILON * norm;
+        let mut error = (gauss.clone() - kronrod.clone()).gk_norm();
+        if error > round_off {
+            // Raise estimates that aren't tiny compared to the integral of |f|, similar to QUADPACK.
+            // The sums converge slowly there, and can be close to each other by chance.
+            let ratio = (200f64 * error / norm).min(1f64);
+            error = error.max(norm * ratio * ratio.sqrt());
+        }
+
+        Panel {
+            a,
+            b,
+            gauss,
+            kronrod,
+            error,
+            round_off,
+            iter_left,
+        }
+    }
+
+    /// Gauss sum, Kronrod sum, and Kronrod sum of the norms, for an interval of length 2
+    #[inline]
+    fn sums<F, Y>(&self, f: &F, (a, b): (f64, f64)) -> (Y, Y, f64)
+    where
+        F: Fn(f64) -> Y,
+        Y: GKIntegrable,
+    {
+        let (center, half) = center_and_half_width(a, b);
+        let mut gauss = Y::ZERO;
+        let mut kronrod = Y::ZERO;
+        let mut norm = 0f64;
+        for (i, (node, weight)) in self.nodes.iter().zip(self.kronrod_weights).enumerate() {
+            let y = f(center + half * node);
+            norm += y.gk_norm() * weight;
+            // The Gauss nodes are every second Kronrod node
+            if i % 2 == 1 {
+                gauss = gauss + y.clone() * self.gauss_weights[i / 2];
+            }
+            kronrod = kronrod + y * *weight;
+        }
+        (gauss, kronrod, norm)
+    }
 }
 
 // =============================================================================
@@ -2394,8 +2446,8 @@ mod tests {
         let f = |x: f64| 1.0 + x + x * x + x * x * x;
         let exact = 1.0 + 0.5 + 1.0 / 3.0 + 0.25;
         for (g, k) in GK_ORDERS {
-            let (g_sum, k_sum, err): (f64, f64, f64) =
-                compute_gauss_kronrod_sums_stored(f, (0.0, 1.0), g, k);
+            let panel = GaussKronrodRule::new(g, k).panel(&f, (0.0, 1.0), 0);
+            let (g_sum, k_sum, err): (f64, f64, f64) = (panel.gauss, panel.kronrod, panel.error);
             assert!(
                 (g_sum - k_sum).abs() < 1e-13,
                 "G{}K{}: G = {:.17e}, K = {:.17e}",
@@ -2416,8 +2468,7 @@ mod tests {
         // Gauss-Legendre quadrature of the same order.
         let f = |x: f64| (1.5 * x).sin() + (-x).exp();
         for (g, k) in GK_ORDERS {
-            let (g_sum, _, _): (f64, f64, f64) =
-                compute_gauss_kronrod_sums_stored(f, (0.3, 2.1), g, k);
+            let g_sum: f64 = GaussKronrodRule::new(g, k).panel(&f, (0.3, 2.1), 0).gauss;
             let direct: f64 = gauss_legendre_quadrature(f, g, (0.3, 2.1));
             assert!(
                 (g_sum - direct).abs() < 1e-13,
