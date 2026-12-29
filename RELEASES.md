@@ -1,3 +1,35 @@
+# Release 0.44.1 (2026-12-29)
+
+This release fixes silently wrong results of `integrate` for reversed intervals, and of matrix operations in multi-threaded programs if OpenBLAS was built with `OPENBLAS_NUM_THREADS=1`. It also speeds up adaptive integration.
+
+## Behavior changes
+
+No public function signature changed, but check these points when upgrading:
+
+- The results of `integrate` with the Gauss-Kronrod methods change within the requested tolerance. They were often much more precise than requested, and are now closer to the tolerance. This includes `integrate` of the prelude, which uses `G7K15R(1e-4, 20)`. If you relied on the extra digits, use a smaller tolerance ([#158](https://github.com/Axect/Peroxide/pull/158))
+- `Polynomial::powi` panics for a negative exponent. Before, it returned the polynomial itself ([#156](https://github.com/Axect/Peroxide/pull/156))
+- `var` of `StudentT` is infinite for `1 < nu <= 2` and NaN for `nu <= 1`, and `mean` is NaN for `nu <= 1` ([#159](https://github.com/Axect/Peroxide/pull/159))
+
+## Bug fixes
+
+- Fix wrong results with `O3-openblas` if several threads use matrices at the same time and `OPENBLAS_NUM_THREADS=1` was set while cargo compiled OpenBLAS ([#160](https://github.com/Axect/Peroxide/pull/160), [#161](https://github.com/Axect/Peroxide/pull/161))
+  - `openblas-src` also reads this variable during the build, and then compiles OpenBLAS without threads and locks. Peroxide now makes only one matrix-vector, matrix-matrix or LAPACK call at a time for such a build.
+  - Builds with threads, which are the default on machines with several cores, were not affected and still run in parallel.
+  - BLAS calls outside of Peroxide are not covered. See the README.
+- Fix the Gauss-Kronrod methods for reversed intervals like `(1, 0)`, which were never subdivided ([#158](https://github.com/Axect/Peroxide/pull/158))
+- Fix `NewtonCotes`, which lost digits if the interval is far from 0 compared to its width ([#157](https://github.com/Axect/Peroxide/pull/157))
+  - High orders are still unstable. `n <= 10` is recommended.
+- Fix `Polynomial` operations with constants ([#156](https://github.com/Axect/Peroxide/pull/156)) (Thanks to [@ardazeybek-dev](https://github.com/ardazeybek-dev))
+  - `powi(0)` returned the polynomial itself instead of 1.
+  - Evaluating the derivative of a constant or the remainder of a division by a constant, `translate_x` of a constant, and dividing by a polynomial of higher degree panicked.
+- Fix the lower tail of `cdf` of `StudentT`, which lost its digits or was 0 ([#159](https://github.com/Axect/Peroxide/pull/159)) (Thanks to [@ardazeybek-dev](https://github.com/ardazeybek-dev))
+
+## Performance
+
+- The Gauss-Kronrod methods subdivide the interval with the largest error first, and stop at rounding errors ([#158](https://github.com/Axect/Peroxide/pull/158))
+  - `exp(-x^2)` over the real line is about 30 times faster with `G7K15R(1e-4, 20)`. Tight tolerances no longer need millions of evaluations.
+  - Some integrals with a singularity at an end, like `sqrt(x)` from 0 to 1, can be slower. `QAGS` is made for them.
+
 # Release 0.44.0 (2026-12-29)
 
 This release adds SVD without `O3`, the matrix exponential, Hessians, and integration over infinite intervals and with singularities.
