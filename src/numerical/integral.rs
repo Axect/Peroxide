@@ -490,7 +490,8 @@ where
 ///
 /// Bisects the subinterval with the largest error estimate until the sum of the estimates is within
 /// the tolerance. A subinterval isn't bisected further after `max_iter` bisections, or if its error
-/// estimate is as small as the rounding errors. The sum doesn't include such subintervals, so the
+/// estimate is as small as the rounding errors, or if about a million others can be bisected as well.
+/// The sum doesn't include such subintervals, so the
 /// result can miss the tolerance without a warning.
 pub fn gauss_kronrod_quadrature_optimized<F, T, S, Y>(f: F, (a, b): (T, S), method: Integral) -> Y
 where
@@ -547,8 +548,12 @@ where
                 }
             } else if is_finite {
                 integral = integral + panel.kronrod.clone();
-                error += panel.error;
-                heap.push(panel);
+                if heap.len() < MAX_PANELS {
+                    error += panel.error;
+                    heap.push(panel);
+                } else {
+                    finished = finished + panel.kronrod;
+                }
             } else {
                 not_finite.push(panel);
             }
@@ -601,6 +606,22 @@ where
     }
 }
 
+fn center_and_half_width(a: f64, b: f64) -> (f64, f64) {
+    let (sum, width) = (a + b, b - a);
+    // Halve first only if necessary, since that can round tiny values
+    let center = if sum.is_finite() {
+        sum * 0.5
+    } else {
+        a * 0.5 + b * 0.5
+    };
+    let half_width = if width.is_finite() {
+        width * 0.5
+    } else {
+        b * 0.5 - a * 0.5
+    };
+    (center, half_width)
+}
+
 /// Limits the memory for functions that can't be integrated to the tolerance, like noise
 const MAX_PANELS: usize = 1 << 20;
 
@@ -619,7 +640,7 @@ struct Panel<Y> {
 
 impl<Y: GKIntegrable> Panel<Y> {
     fn midpoint(&self) -> f64 {
-        self.a * 0.5 + self.b * 0.5
+        center_and_half_width(self.a, self.b).0
     }
 
     fn is_finite(&self) -> bool {
@@ -691,7 +712,7 @@ impl GaussKronrodRule {
         F: Fn(f64) -> Y,
         Y: GKIntegrable,
     {
-        let half = b * 0.5 - a * 0.5;
+        let (_, half) = center_and_half_width(a, b);
         let (gauss, kronrod, norm) = self.sums(f, (a, b));
         let (mut gauss, mut kronrod) = (gauss * half, kronrod * half);
         let mut norm = norm * half.abs();
@@ -731,9 +752,7 @@ impl GaussKronrodRule {
         F: Fn(f64) -> Y,
         Y: GKIntegrable,
     {
-        // `a + b` and `b - a` can overflow
-        let center = a * 0.5 + b * 0.5;
-        let half = b * 0.5 - a * 0.5;
+        let (center, half) = center_and_half_width(a, b);
         let mut gauss = Y::ZERO;
         let mut kronrod = Y::ZERO;
         let mut norm = 0f64;

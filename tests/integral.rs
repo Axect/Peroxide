@@ -456,3 +456,18 @@ fn test_noise_does_not_exhaust_memory() {
     assert!(s.is_finite());
     assert!(n < 40_000_000, "{} evaluations", n);
 }
+
+#[test]
+fn test_tiny_interval() {
+    for i in [1, 3] {
+        let a = f64::from_bits((1 << 52) + i);
+        let b = f64::from_bits(a.to_bits() + 2);
+        let s: f64 = integrate(|_: f64| 1e307, (a, b), G7K15R(1e-10, 20));
+        assert!(
+            (s / ((b - a) * 1e307) - 1.0).abs() < 1e-12,
+            "{}: {:e}",
+            i,
+            s
+        );
+    }
+}
