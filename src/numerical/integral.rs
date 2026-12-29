@@ -278,8 +278,9 @@ impl GKIntegrable for f64 {
 ///     * `QAGSR(rtol, max_subintervals)`
 ///
 /// `tol` is the tolerance for the error estimate of the entire integral, and `rtol` is the same
-/// relative to the integral. `max_iter` limits how often a part of the interval is bisected. If the
-/// tolerance is smaller than the rounding errors, the result is as precise as the rule allows.
+/// relative to the integral. The estimate isn't a strict bound. `max_iter` limits how often a part of
+/// the interval is bisected. The best estimate is returned without a warning if this limit or the
+/// rounding errors prevent a smaller error.
 ///
 /// # Singularities
 ///
@@ -489,7 +490,8 @@ where
 ///
 /// Bisects the subinterval with the largest error estimate until the sum of the estimates is within
 /// the tolerance. A subinterval isn't bisected further after `max_iter` bisections, or if its error
-/// estimate is as small as the rounding errors.
+/// estimate is as small as the rounding errors. The sum doesn't include such subintervals, so the
+/// result can miss the tolerance without a warning.
 pub fn gauss_kronrod_quadrature_optimized<F, T, S, Y>(f: F, (a, b): (T, S), method: Integral) -> Y
 where
     F: Fn(f64) -> Y,
@@ -566,6 +568,9 @@ where
                     return integral;
                 }
             }
+            if heap.len() >= MAX_PANELS {
+                return integral;
+            }
             match heap.pop() {
                 Some(panel) => {
                     integral = integral - panel.kronrod.clone();
@@ -596,6 +601,9 @@ where
     }
 }
 
+/// Limits the memory for functions that can't be integrated to the tolerance, like noise
+const MAX_PANELS: usize = 1 << 20;
+
 /// Subinterval of the adaptive Gauss-Kronrod quadrature
 struct Panel<Y> {
     a: f64,
@@ -611,11 +619,14 @@ struct Panel<Y> {
 
 impl<Y: GKIntegrable> Panel<Y> {
     fn midpoint(&self) -> f64 {
-        (self.a + self.b) * 0.5
+        self.a * 0.5 + self.b * 0.5
     }
 
     fn is_finite(&self) -> bool {
-        self.gauss.is_finite() && self.kronrod.is_finite() && self.error.is_finite()
+        self.gauss.is_finite()
+            && self.kronrod.is_finite()
+            && self.error.is_finite()
+            && self.round_off.is_finite()
     }
 
     /// Whether a bisection is impossible or useless
@@ -680,11 +691,13 @@ impl GaussKronrodRule {
         F: Fn(f64) -> Y,
         Y: GKIntegrable,
     {
-        let half = (b - a) * 0.5;
+        let half = b * 0.5 - a * 0.5;
         let (gauss, kronrod, norm) = self.sums(f, (a, b));
         let (mut gauss, mut kronrod) = (gauss * half, kronrod * half);
         let mut norm = norm * half.abs();
-        if !(gauss.is_finite() && kronrod.is_finite() && norm.is_finite()) {
+        let is_finite = gauss.is_finite() && kronrod.is_finite() && norm.is_finite();
+        // A NaN stays a NaN
+        if !is_finite && !norm.is_nan() {
             // The weights add up to 2, so the sums can overflow even if the integral doesn't
             let sums = self.sums(&|x| f(x) * 0.0625, (a, b));
             gauss = sums.0 * half * 16f64;
@@ -718,8 +731,9 @@ impl GaussKronrodRule {
         F: Fn(f64) -> Y,
         Y: GKIntegrable,
     {
-        let center = (a + b) * 0.5;
-        let half = (b - a) * 0.5;
+        // `a + b` and `b - a` can overflow
+        let center = a * 0.5 + b * 0.5;
+        let half = b * 0.5 - a * 0.5;
         let mut gauss = Y::ZERO;
         let mut kronrod = Y::ZERO;
         let mut norm = 0f64;

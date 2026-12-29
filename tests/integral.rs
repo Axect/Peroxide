@@ -427,3 +427,32 @@ fn test_oscillation_close_to_overflow() {
         assert!((s / exact - 1.0).abs() < 1e-9, "{:?}: {:e}", m, s);
     }
 }
+
+#[test]
+fn test_huge_values_and_bounds() {
+    for m in gk_methods(1e-10) {
+        // The integral of |f| overflows
+        let f = |x: f64| if x < 0.3 { -6e307 } else { 6e307 };
+        let s: f64 = integrate(f, (-2.0, 2.0), m);
+        assert!((s / (-0.6 * 6e307) - 1.0).abs() < 1e-5, "{:?}: {:e}", m, s);
+        // a + b or b - a overflows
+        assert_close(
+            integrate(|x: f64| 1.0 / x, (1e308, 1.1e308), m),
+            1.1f64.ln(),
+        );
+        let f = |x: f64| 1e-308 * (x / 1e308).cos();
+        assert_close(
+            integrate(f, (-1e308, 1.5e308), m),
+            1f64.sin() + 1.5f64.sin(),
+        );
+    }
+}
+
+#[test]
+fn test_noise_does_not_exhaust_memory() {
+    // Every subinterval would need more bisections, up to 2^40 in total
+    let noise = |x: f64| ((x * 1e6).sin() * 43758.5453).fract();
+    let (s, n) = count_evaluations(noise, (0.0, 1.0), G7K15(1e-12, 40));
+    assert!(s.is_finite());
+    assert!(n < 40_000_000, "{} evaluations", n);
+}
