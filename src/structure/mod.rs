@@ -9,6 +9,8 @@
 
 //pub mod complex;
 pub mod ad;
+#[cfg(feature = "O3")]
+mod blas_lapack;
 pub mod dataframe;
 pub mod matrix;
 pub mod multinomial;

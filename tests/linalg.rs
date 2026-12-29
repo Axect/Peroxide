@@ -444,3 +444,34 @@ fn test_complex_expm() {
         }
     }
 }
+
+#[test]
+fn test_concurrent_operations() {
+    // OpenBLAS built from source isn't thread-safe
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            std::thread::spawn(move || {
+                for i in 0..2000 {
+                    let (m, n) = (1 + (i + t) % 9, 1 + (i / 9) % 9);
+                    let a = svd_sample(m, n, if i % 2 == 0 { Row } else { Col });
+                    let v: Vec<f64> = (0..n).map(|j| (i + j) as f64 / 1e3).collect();
+                    let gram = a.t() * a.clone();
+                    let av = &a * &v;
+                    for j in 0..n {
+                        for k in 0..n {
+                            let s: f64 = (0..m).map(|l| a[(l, j)] * a[(l, k)]).sum();
+                            assert!((gram[(j, k)] - s).abs() < 1e-13);
+                        }
+                    }
+                    for j in 0..m {
+                        let s: f64 = (0..n).map(|k| a[(j, k)] * v[k]).sum();
+                        assert!((av[j] - s).abs() < 1e-13);
+                    }
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
