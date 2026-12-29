@@ -767,13 +767,16 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
                 let _odd_nu = (nu + 1f64) / 2f64;
                 let even_nu = nu / 2f64;
 
+                if x == 0f64 {
+                    return 0.5;
+                }
+                let x_t = nu / (x.powi(2) + nu);
+                let tail = 0.5 * inc_beta(even_nu, 0.5, x_t);
+                // `1 - cdf(-x)` would round a small lower tail to zero
                 if x > 0f64 {
-                    let x_t = nu / (x.powi(2) + nu);
-                    1f64 - 0.5 * inc_beta(even_nu, 0.5, x_t)
-                } else if x < 0f64 {
-                    1f64 - self.cdf(-x)
+                    1f64 - tail
                 } else {
-                    0.5
+                    tail
                 }
                 // 0.5f64 + x * gamma(odd_nu) * hyp2f1(0.5, odd_nu, 1.5, -x.powi(2) / (*nu).into()) / (PI * (*nu).into()).sqrt() * gamma(even_nu)
             }
@@ -1074,7 +1077,14 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> Statistics for OPDist<T> 
     fn mean(&self) -> Self::Value {
         match self {
             Bernoulli(mu) => (*mu).into(),
-            StudentT(_) => 0f64,
+            StudentT(nu) => {
+                // The mean is undefined for nu <= 1
+                if (*nu).into() > 1f64 {
+                    0f64
+                } else {
+                    f64::NAN
+                }
+            }
         }
     }
 
@@ -1086,7 +1096,13 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> Statistics for OPDist<T> 
             }
             StudentT(nu) => {
                 let nu_f64 = (*nu).into();
-                nu_f64 / (nu_f64 - 2f64)
+                if nu_f64 > 2f64 {
+                    nu_f64 / (nu_f64 - 2f64)
+                } else if nu_f64 > 1f64 {
+                    f64::INFINITY
+                } else {
+                    f64::NAN
+                }
             }
         }
     }

@@ -356,3 +356,29 @@ fn test_wishart_empirical_convergence() {
         }
     }
 }
+
+#[test]
+fn student_t_lower_tail() {
+    // Reference: scipy.stats.t.cdf
+    for (nu, x, expected) in [
+        (3f64, -1000f64, 1.102653821288296e-9),
+        (10f64, -20f64, 1.0730311586021261e-9),
+        (30f64, -20f64, 3.3745418328856447e-19),
+        (30f64, -50f64, 9.357708829611355e-31),
+        (1000f64, -20f64, 2.0311442497624087e-75),
+    ] {
+        let p = StudentT(nu).cdf(x);
+        assert!((p / expected - 1f64).abs() < 1e-9, "nu={nu}, x={x}: {p}");
+    }
+}
+
+#[test]
+fn student_t_undefined_moments() {
+    // The mean needs nu > 1, and the variance is infinite for 1 < nu <= 2
+    assert!(StudentT(1f64).mean().is_nan());
+    assert!(StudentT(1f64).var().is_nan());
+    assert_eq!(StudentT(1.5).mean(), 0f64);
+    assert_eq!(StudentT(1.5).var(), f64::INFINITY);
+    assert_eq!(StudentT(2f64).sd(), f64::INFINITY);
+    assert_eq!(StudentT(3f64).var(), 3f64);
+}
