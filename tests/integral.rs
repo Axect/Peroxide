@@ -326,3 +326,39 @@ fn test_qags_complex() {
     assert_close(r.re, 1.809048475800544);
     assert_close(r.im, 0.620536603446763);
 }
+
+#[test]
+fn test_newton_cotes_away_from_zero() {
+    // The interpolating polynomial used to lose all digits on these intervals
+    for (a, b) in [
+        (1f64, 2f64),
+        (10f64, 11f64),
+        (-101f64, -100f64),
+        (2f64, 1f64),
+    ] {
+        let exact = a.cos() - b.cos();
+        for n in [8, 10, 12] {
+            let r: f64 = integrate(|x: f64| x.sin(), (a, b), NewtonCotes(n));
+            assert!(
+                (r - exact).abs() < 1e-10,
+                "({}, {}), n = {}: {:e}",
+                a,
+                b,
+                n,
+                r - exact
+            );
+        }
+    }
+}
+
+#[test]
+fn test_newton_cotes_stays_in_the_interval() {
+    // 0.25 - 0.15 is less than 0.1, where the square root is NaN
+    let f = |x: f64| (x - 0.1).sqrt() + (0.4 - x).sqrt();
+    for interval in [(0.1, 0.4), (0.4, 0.1)] {
+        for n in 1..12 {
+            let r: f64 = integrate(f, interval, NewtonCotes(n));
+            assert!(r.is_finite(), "{:?}, n = {}", interval, n);
+        }
+    }
+}
