@@ -1,18 +1,30 @@
 //! BLAS and LAPACK routines that are safe to call from several threads
 //!
-//! `openblas-src` compiles OpenBLAS without threads and without locks (`USE_LOCKING`). Concurrent
-//! calls then share work buffers and silently return wrong results, so `O3-openblas` allows only one
-//! call at a time. The other backends are expected to be thread-safe.
+//! `openblas-src` reads `OPENBLAS_NUM_THREADS` when it builds OpenBLAS. With `1`, OpenBLAS is
+//! compiled without threads and, unless `OPENBLAS_USE_LOCKING` is set, without locks. Concurrent
+//! calls then share work buffers and silently return wrong results, so only one call at a time is
+//! allowed for such a build. The other builds and backends are expected to be thread-safe.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 static OPENBLAS: Mutex<()> = Mutex::new(());
 
+#[cfg(all(feature = "O3-openblas", not(feature = "O3-openblas-system")))]
+fn is_single_threaded() -> bool {
+    extern "C" {
+        fn openblas_get_parallel() -> std::os::raw::c_int;
+    }
+    // SAFETY: takes no arguments and returns a constant of the build, 0 without threads
+    unsafe { openblas_get_parallel() == 0 }
+}
+
+#[cfg(not(all(feature = "O3-openblas", not(feature = "O3-openblas-system"))))]
+fn is_single_threaded() -> bool {
+    false
+}
+
 fn lock() -> Option<MutexGuard<'static, ()>> {
-    if cfg!(all(
-        feature = "O3-openblas",
-        not(feature = "O3-openblas-system")
-    )) {
+    if is_single_threaded() {
         // The mutex protects no data, so a panic can't leave it in an invalid state
         Some(OPENBLAS.lock().unwrap_or_else(PoisonError::into_inner))
     } else {

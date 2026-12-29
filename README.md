@@ -279,8 +279,8 @@ The simplest path is to enable one of the convenience flags below; each pulls in
 `O3-openblas` does **not** use a system-installed OpenBLAS: the [`openblas-src`](https://crates.io/crates/openblas-src) crate downloads the OpenBLAS source tarball during the cargo build and compiles it, so it needs `gcc`, `gfortran`, `make`, and network access, but no BLAS system package.
 The download happens over HTTPS through `openblas-src`'s default `rustls` TLS backend; if you depend on `openblas-src` directly with `default-features = false` (as some older guides suggest), you must re-enable one of its `rustls` / `native-tls` features yourself or the build will fail.
 
-By default, this OpenBLAS runs on a single thread and isn't thread-safe. With `O3-openblas`, Peroxide therefore makes only one matrix-vector, matrix-matrix or LAPACK call at a time. These operations are safe to use from several threads, but they don't run in parallel.
-If your program also calls BLAS outside of Peroxide, or uses the bare `O3` flag with an OpenBLAS from `openblas-src`, set `OPENBLAS_USE_LOCKING=1` for the build, or use a thread-safe OpenBLAS of your system with `O3-openblas-system`.
+`openblas-src` also reads `OPENBLAS_NUM_THREADS` during the build. If it is `1` while cargo compiles OpenBLAS, the library has no threads and isn't thread-safe. Peroxide then makes only one matrix-vector, matrix-matrix or LAPACK call at a time, so its operations stay correct in multi-threaded programs, but don't run in parallel.
+If your program also calls BLAS outside of Peroxide, or uses the bare `O3` flag with an OpenBLAS from `openblas-src`, unset this variable for the build, or set `OPENBLAS_USE_LOCKING=1`.
 
 `O3-openblas-system` skips the source build and links the OpenBLAS already installed on the host, discovered via `pkg-config`:
 
