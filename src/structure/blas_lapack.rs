@@ -2,29 +2,31 @@
 //!
 //! `openblas-src` reads `OPENBLAS_NUM_THREADS` when it builds OpenBLAS. With `1`, OpenBLAS is
 //! compiled without threads and, unless `OPENBLAS_USE_LOCKING` is set, without locks. Concurrent
-//! calls then share work buffers and silently return wrong results, so only one call at a time is
-//! allowed for such a build. The other builds and backends are expected to be thread-safe.
+//! calls then share work buffers and silently return wrong results. OpenBLAS also warns of data
+//! corruption by concurrent calls for its OpenMP build. So only one call at a time is allowed
+//! unless it is built with pthreads, the default. Other backends are expected to be thread-safe.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 static OPENBLAS: Mutex<()> = Mutex::new(());
 
 #[cfg(all(feature = "O3-openblas", not(feature = "O3-openblas-system")))]
-fn is_single_threaded() -> bool {
+fn needs_lock() -> bool {
     extern "C" {
         fn openblas_get_parallel() -> std::os::raw::c_int;
     }
-    // SAFETY: takes no arguments and returns a constant of the build, 0 without threads
-    unsafe { openblas_get_parallel() == 0 }
+    // SAFETY: takes no arguments and returns a constant of the build: 0 without threads,
+    // 1 with pthreads, 2 with OpenMP
+    unsafe { openblas_get_parallel() != 1 }
 }
 
 #[cfg(not(all(feature = "O3-openblas", not(feature = "O3-openblas-system"))))]
-fn is_single_threaded() -> bool {
+fn needs_lock() -> bool {
     false
 }
 
 fn lock() -> Option<MutexGuard<'static, ()>> {
-    if is_single_threaded() {
+    if needs_lock() {
         // The mutex protects no data, so a panic can't leave it in an invalid state
         Some(OPENBLAS.lock().unwrap_or_else(PoisonError::into_inner))
     } else {
@@ -44,7 +46,7 @@ macro_rules! locked {
     };
 }
 
-// Level 1 routines like `daxpy` don't use buffers
+// The level 1 routines used in Peroxide (`daxpy`, `ddot`, `dnrm2`, `idamax`) don't use work buffers
 locked! {
     blas::dgemm(transa: u8, transb: u8, m: i32, n: i32, k: i32, alpha: f64, a: &[f64], lda: i32, b: &[f64], ldb: i32, beta: f64, c: &mut [f64], ldc: i32);
     blas::dgemv(trans: u8, m: i32, n: i32, alpha: f64, a: &[f64], lda: i32, x: &[f64], incx: i32, beta: f64, y: &mut [f64], incy: i32);
