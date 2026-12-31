@@ -13,8 +13,8 @@ No public function signature changed, but check these points when upgrading:
 ## Bug fixes
 
 - Fix wrong results with `O3-openblas` if several threads use matrices at the same time and `OPENBLAS_NUM_THREADS=1` was set while cargo compiled OpenBLAS ([#160](https://github.com/Axect/Peroxide/pull/160), [#161](https://github.com/Axect/Peroxide/pull/161))
-  - `openblas-src` also reads this variable during the build, and then compiles OpenBLAS without threads and locks. Peroxide now makes only one matrix-vector, matrix-matrix or LAPACK call at a time for such a build, and for OpenMP builds as a precaution.
-  - The default build on machines with several cores uses pthreads and locks. It wasn't affected, and its calls are not serialized.
+  - With `OPENBLAS_NUM_THREADS=1`, `openblas-src` builds OpenBLAS without threading and, by default, without locking. Peroxide serializes its matrix-vector, matrix-matrix and LAPACK calls for single-threaded builds and, as a precaution, for OpenMP builds.
+  - Peroxide does not serialize these calls for the default pthread build on multicore machines.
   - BLAS calls outside of Peroxide are not covered. See the README for the build settings.
 - Fix the Gauss-Kronrod methods for reversed intervals like `(1, 0)`, which were never subdivided ([#158](https://github.com/Axect/Peroxide/pull/158))
 - Fix `NewtonCotes`, which lost digits if the interval is far from 0 compared to its width ([#157](https://github.com/Axect/Peroxide/pull/157))
@@ -27,7 +27,7 @@ No public function signature changed, but check these points when upgrading:
 ## Performance
 
 - The Gauss-Kronrod methods subdivide the interval with the largest error first, and stop at rounding errors ([#158](https://github.com/Axect/Peroxide/pull/158))
-  - In our benchmark, `exp(-x^2)` over the real line is about 30 times faster with `G7K15R(1e-4, 20)`. Many integrals with tight tolerances need far fewer evaluations.
+  - In our benchmark, integrating `exp(-x^2)` over the real line with `G7K15R(1e-4, 20)` was about 30 times faster.
   - Some integrals with a singularity at an end, like `sqrt(x)` from 0 to 1, can be slower. `QAGS` is made for them.
 
 # Release 0.44.0 (2026-12-29)
