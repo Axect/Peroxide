@@ -604,8 +604,6 @@ use self::csv::{ReaderBuilder, StringRecord, WriterBuilder};
 
 #[cfg(feature = "O3")]
 extern crate blas;
-#[cfg(feature = "O3")]
-use blas::daxpy;
 #[cfg(feature = "parallel")]
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 #[cfg(feature = "serde")]
@@ -1711,89 +1709,98 @@ impl Matrix {
 // =============================================================================
 // Mathematics for Matrix
 // =============================================================================
+
+/// Applies `f(x, y)` in place, where `x` runs over `out` and `y` over the elements of `rhs`
+/// in the same storage order as `out`.
+///
+/// `out` is stored in `rhs.shape` when `same_layout` holds, and in the opposite layout
+/// otherwise. The opposite layout is read with strides instead of copying `rhs`, in the
+/// element order of `rhs.change_shape().data`.
+fn zip_assign(out: &mut [f64], rhs: &Matrix, same_layout: bool, f: impl Fn(f64, f64) -> f64) {
+    if same_layout {
+        for (x, &y) in out.iter_mut().zip(&rhs.data) {
+            *x = f(*x, y);
+        }
+        return;
+    }
+    let (outer, inner) = storage_dims(rhs);
+    if out.is_empty() || outer == 0 {
+        return;
+    }
+    for (j, line) in out.chunks_exact_mut(outer).enumerate() {
+        for (x, &y) in line.iter_mut().zip(rhs.data[j..].iter().step_by(inner)) {
+            *x = f(*x, y);
+        }
+    }
+}
+
+/// New buffer holding `f(x, y)`, with `x` from `lhs` and `y` paired as in [`zip_assign`].
+fn zip_new(lhs: &[f64], rhs: &Matrix, same_layout: bool, f: impl Fn(f64, f64) -> f64) -> Vec<f64> {
+    if same_layout {
+        return lhs.iter().zip(&rhs.data).map(|(&x, &y)| f(x, y)).collect();
+    }
+    let (outer, inner) = storage_dims(rhs);
+    let mut out = Vec::with_capacity(lhs.len());
+    if lhs.is_empty() || outer == 0 {
+        return out;
+    }
+    for (j, line) in lhs.chunks_exact(outer).enumerate() {
+        out.extend(
+            line.iter()
+                .zip(rhs.data[j..].iter().step_by(inner))
+                .map(|(&x, &y)| f(x, y)),
+        );
+    }
+    out
+}
+
+/// Number of contiguous lines and their length in the storage of `m`
+fn storage_dims(m: &Matrix) -> (usize, usize) {
+    match m.shape {
+        Row => (m.row, m.col),
+        Col => (m.col, m.row),
+    }
+}
+
+/// Elementwise `f(lhs, rhs)` of two matrices with equal dimensions, reusing the buffer of `lhs`
+fn zip_owned(lhs: Matrix, rhs: &Matrix, f: impl Fn(f64, f64) -> f64) -> Matrix {
+    assert_eq!(lhs.row, rhs.row);
+    assert_eq!(lhs.col, rhs.col);
+    let mut lhs = lhs;
+    let same_layout = lhs.shape == rhs.shape;
+    zip_assign(&mut lhs.data, rhs, same_layout, f);
+    lhs
+}
+
+/// Elementwise `f(lhs, rhs)` of two matrices with equal dimensions, in the layout of `lhs`
+fn zip_ref(lhs: &Matrix, rhs: &Matrix, f: impl Fn(f64, f64) -> f64) -> Matrix {
+    assert_eq!(lhs.row, rhs.row);
+    assert_eq!(lhs.col, rhs.col);
+    let data = zip_new(&lhs.data, rhs, lhs.shape == rhs.shape, f);
+    matrix(data, lhs.row, lhs.col, lhs.shape)
+}
+
+/// Elementwise `f(x)` reusing the buffer of `m`
+fn map_owned(mut m: Matrix, f: impl Fn(f64) -> f64) -> Matrix {
+    for x in m.data.iter_mut() {
+        *x = f(*x);
+    }
+    m
+}
+
 impl Vector for Matrix {
     type Scalar = f64;
 
     fn add_vec(&self, other: &Self) -> Self {
-        assert_eq!(self.row, other.row);
-        assert_eq!(self.col, other.col);
-
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                if self.shape != other.shape {
-                    return self.add(&other.change_shape());
-                }
-                let x = &self.data;
-                let mut y = other.data.clone();
-                let n_i32 = x.len() as i32;
-                let a_f64 = 1f64;
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => {
-                let mut result = matrix(self.data.clone(), self.row, self.col, self.shape);
-                for i in 0..self.row {
-                    for j in 0..self.col {
-                        result[(i, j)] += other[(i, j)];
-                    }
-                }
-                result
-            }
-        }
+        zip_ref(self, other, |x, y| x + y)
     }
 
     fn sub_vec(&self, other: &Self) -> Self {
-        assert_eq!(self.row, other.row);
-        assert_eq!(self.col, other.col);
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                if self.shape != other.shape {
-                    return self.sub(&other.change_shape());
-                }
-                let x = &other.data;
-                let mut y = self.data.clone();
-                let n_i32 = x.len() as i32;
-                let a_f64 = -1f64;
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => {
-                let mut result = matrix(self.data.clone(), self.row, self.col, self.shape);
-                for i in 0..self.row {
-                    for j in 0..self.col {
-                        result[(i, j)] -= other[(i, j)];
-                    }
-                }
-                result
-            }
-        }
+        zip_ref(self, other, |x, y| x - y)
     }
 
     fn mul_scalar(&self, other: Self::Scalar) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let a_f64 = other;
-                let n_i32 = x.len() as i32;
-
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => {
-                let scalar = other;
-                self.fmap(|x| x * scalar)
-            }
-        }
+        self.fmap(|x| x * other)
     }
 }
 
@@ -2010,19 +2017,7 @@ impl MatrixProduct for Matrix {
     }
 
     fn hadamard(&self, other: &Self) -> Matrix {
-        assert_eq!(self.row, other.row);
-        assert_eq!(self.col, other.col);
-
-        let r = self.row;
-        let c = self.col;
-
-        let mut m = matrix(vec![0f64; r * c], r, c, self.shape);
-        for i in 0..r {
-            for j in 0..c {
-                m[(i, j)] = self[(i, j)] * other[(i, j)]
-            }
-        }
-        m
+        zip_ref(self, other, |x, y| x * y)
     }
 }
 
@@ -2071,34 +2066,7 @@ impl Add<Matrix> for Matrix {
     type Output = Self;
 
     fn add(self, other: Self) -> Self {
-        assert_eq!(&self.row, &other.row);
-        assert_eq!(&self.col, &other.col);
-
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                if self.shape != other.shape {
-                    return self.add(other.change_shape());
-                }
-                let x = &self.data;
-                let mut y = other.data.clone();
-                let n_i32 = x.len() as i32;
-                let a_f64 = 1f64;
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => {
-                let mut result = matrix(self.data.clone(), self.row, self.col, self.shape);
-                for i in 0..self.row {
-                    for j in 0..self.col {
-                        result[(i, j)] += other[(i, j)];
-                    }
-                }
-                result
-            }
-        }
+        zip_owned(self, &other, |x, y| x + y)
     }
 }
 
@@ -2129,19 +2097,8 @@ where
 {
     type Output = Self;
     fn add(self, other: T) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![other.into(); x.len()];
-                let n_i32 = x.len() as i32;
-                unsafe {
-                    daxpy(n_i32, 1f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x + other.into()),
-        }
+        let s = other.into();
+        map_owned(self, |x| x + s)
     }
 }
 
@@ -2152,19 +2109,8 @@ where
 {
     type Output = Matrix;
     fn add(self, other: T) -> Self::Output {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![other.into(); x.len()];
-                let n_i32 = x.len() as i32;
-                unsafe {
-                    daxpy(n_i32, 1f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x + other.into()),
-        }
+        let s = other.into();
+        self.fmap(|x| x + s)
     }
 }
 
@@ -2275,24 +2221,7 @@ impl Neg for Matrix {
     type Output = Self;
 
     fn neg(self) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let n_i32 = x.len() as i32;
-                unsafe {
-                    daxpy(n_i32, -1f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => matrix(
-                self.data.into_iter().map(|x: f64| -x).collect::<Vec<f64>>(),
-                self.row,
-                self.col,
-                self.shape,
-            ),
-        }
+        map_owned(self, |x| -x)
     }
 }
 
@@ -2301,28 +2230,7 @@ impl Neg for &Matrix {
     type Output = Matrix;
 
     fn neg(self) -> Self::Output {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let n_i32 = x.len() as i32;
-                unsafe {
-                    daxpy(n_i32, -1f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => matrix(
-                self.data
-                    .clone()
-                    .into_iter()
-                    .map(|x: f64| -x)
-                    .collect::<Vec<f64>>(),
-                self.row,
-                self.col,
-                self.shape,
-            ),
-        }
+        self.fmap(|x| -x)
     }
 }
 
@@ -2344,33 +2252,7 @@ impl Sub<Matrix> for Matrix {
     type Output = Self;
 
     fn sub(self, other: Self) -> Self {
-        assert_eq!(&self.row, &other.row);
-        assert_eq!(&self.col, &other.col);
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                if self.shape != other.shape {
-                    return self.sub(other.change_shape());
-                }
-                let x = &other.data;
-                let mut y = self.data.clone();
-                let n_i32 = x.len() as i32;
-                let a_f64 = -1f64;
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => {
-                let mut result = matrix(self.data.clone(), self.row, self.col, self.shape);
-                for i in 0..self.row {
-                    for j in 0..self.col {
-                        result[(i, j)] -= other[(i, j)];
-                    }
-                }
-                result
-            }
-        }
+        zip_owned(self, &other, |x, y| x - y)
     }
 }
 
@@ -2390,19 +2272,8 @@ where
     type Output = Self;
 
     fn sub(self, other: T) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let mut y = self.data;
-                let x = vec![other.into(); y.len()];
-                let n_i32 = y.len() as i32;
-                unsafe {
-                    daxpy(n_i32, -1f64, &x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x - other.into()),
-        }
+        let s = other.into();
+        map_owned(self, |x| x - s)
     }
 }
 
@@ -2414,19 +2285,8 @@ where
     type Output = Matrix;
 
     fn sub(self, other: T) -> Self::Output {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let mut y = self.data.clone();
-                let x = vec![other.into(); y.len()];
-                let n_i32 = y.len() as i32;
-                unsafe {
-                    daxpy(n_i32, -1f64, &x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x - other.into()),
-        }
+        let s = other.into();
+        self.fmap(|x| x - s)
     }
 }
 
@@ -2447,7 +2307,8 @@ impl Sub<Matrix> for f64 {
     type Output = Matrix;
 
     fn sub(self, other: Matrix) -> Matrix {
-        -other.sub(self)
+        // `-(x - s)` rather than `s - x` keeps the historical sign of zero results.
+        map_owned(other, |x| -(x - self))
     }
 }
 
@@ -2455,7 +2316,7 @@ impl<'a> Sub<&'a Matrix> for f64 {
     type Output = Matrix;
 
     fn sub(self, other: &'a Matrix) -> Self::Output {
-        -other.sub(self)
+        other.fmap(|x| -(x - self))
     }
 }
 
@@ -2463,7 +2324,7 @@ impl Sub<Matrix> for i32 {
     type Output = Matrix;
 
     fn sub(self, other: Matrix) -> Matrix {
-        -other.sub(self)
+        f64::from(self) - other
     }
 }
 
@@ -2471,7 +2332,7 @@ impl<'a> Sub<&'a Matrix> for i32 {
     type Output = Matrix;
 
     fn sub(self, other: &'a Matrix) -> Self::Output {
-        -other.sub(self)
+        f64::from(self) - other
     }
 }
 
@@ -2479,7 +2340,7 @@ impl Sub<Matrix> for usize {
     type Output = Matrix;
 
     fn sub(self, other: Matrix) -> Matrix {
-        -other.sub(self as f64)
+        self as f64 - other
     }
 }
 
@@ -2487,7 +2348,7 @@ impl<'a> Sub<&'a Matrix> for usize {
     type Output = Matrix;
 
     fn sub(self, other: &'a Matrix) -> Self::Output {
-        -other.sub(self as f64)
+        self as f64 - other
     }
 }
 
@@ -2499,21 +2360,7 @@ impl Mul<f64> for Matrix {
     type Output = Self;
 
     fn mul(self, other: f64) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let a_f64 = other;
-                let n_i32 = x.len() as i32;
-
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x * other),
-        }
+        map_owned(self, |x| x * other)
     }
 }
 
@@ -2729,21 +2576,7 @@ impl Div<f64> for Matrix {
     type Output = Self;
 
     fn div(self, other: f64) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let a_f64 = other;
-                let n_i32 = x.len() as i32;
-
-                unsafe {
-                    daxpy(n_i32, 1f64 / a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x / other),
-        }
+        map_owned(self, |x| x / other)
     }
 }
 
@@ -2775,21 +2608,7 @@ impl Div<f64> for &Matrix {
     type Output = Matrix;
 
     fn div(self, other: f64) -> Self::Output {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let a_f64 = other;
-                let n_i32 = x.len() as i32;
-
-                unsafe {
-                    daxpy(n_i32, 1f64 / a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x / other),
-        }
+        self.fmap(|x| x / other)
     }
 }
 
@@ -3055,16 +2874,7 @@ impl FPMatrix for Matrix {
         F: Fn(f64, f64) -> f64,
     {
         assert_eq!(self.data.len(), other.data.len());
-        let mut a = other.clone();
-        if self.shape != other.shape {
-            a = a.change_shape();
-        }
-        let result = self
-            .data
-            .iter()
-            .zip(a.data.iter())
-            .map(|(x, y)| f(*x, *y))
-            .collect::<Vec<f64>>();
+        let result = zip_new(&self.data, other, self.shape == other.shape, f);
         matrix(result, self.row, self.col, self.shape)
     }
 
@@ -3944,14 +3754,15 @@ impl MutMatrix for Matrix {
 impl Div<Matrix> for f64 {
     type Output = Matrix;
     fn div(self, m: Matrix) -> Matrix {
-        m.fmap(|x| self / x)
+        map_owned(m, |x| self / x)
     }
 }
 
 impl Div<Matrix> for f32 {
     type Output = Matrix;
     fn div(self, m: Matrix) -> Matrix {
-        m.fmap(|x| self as f64 / x)
+        let s = self as f64;
+        map_owned(m, |x| s / x)
     }
 }
 
