@@ -119,6 +119,7 @@ impl Normed for Vec<Complex<f64>> {
     fn norm(&self, kind: Norm) -> Self::UnsignedScalar {
         match kind {
             Norm::L1 => self.iter().map(|x| Complex::<f64>::norm(*x).abs()).sum(),
+            Norm::L2 => l2_norm(self),
             _ => unimplemented!(),
         }
     }
@@ -133,8 +134,53 @@ impl Normed for Vec<Complex<f64>> {
 
 impl InnerProduct for Vec<Complex<f64>> {
     fn dot(&self, rhs: &Self) -> Self::Scalar {
-        self.zip_with(|x, y| x.conj() * y, rhs).sum()
+        self.iter().zip(rhs).map(|(x, y)| x.conj() * y).sum()
     }
+}
+
+/// Euclidean norm of complex entries, free of spurious overflow and underflow
+///
+/// NaN in any component gives NaN; otherwise an infinite component gives infinity.
+pub(crate) fn l2_norm(v: &[Complex<f64>]) -> f64 {
+    // Fast path: the plain sum of squares is exact enough unless it overflowed or
+    // fell into the range where squares of small components lose precision.
+    let mut acc = [0f64; 4];
+    let chunks = v.chunks_exact(4);
+    let tail = chunks.remainder();
+    for c in chunks {
+        for (a, z) in acc.iter_mut().zip(c) {
+            *a += z.norm_sqr();
+        }
+    }
+    let mut s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for z in tail {
+        s += z.norm_sqr();
+    }
+    if s.is_finite() && s >= f64::MIN_POSITIVE / f64::EPSILON {
+        return s.sqrt();
+    }
+
+    // Rescale by the largest component, whose square can neither overflow nor underflow.
+    let mut scale = 0f64;
+    for z in v {
+        for x in [z.re.abs(), z.im.abs()] {
+            if x.is_nan() {
+                return f64::NAN;
+            }
+            scale = scale.max(x);
+        }
+    }
+    if scale == 0f64 || scale.is_infinite() {
+        return scale;
+    }
+    let s: f64 = v
+        .iter()
+        .map(|z| {
+            let (re, im) = (z.re / scale, z.im / scale);
+            re * re + im * im
+        })
+        .sum();
+    scale * s.sqrt()
 }
 
 impl VecOps for Vec<Complex<f64>> {}
