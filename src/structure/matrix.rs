@@ -632,7 +632,7 @@ use crate::traits::{
 #[allow(unused_imports)]
 use crate::util::{
     low_level::swap_vec_ptr,
-    non_macro::{cbind, eye, rbind, zeros},
+    non_macro::{eye, zeros},
     useful::{nearly_eq, tab},
 };
 use peroxide_num::{ExpLogOps, Numeric, PowOps, TrigOps};
