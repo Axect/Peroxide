@@ -2048,7 +2048,7 @@ impl LinearOp<Vec<f64>, Vec<f64>> for Matrix {
     fn apply(&self, other: &Vec<f64>) -> Vec<f64> {
         assert_eq!(self.col, other.len(), "gemv: b.len() must equal a.col");
         let mut c = vec![0f64; self.row];
-        gemv(1f64, self, other, 0f64, &mut c);
+        matvec::<true>(&self.data, self.shape == Row, 1., other, 0., &mut c);
         c
     }
 }
@@ -2645,7 +2645,7 @@ impl Mul<Matrix> for Vec<f64> {
     fn mul(self, other: Matrix) -> Self::Output {
         assert_eq!(self.len(), other.row);
         let mut c = vec![0f64; other.col];
-        gevm(1f64, &self, &other, 0f64, &mut c);
+        matvec::<true>(&other.data, other.shape == Col, 1., &self, 0., &mut c);
         c
     }
 }
@@ -2656,7 +2656,7 @@ impl<'b> Mul<&'b Matrix> for &Vec<f64> {
     fn mul(self, other: &'b Matrix) -> Self::Output {
         assert_eq!(self.len(), other.row);
         let mut c = vec![0f64; other.col];
-        gevm(1f64, self, other, 0f64, &mut c);
+        matvec::<true>(&other.data, other.shape == Col, 1., self, 0., &mut c);
         c
     }
 }
@@ -4230,8 +4230,17 @@ fn scale_by_beta(beta: f64, c: &mut [f64]) {
 // Both directions are the same product once the effective layout is known.
 // Compute the dot before multiplying by alpha: alpha*x can overflow even
 // when A*x and the final result are both finite.
-fn matvec(data: &[f64], rows_contiguous: bool, alpha: f64, x: &[f64], beta: f64, y: &mut [f64]) {
+#[inline]
+fn matvec<const ZEROED: bool>(
+    data: &[f64],
+    rows_contiguous: bool,
+    alpha: f64,
+    x: &[f64],
+    beta: f64,
+    y: &mut [f64],
+) {
     let (m, k) = (y.len(), x.len());
+    assert_eq!(m.checked_mul(k), Some(data.len()));
     if m == 0 {
         return;
     }
@@ -4249,9 +4258,11 @@ fn matvec(data: &[f64], rows_contiguous: bool, alpha: f64, x: &[f64], beta: f64,
             };
             // SAFETY: the public entry points check the two vector lengths;
             // both matrix layouts contain exactly rows * cols elements.
-            out.fill(0.);
+            // Operators and the temporary product already own a zeroed
+            // buffer. Only explicit overwrite calls need BLAS to clear it.
+            let accumulate = if ZEROED || beta != 0. { 1. } else { 0. };
             unsafe {
-                dgemv(op, rows, cols, 1., data, rows, x, 1, 1., out, 1);
+                dgemv(op, rows, cols, 1., data, rows, x, 1, accumulate, out, 1);
             }
             return;
         }
@@ -4260,7 +4271,9 @@ fn matvec(data: &[f64], rows_contiguous: bool, alpha: f64, x: &[f64], beta: f64,
                 *v = dot_f64_unrolled(row, x);
             }
         } else {
-            out.fill(0.);
+            if !ZEROED && beta == 0. {
+                out.fill(0.);
+            }
             for (&factor, col) in x.iter().zip(data.chunks_exact(m)) {
                 axpy(factor, col, out);
             }
@@ -4270,6 +4283,11 @@ fn matvec(data: &[f64], rows_contiguous: bool, alpha: f64, x: &[f64], beta: f64,
     // adjacent products would cancel. Retry only affected outputs in order.
     let checked_product = |out: &mut [f64]| {
         product(out);
+        // A branchless reduction lets the compiler vectorize the common
+        // all-finite case. Only locate individual lanes on the retry path.
+        if out.iter().fold(true, |ok, v| ok & v.is_finite()) {
+            return;
+        }
         for (i, v) in out.iter_mut().enumerate() {
             if !v.is_finite() {
                 *v = x
@@ -4325,10 +4343,11 @@ fn matvec(data: &[f64], rows_contiguous: bool, alpha: f64, x: &[f64], beta: f64,
 ///     assert_eq!(c, c!(14, 32));
 /// }
 /// ```
+#[inline]
 pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
     assert_eq!(a.col, b.len(), "gemv: b.len() must equal a.col");
     assert_eq!(a.row, c.len(), "gemv: c.len() must equal a.row");
-    matvec(&a.data, a.shape == Row, alpha, b, beta, c);
+    matvec::<false>(&a.data, a.shape == Row, alpha, b, beta, c);
 }
 
 /// General Vector-Matrix multiplication: `c <- alpha * a * b + beta * c`
@@ -4353,10 +4372,11 @@ pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
 ///     assert_eq!(c, c!(9, 12, 15));
 /// }
 /// ```
+#[inline]
 pub fn gevm(alpha: f64, a: &[f64], b: &Matrix, beta: f64, c: &mut [f64]) {
     assert_eq!(a.len(), b.row, "gevm: a.len() must equal b.row");
     assert_eq!(b.col, c.len(), "gevm: c.len() must equal b.col");
-    matvec(&b.data, b.shape == Col, alpha, a, beta, c);
+    matvec::<false>(&b.data, b.shape == Col, alpha, a, beta, c);
 }
 
 //fn matmul(a: &Matrix, b: &Matrix) -> Matrix {
