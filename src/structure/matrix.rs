@@ -5074,11 +5074,6 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
     let n = d.len();
     let max_iter = 60 * n;
     let mut iter = 0;
-    // Short columns already fit in cache. Apply their rotations directly
-    // and reserve chain buffers only for the longer side(s).
-    const BLOCK_AT: usize = 96;
-    let mut rot_v = vec![(0., 0.); if n >= BLOCK_AT { n - 1 } else { 0 }];
-    let mut rot_u = vec![(0., 0.); if m >= BLOCK_AT { n - 1 } else { 0 }];
 
     let mut hi = n - 1;
     while hi > 0 {
@@ -5141,6 +5136,8 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
         let d_lo = d[lo] / norm;
         let mut y = d_lo * d_lo - wilkinson_shift(&d[lo..=hi], &e[lo..hi], norm);
         let mut z = d_lo * (e[lo] / norm);
+        let mut previous_v = (0., 0.);
+        let mut previous_u = (0., 0.);
         for k in lo..hi {
             let (c, s, r) = givens(y, z);
             if k > lo {
@@ -5150,11 +5147,7 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
             e[k] = c * e[k] - s * d[k];
             z = s * d[k + 1];
             d[k + 1] *= c;
-            if rot_v.is_empty() {
-                rotate(v, n, (k, k + 1), (c, s));
-            } else {
-                rot_v[k] = (c, s);
-            }
+            let current_v = (c, s);
 
             let (c, s, r) = givens(y, z);
             d[k] = r;
@@ -5165,51 +5158,37 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
                 z = s * e[k + 1];
                 e[k + 1] *= c;
             }
-            if rot_u.is_empty() {
+            if (k - lo) % 2 == 1 {
+                rotate_pair(v, n, k - 1, previous_v, current_v);
+                rotate_pair(u, m, k - 1, previous_u, (c, s));
+            } else if k + 1 == hi {
+                rotate(v, n, (k, k + 1), current_v);
                 rotate(u, m, (k, k + 1), (c, s));
             } else {
-                rot_u[k] = (c, s);
+                previous_v = current_v;
+                previous_u = (c, s);
             }
-        }
-        if !rot_v.is_empty() {
-            rotate_chain(v, n, lo, &rot_v[lo..hi]);
-        }
-        if !rot_u.is_empty() {
-            rotate_chain(u, m, lo, &rot_u[lo..hi]);
         }
     }
 }
 
-/// Applies the Givens rotations `rot[k]` to the columns lo + k and lo + k + 1 of a column-major
-/// matrix with `row` rows, in order of k
-///
-/// Equivalent to calling `rotate` for each k, with the same rounding, but each element is loaded
-/// and stored once: the rows are processed in blocks that carry the running column in registers.
-fn rotate_chain(mat: &mut [f64], row: usize, lo: usize, rot: &[(f64, f64)]) {
-    const BLOCK: usize = 16;
-    let cols = &mut mat[lo * row..(lo + rot.len() + 1) * row];
-    let full = row / BLOCK * BLOCK;
-    for r0 in (0..full).step_by(BLOCK) {
-        let mut x = [0.; BLOCK];
-        x.copy_from_slice(&cols[r0..r0 + BLOCK]);
-        for (k, &(c, s)) in rot.iter().enumerate() {
-            let (head, tail) = cols.split_at_mut((k + 1) * row);
-            let out = &mut head[k * row + r0..][..BLOCK];
-            let y = &tail[r0..r0 + BLOCK];
-            for i in 0..BLOCK {
-                out[i] = c * x[i] + s * y[i];
-                x[i] = c * y[i] - s * x[i];
-            }
-        }
-        cols[rot.len() * row + r0..][..BLOCK].copy_from_slice(&x);
-    }
-    if full < row {
-        for (k, &(c, s)) in rot.iter().enumerate() {
-            let (x, y) = two_cols(cols, row, k, k + 1);
-            for (p, q) in x[full..].iter_mut().zip(&mut y[full..]) {
-                (*p, *q) = (c * *p + s * *q, c * *q - s * *p);
-            }
-        }
+// Consecutive rotations share the middle column. Fuse them in one
+// contiguous pass without materializing the intermediate column.
+fn rotate_pair(
+    mat: &mut [f64],
+    rows: usize,
+    first: usize,
+    (c, s): (f64, f64),
+    (d, t): (f64, f64),
+) {
+    let (x, rest) = mat[first * rows..].split_at_mut(rows);
+    let (y, rest) = rest.split_at_mut(rows);
+    let z = &mut rest[..rows];
+    for i in 0..rows {
+        let mid = c * y[i] - s * x[i];
+        x[i] = c * x[i] + s * y[i];
+        y[i] = d * mid + t * z[i];
+        z[i] = d * z[i] - t * mid;
     }
 }
 
