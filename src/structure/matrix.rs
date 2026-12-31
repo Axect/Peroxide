@@ -632,7 +632,7 @@ use crate::traits::{
 #[allow(unused_imports)]
 use crate::util::{
     low_level::{copy_vec_ptr, swap_vec_ptr},
-    non_macro::{cbind, eye, rbind, zeros},
+    non_macro::{eye, zeros},
     useful::{nearly_eq, tab},
 };
 use peroxide_num::{ExpLogOps, Numeric, PowOps, TrigOps};
@@ -1986,27 +1986,60 @@ impl LinearOp<Vec<f64>, Vec<f64>> for Matrix {
     }
 }
 
+// Preserve the layout previously produced by successive column and row binds.
+pub(crate) fn kron_data<M, T>(a: &M, b: &M, layout: Shape) -> (Vec<T>, usize, usize, Shape)
+where
+    M: MatrixTrait<Scalar = T>,
+    T: Copy + Mul<Output = T>,
+{
+    let (m, n) = a.shape();
+    let (p, q) = b.shape();
+    let rows = m.checked_mul(p).expect("Kronecker row count overflow");
+    let cols = n.checked_mul(q).expect("Kronecker column count overflow");
+    let size = rows.checked_mul(cols).expect("Kronecker size overflow");
+    let mut data = Vec::with_capacity(size);
+    let shape = if m == 1 && n == 1 {
+        layout
+    } else if m == 1 {
+        Col
+    } else {
+        Row
+    };
+    if size != 0 {
+        if shape == Col {
+            for j in 0..n {
+                let x = a[(0, j)];
+                for l in 0..q {
+                    data.extend((0..p).map(|k| x * b[(k, l)]));
+                }
+            }
+        } else {
+            for i in 0..m {
+                for k in 0..p {
+                    for j in 0..n {
+                        let x = a[(i, j)];
+                        if layout == Row {
+                            data.extend(b.as_slice()[k * q..(k + 1) * q].iter().map(|&y| x * y));
+                        } else {
+                            data.extend((0..q).map(|l| x * b[(k, l)]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (data, rows, cols, shape)
+}
+
 impl MatrixProduct for Matrix {
     fn kronecker(&self, other: &Self) -> Self {
-        let r1 = self.row;
-        let c1 = self.col;
-
-        let mut result = self[(0, 0)] * other;
-
-        for j in 1..c1 {
-            let n = self[(0, j)] * other;
-            result = cbind(result, n).unwrap();
+        let (data, row, col, shape) = kron_data(self, other, other.shape);
+        Self {
+            data,
+            row,
+            col,
+            shape,
         }
-
-        for i in 1..r1 {
-            let mut m = self[(i, 0)] * other;
-            for j in 1..c1 {
-                let n = self[(i, j)] * other;
-                m = cbind(m, n).unwrap();
-            }
-            result = rbind(result, m).unwrap();
-        }
-        result
     }
 
     fn hadamard(&self, other: &Self) -> Matrix {
