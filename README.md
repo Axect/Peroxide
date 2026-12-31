@@ -185,7 +185,8 @@ Peroxide can do many things.
 - Numerical Analysis
   - Signal processing: `conv` and `conv2` compute real linear convolution. `ConvMode::Full` keeps all samples, `Same` centers the result on the first input (left center for even kernels), and `Valid` keeps only complete overlaps.
   - With `complex`, `fft` accepts real or complex samples and `fft2` accepts a `ComplexMatrix`. The forward transform uses a negative exponent; `ifft` and `ifft2` divide by the number of samples. The native backend supports arbitrary lengths via radix-2 FFT and Bluestein's algorithm.
-  - Large dense 1D convolutions and polynomial products can use FFTs even without optional features. Expect floating-point roundoff, especially near cancellation. Short kernels and narrow output windows use direct summation.
+  - Large dense 1D and 2D real convolutions and polynomial products can use FFTs even without optional features. The two real inputs share a forward transform. Expect floating-point roundoff, especially near cancellation. Small kernels, narrow output windows and numerically sensitive inputs may use direct summation.
+  - Repeated transforms on the same thread reuse the two most recent eligible FFT plans (axis length up to 16,384). This retains plan and scratch memory, not transform results.
   - Interpolation & splines: Lagrange interpolation, Cubic / Cubic Hermite (Akima, quadratic slope estimation) / B-Spline
   - Non-linear regression: Gradient Descent, Levenberg-Marquardt
   - ODE (trait-based since `v0.36.0`): explicit (Ralston 3rd & 4th, Runge-Kutta 4th & 5th), embedded (Bogacki-Shampine 3(2), Runge-Kutta-Fehlberg 5(4) & 8(7), Dormand-Prince 5(4), Tsitouras 5(4)), implicit (Gauss-Legendre 4th)

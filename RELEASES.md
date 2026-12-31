@@ -12,7 +12,8 @@ This release adds signal processing and speeds up large dense polynomial product
 ## Performance
 
 - `Polynomial * Polynomial` and `conv` can use FFT convolution for large dense inputs in O(n log n) time ([#45](https://github.com/Axect/Peroxide/issues/45)). Thanks to [@jonasvanderschaaf](https://github.com/jonasvanderschaaf) for the suggestion.
-  - Small products, narrow output windows and some numerically sensitive cases still use direct summation. `conv2` uses direct summation.
+  - `conv2` can use a zero-padded 2D FFT. Both convolution paths pack two real inputs into a single forward transform. The choice of algorithm accounts for padding, requested output size and input magnitudes. Small products, narrow windows and some numerically sensitive cases still use direct summation.
+  - Repeated transforms reuse up to two FFT plans per thread for lengths up to 16,384.
   - FFT multiplication can change interior coefficients through roundoff, especially when terms cancel. The first and last nonzero input coefficients are multiplied directly to preserve the product boundaries.
 
 ## Bug fixes

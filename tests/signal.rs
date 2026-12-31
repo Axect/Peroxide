@@ -104,6 +104,74 @@ fn extreme_inverse() {
 }
 
 #[test]
+fn packed_real_channels_with_different_scales() {
+    let a: Vec<_> = (1..=2049).map(|k| k as f64 * 1e-100).collect();
+    let b = vec![1e100; 2049];
+    let full = conv(&a, &b, Full);
+    let triangle = |k: usize| (k * (k + 1) / 2) as f64;
+    for (i, &v) in full.iter().enumerate() {
+        let expected = triangle((i + 1).min(a.len())) - triangle((i + 1).saturating_sub(b.len()));
+        assert!((v - expected).abs() < 1e-7, "{}: {} vs {}", i, v, expected);
+    }
+}
+
+#[test]
+fn packed_single_column_and_alternating_frequencies() {
+    let a: Vec<_> = (0..1024)
+        .map(|i| if i % 2 == 0 { 1. } else { -1. })
+        .collect();
+    let x = matrix(a, 1024, 1, Col);
+    let y = conv2(&x, &x, Full);
+    for (i, &v) in y.as_slice().iter().enumerate() {
+        let count = (i + 1).min(2047 - i) as f64;
+        let expected = if i % 2 == 0 { count } else { -count };
+        assert!((v - expected).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn packed_matrix_windows() {
+    // Separable inputs let us check every entry against short direct sums.
+    let axis = |n: usize, k: usize| (0..n).map(|i| (i % k) as f64 - 2.).collect::<Vec<_>>();
+    let outer = |r: &[f64], c: &[f64]| {
+        matrix(
+            r.iter()
+                .flat_map(|x| c.iter().map(move |y| x * y))
+                .collect(),
+            r.len(),
+            c.len(),
+            Row,
+        )
+    };
+    let (ar, ac, br, bc) = (axis(162, 7), axis(84, 9), axis(80, 8), axis(42, 6));
+    let a = outer(&ar, &ac).change_shape();
+    let b = outer(&br, &bc);
+    for mode in [Full, Same, Valid] {
+        let expected = outer(&conv(&ar, &br, mode), &conv(&ac, &bc, mode));
+        let got = conv2(&a, &b, mode);
+        assert_eq!((got.nrow(), got.ncol()), (expected.nrow(), expected.ncol()));
+        for (x, y) in got.as_slice().iter().zip(expected.as_slice()) {
+            assert!((x - y).abs() < 1e-8, "{} vs {}", x, y);
+        }
+    }
+}
+
+#[cfg(feature = "num-complex")]
+#[test]
+fn repeated_transforms_do_not_reuse_samples() {
+    for n in [97, 97, 32, 97, 67, 32, 97] {
+        for offset in [0, 3] {
+            let mut input = vec![0.; n];
+            input[offset] = 1.;
+            let out = ifft(&fft(&input));
+            for (x, y) in out.iter().zip(input) {
+                assert!((*x - y).norm() < 1e-11);
+            }
+        }
+    }
+}
+
+#[test]
 fn exact_polynomial_support() {
     let mut a = vec![0.1; 2048];
     a[..3].fill(0.);
