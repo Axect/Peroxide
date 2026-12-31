@@ -64,6 +64,7 @@ fn accumulate(a: &[f64], b: &[f64], start: usize, out: &mut [f64]) {
 
 /// Two-dimensional linear convolution, without conjugation or wraparound.
 /// `Same` preserves the first matrix's dimensions. The result is row-major.
+/// Large dense inputs can use a zero-padded 2D FFT and incur roundoff.
 ///
 /// # Panics
 /// Panics for empty inputs, or for `Valid` if neither matrix fits inside the other.
@@ -77,12 +78,26 @@ pub fn conv2(a: &Matrix, b: &Matrix, mode: ConvMode) -> Matrix {
             "Valid requires one matrix to fit inside the other"
         );
     }
-    let mut data = vec![0.; rows.checked_mul(cols).expect("convolution size overflow")];
+    let size = rows.checked_mul(cols).expect("convolution size overflow");
     let row_major = |m: &Matrix| (m.layout() == Shape::Col).then(|| m.change_shape());
     let ar = row_major(a);
     let br = row_major(b);
     let a = ar.as_ref().unwrap_or(a);
     let b = br.as_ref().unwrap_or(b);
+    if let Some(data) = fourier::packed(
+        a.as_slice(),
+        a.ncol(),
+        b.as_slice(),
+        b.ncol(),
+        (top, left),
+        (rows, cols),
+    ) {
+        return matrix(data, rows, cols, Shape::Row);
+    }
+    // Keep the longer row in the contiguous inner loop. Cropping is already
+    // fixed relative to the original first input, including for Same.
+    let (a, b) = if a.ncol() > b.ncol() { (b, a) } else { (a, b) };
+    let mut data = vec![0.; size];
     for (r, out) in data.chunks_exact_mut(cols).enumerate() {
         let k = top + r;
         for i in k.saturating_sub(b.nrow() - 1)..=k.min(a.nrow() - 1) {

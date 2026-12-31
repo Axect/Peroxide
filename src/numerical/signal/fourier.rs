@@ -2,8 +2,28 @@
 use crate::complex::matrix::ComplexMatrix;
 use num_complex::Complex64 as C;
 
-// Both backends implement the unnormalized forward transform. Reuse plans and
-// scratch space across the two operands, inverse and all lines of a matrix.
+// Keep the last two axis lengths per thread so rectangular transforms reuse
+// both plans. Don't retain large work buffers after an occasional long FFT.
+fn with_plan(n: usize, run: impl FnOnce(&mut Plan)) {
+    thread_local! {
+        static PLANS: std::cell::RefCell<Vec<(usize, Plan)>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+    if n > 16384 {
+        return run(&mut Plan::new(n));
+    }
+    PLANS.with(|cache| {
+        let mut plans = cache.borrow_mut();
+        if let Some(i) = plans.iter().position(|(size, _)| *size == n) {
+            plans.swap(0, i);
+        } else {
+            plans.truncate(1);
+            plans.insert(0, (n, Plan::new(n)));
+        }
+        run(&mut plans[0].1);
+    });
+}
 #[cfg(feature = "rustfft")]
 struct Plan {
     fft: std::sync::Arc<dyn rustfft::Fft<f64>>,
@@ -133,6 +153,7 @@ fn radix2(data: &mut [C], roots: &[C]) {
     }
 }
 
+#[cfg(feature = "num-complex")]
 impl Plan {
     fn inverse(&mut self, data: &mut [C]) {
         // Bound intermediate growth before the final normalization. Bluestein
@@ -192,7 +213,7 @@ impl Plan {
 pub fn fft<T: Copy + Into<C>>(samples: &[T]) -> Vec<C> {
     let mut out: Vec<_> = samples.iter().copied().map(Into::into).collect();
     if out.len() > 1 {
-        Plan::new(out.len()).forward(&mut out);
+        with_plan(out.len(), |plan| plan.forward(&mut out));
     }
     out
 }
@@ -202,7 +223,7 @@ pub fn fft<T: Copy + Into<C>>(samples: &[T]) -> Vec<C> {
 pub fn ifft(spectrum: &[C]) -> Vec<C> {
     let mut out = spectrum.to_vec();
     if out.len() > 1 {
-        Plan::new(out.len()).inverse(&mut out);
+        with_plan(out.len(), |plan| plan.inverse(&mut out));
     }
     out
 }
@@ -229,83 +250,159 @@ fn transform2(input: &ComplexMatrix, transform: fn(&mut Plan, &mut [C])) -> Comp
         crate::structure::matrix::Shape::Row => (input.row, input.col),
         crate::structure::matrix::Shape::Col => (input.col, input.row),
     };
-    if cols > 1 {
-        let mut plan = Plan::new(cols);
-        for row in out.data.chunks_exact_mut(cols) {
-            transform(&mut plan, row);
-        }
-    }
-    if rows > 1 {
-        let mut plan = Plan::new(rows);
-        let mut line = vec![C::default(); rows];
-        for j in 0..cols {
-            for (i, z) in line.iter_mut().enumerate() {
-                *z = out.data[i * cols + j];
-            }
-            transform(&mut plan, &mut line);
-            for (i, &z) in line.iter().enumerate() {
-                out.data[i * cols + j] = z;
-            }
-        }
-    }
+    axes(&mut out.data, rows, cols, transform);
     out
 }
 
-pub(super) fn convolve(a: &[f64], b: &[f64], start: usize, len: usize) -> Option<Vec<f64>> {
-    let shorter = a.len().min(b.len());
-    if shorter < 256 || len < 256 {
-        return None;
+fn axes(data: &mut [C], rows: usize, cols: usize, transform: fn(&mut Plan, &mut [C])) {
+    if cols > 1 {
+        with_plan(cols, |plan| {
+            for row in data.chunks_exact_mut(cols) {
+                transform(plan, row);
+            }
+        });
     }
-    let n = (a.len() + b.len() - 1).checked_next_power_of_two()?;
-    // Allow for padding, setup and three transforms. A narrow Valid window
-    // can be cheaper to evaluate directly even for two long inputs.
-    let fft_cost = n.checked_mul(48 * n.trailing_zeros() as usize)?;
-    if shorter.saturating_mul(len.min(a.len().max(b.len()))) < fft_cost {
-        return None;
+    if rows > 1 {
+        with_plan(rows, |plan| {
+            let mut line = vec![C::default(); rows];
+            for j in 0..cols {
+                for (i, z) in line.iter_mut().enumerate() {
+                    *z = data[i * cols + j];
+                }
+                transform(plan, &mut line);
+                for (i, &z) in line.iter().enumerate() {
+                    data[i * cols + j] = z;
+                }
+            }
+        });
     }
-    // Keep non-finite values local. Avoid spreading FFT noise into sparse
-    // products or losing small coefficients across extreme dynamic ranges.
-    let mut noise = f64::EPSILON * n as f64 * n.trailing_zeros() as f64;
-    for input in [a, b] {
-        let mut largest = 0f64;
-        let mut smallest = f64::INFINITY;
-        let mut nonzero = 0;
-        for &x in input {
-            if !x.is_finite() {
+}
+
+// Number of products retained along one axis. The overlap grows linearly,
+// stays constant, then decreases. Subtract the two discarded tails.
+fn products(m: usize, n: usize, start: usize, len: usize) -> f64 {
+    let short = m.min(n);
+    let tail = |k: usize| {
+        let ramp = k.min(short) as f64;
+        ramp * ((k + 1) as f64 - (ramp + 1.) * 0.5)
+    };
+    (m as f64 * n as f64) - tail(start) - tail(m + n - 1 - start - len)
+}
+
+// Balance the energies before packing, not just the largest samples. If one
+// channel dwarfs the other, unpacking them loses the smaller spectrum.
+fn scale(input: &[f64]) -> Option<(f64, f64)> {
+    let mut smallest = f64::INFINITY;
+    let mut energy = 0.;
+    let mut count = 0;
+    for &v in input {
+        if v != 0. {
+            if !(1e-120..=1e120).contains(&v.abs()) {
                 return None;
             }
-            if x != 0. {
-                largest = largest.max(x.abs());
-                smallest = smallest.min(x.abs());
-                nonzero += 1;
-            }
+            smallest = smallest.min(v.abs());
+            energy += v * v;
+            count += 1;
         }
-        if nonzero <= input.len() / 4 || largest > 1e120 || smallest < 1e-120 {
-            return None;
-        }
-        noise *= largest / smallest;
     }
-    // Estimate transform roundoff relative to the smallest nonzero product.
-    // This heuristic cannot guarantee relative accuracy under cancellation.
-    if noise > 1e-3 {
+    if count <= input.len() / 4 {
         return None;
     }
-    let mut plan = Plan::new(n);
-    let pad = |x: &[f64]| {
-        let mut buf = Vec::with_capacity(n);
-        buf.extend(x.iter().copied().map(C::from));
-        buf.resize(n, C::default());
-        buf
-    };
-    let mut x = pad(a);
-    let mut y = pad(b);
-    plan.forward(&mut x);
-    plan.forward(&mut y);
-    for (u, v) in x.iter_mut().zip(y) {
-        *u *= v;
+    let norm = energy.sqrt();
+    // Round down to a power of two for exact rescaling.
+    let unit = f64::from_bits(norm.to_bits() & (0x7ff << 52));
+    Some((unit, norm / smallest))
+}
+
+// Z = FFT(a + i b). Recover A and B from Z[k] and conj(Z[-k]), then store
+// conj(A B) so a second forward transform supplies the real inverse.
+fn multiply_spectra(z: &mut [C], rows: usize, cols: usize) {
+    for r in 0..=rows / 2 {
+        let opposite = (rows - r) % rows;
+        let end = if r == opposite { cols / 2 + 1 } else { cols };
+        for c in 0..end {
+            let i = r * cols + c;
+            let j = opposite * cols + ((cols - c) & (cols - 1));
+            let x = z[i];
+            let y = z[j].conj();
+            let product = (x + y) * (x - y);
+            let value = C::new(product.im, product.re) * 0.25;
+            z[i] = value;
+            z[j] = value.conj();
+        }
     }
-    plan.inverse(&mut x);
-    let mut result: Vec<_> = x[start..start + len].iter().map(|z| z.re).collect();
+}
+
+// Inputs are contiguous row-major rectangles. A 1D convolution is one row.
+pub(super) fn packed(
+    a: &[f64],
+    ac: usize,
+    b: &[f64],
+    bc: usize,
+    (top, left): (usize, usize),
+    (height, width): (usize, usize),
+) -> Option<Vec<f64>> {
+    let (ar, br) = (a.len() / ac, b.len() / bc);
+    let rows = (ar + br - 1).checked_next_power_of_two()?;
+    let cols = (ac + bc - 1).checked_next_power_of_two()?;
+    let size = rows.checked_mul(cols)?;
+    let levels = size.trailing_zeros() as f64;
+    let direct = products(ar, br, top, height) * products(ac, bc, left, width);
+    // Compare requested multiply-adds with two padded transforms, including
+    // packing and column gathers. RustFFT has cheaper vectorized butterflies.
+    let cost = match (rows > 1, cfg!(feature = "rustfft")) {
+        (false, true) => 10.,
+        (false, false) => 18.,
+        (true, true) => 14.,
+        (true, false) => 20.,
+    };
+    if size < 512 || direct < cost * size as f64 * levels {
+        return None;
+    }
+    let (sa, ra) = scale(a)?;
+    let (sb, rb) = scale(b)?;
+    // Heuristic noise relative to the smallest nonzero product, using the
+    // actual L2 norms instead of the padded length times two peak values.
+    if f64::EPSILON * levels * ra * rb > 1e-3 {
+        return None;
+    }
+    let mut z = Vec::new();
+    z.try_reserve_exact(size).ok()?;
+    z.resize(size, C::default());
+    for (row, input) in z.chunks_exact_mut(cols).zip(a.chunks_exact(ac)) {
+        for (v, &x) in row.iter_mut().zip(input) {
+            v.re = x * sa.recip();
+        }
+    }
+    for (row, input) in z.chunks_exact_mut(cols).zip(b.chunks_exact(bc)) {
+        for (v, &x) in row.iter_mut().zip(input) {
+            v.im = x * sb.recip();
+        }
+    }
+    if rows == 1 {
+        with_plan(cols, |plan| {
+            plan.forward(&mut z);
+            multiply_spectra(&mut z, rows, cols);
+            plan.forward(&mut z);
+        });
+    } else {
+        axes(&mut z, rows, cols, Plan::forward);
+        multiply_spectra(&mut z, rows, cols);
+        axes(&mut z, rows, cols, Plan::forward);
+    }
+    let restore = sa * sb / size as f64;
+    let mut result = Vec::with_capacity(height * width);
+    for row in z.chunks_exact(cols).skip(top).take(height) {
+        result.extend(row[left..left + width].iter().map(|v| v.re * restore));
+    }
+    Some(result)
+}
+
+pub(super) fn convolve(a: &[f64], b: &[f64], start: usize, len: usize) -> Option<Vec<f64>> {
+    if a.len().min(b.len()).min(len) < 128 {
+        return None;
+    }
+    let mut result = packed(a, a.len(), b, b.len(), (0, start), (1, len))?;
     // Preserve the degree and powers of x dividing a polynomial, including
     // exact zeros outside the product's support. Both inputs are nonzero.
     let first = |x: &[f64]| x.iter().position(|&v| v != 0.).unwrap();
