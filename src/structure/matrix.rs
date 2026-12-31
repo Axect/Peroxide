@@ -631,7 +631,7 @@ use crate::traits::{
 };
 #[allow(unused_imports)]
 use crate::util::{
-    low_level::{copy_vec_ptr, swap_vec_ptr},
+    low_level::swap_vec_ptr,
     non_macro::{cbind, eye, rbind, zeros},
     useful::{nearly_eq, tab},
 };
@@ -824,7 +824,8 @@ impl Matrix {
     /// assert_eq!(a.trace(), 5f64);
     /// ```
     pub fn trace(&self) -> f64 {
-        self.diag().iter().sum()
+        assert_eq!(self.row, self.col);
+        self.data.iter().step_by(self.col + 1).sum()
     }
 
     /// Matrix exponential
@@ -1223,9 +1224,9 @@ impl MatrixTrait for Matrix {
         }
 
         // Find maximum length of data
-        let sample = self.data.clone();
-        let mut space: usize = sample
-            .into_iter()
+        let mut space: usize = self
+            .data
+            .iter()
             .map(
                 |x| min(format!("{:.4}", x).len(), x.to_string().len()), // Choose minimum of approx vs normal
             )
@@ -1249,12 +1250,9 @@ impl MatrixTrait for Matrix {
             for j in 0..c {
                 let st1 = format!("{:.4}", self[(i, j)]); // Round at fourth position
                 let st2 = self[(i, j)].to_string(); // Normal string
-                let mut st = st2.clone();
 
                 // Select more small thing
-                if st1.len() < st2.len() {
-                    st = st1;
-                }
+                let st = if st1.len() < st2.len() { st1 } else { st2 };
 
                 result.push_str(&tab(&st, space));
             }
@@ -1282,11 +1280,16 @@ impl MatrixTrait for Matrix {
     /// ```
     fn col(&self, index: usize) -> Vec<f64> {
         assert!(index < self.col);
-        let mut container: Vec<f64> = vec![0f64; self.row];
-        for i in 0..self.row {
-            container[i] = self[(i, index)];
+        match self.shape {
+            Col => self.data[index * self.row..(index + 1) * self.row].to_vec(),
+            Row => self
+                .data
+                .iter()
+                .skip(index)
+                .step_by(self.col)
+                .copied()
+                .collect(),
         }
-        container
     }
 
     /// Extract Row
@@ -1304,11 +1307,16 @@ impl MatrixTrait for Matrix {
     /// ```
     fn row(&self, index: usize) -> Vec<f64> {
         assert!(index < self.row);
-        let mut container: Vec<f64> = vec![0f64; self.col];
-        for i in 0..self.col {
-            container[i] = self[(index, i)];
+        match self.shape {
+            Row => self.data[index * self.col..(index + 1) * self.col].to_vec(),
+            Col => self
+                .data
+                .iter()
+                .skip(index)
+                .step_by(self.row)
+                .copied()
+                .collect(),
         }
-        container
     }
 
     /// Extract diagonal components
@@ -1408,11 +1416,7 @@ impl MatrixTrait for Matrix {
     ///
     /// To send `Matrix` to `inline-python`
     fn to_vec(&self) -> Vec<Vec<f64>> {
-        let mut result = vec![vec![0f64; self.col]; self.row];
-        for (i, slot) in result.iter_mut().enumerate().take(self.row) {
-            *slot = self.row(i);
-        }
-        result
+        (0..self.row).map(|i| self.row(i)).collect()
     }
 
     fn to_diag(&self) -> Matrix {
@@ -1937,9 +1941,42 @@ impl InnerProduct for Matrix {
         if self.shape == rhs.shape {
             self.data.dot(&rhs.data)
         } else {
-            self.data.dot(&rhs.change_shape().data)
+            #[cfg(feature = "O3")]
+            {
+                self.data.dot(&rhs.change_shape().data)
+            }
+            #[cfg(not(feature = "O3"))]
+            {
+                dot_transposed_layout(&self.data, rhs)
+            }
         }
     }
+}
+
+/// `xs.dot(&rhs.change_shape().data)` without materializing the reshaped copy.
+///
+/// Reads `rhs` in the opposite storage order and accumulates exactly as
+/// `dot_f64_unrolled`: eight interleaved partial sums over full chunks of eight,
+/// a sequential tail, and the same final reduction tree.
+#[cfg(not(feature = "O3"))]
+fn dot_transposed_layout(xs: &[f64], rhs: &Matrix) -> f64 {
+    let (outer, inner) = match rhs.shape {
+        Row => (rhs.row, rhs.col),
+        Col => (rhs.col, rhs.row),
+    };
+    let n = xs.len().min(rhs.data.len());
+    let full = n - n % 8;
+    let mut s = [0f64; 8];
+    let mut tail = 0f64;
+    let ys = (0..inner).flat_map(|j| (0..outer).map(move |i| rhs.data[i * inner + j]));
+    for (k, (&x, y)) in xs[..n].iter().zip(ys).enumerate() {
+        if k < full {
+            s[k % 8] += x * y;
+        } else {
+            tail += x * y;
+        }
+    }
+    (((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]))) + tail
 }
 
 /// Frobenius inner product in parallel
@@ -2894,12 +2931,7 @@ impl FPMatrix for Matrix {
         }
         match self.shape {
             Row => {
-                let new_data = self
-                    .data
-                    .clone()
-                    .into_iter()
-                    .take(n * self.col)
-                    .collect::<Vec<f64>>();
+                let new_data = self.data[..n * self.col].to_vec();
                 matrix(new_data, n, self.col, Row)
             }
             Col => {
@@ -2918,12 +2950,7 @@ impl FPMatrix for Matrix {
         }
         match self.shape {
             Col => {
-                let new_data = self
-                    .data
-                    .clone()
-                    .into_iter()
-                    .take(n * self.row)
-                    .collect::<Vec<f64>>();
+                let new_data = self.data[..n * self.row].to_vec();
                 matrix(new_data, self.row, n, Col)
             }
             Row => {
@@ -3829,9 +3856,9 @@ impl LinearAlgebra<Matrix> for Matrix {
             SolveKind::LU => {
                 let lu = self.lu();
                 let (p, q, l, u) = lu.extract();
-                let mut x = matrix(vec![0f64; self.col * m.col], self.col, m.col, Col);
+                let mut data = Vec::with_capacity(self.col * m.col);
                 for i in 0..m.col {
-                    let mut v = m.col(i).clone();
+                    let mut v = m.col(i);
                     for (r, &s) in p.iter().enumerate() {
                         v.swap(r, s);
                     }
@@ -3840,12 +3867,10 @@ impl LinearAlgebra<Matrix> for Matrix {
                     for (r, &s) in q.iter().enumerate().rev() {
                         y.swap(r, s);
                     }
-                    unsafe {
-                        let mut c = x.col_mut(i);
-                        copy_vec_ptr(&mut c, &y);
-                    }
+                    assert_eq!(y.len(), self.col);
+                    data.extend_from_slice(&y);
                 }
-                x
+                matrix(data, self.col, m.col, Col)
             }
             SolveKind::WAZ => {
                 let wazd = match self.waz(Form::Identity) {

@@ -354,13 +354,7 @@ impl Statistics for Matrix {
     /// }
     /// ```
     fn mean(&self) -> Vec<f64> {
-        let mut container: Vec<f64> = Vec::new();
-        let c = self.col;
-
-        for i in 0..c {
-            container.push(self.col(i).mean());
-        }
-        container
+        (0..self.col).map(|j| col_welford(self, j).0).collect()
     }
 
     /// Column variance
@@ -377,13 +371,7 @@ impl Statistics for Matrix {
     /// }
     /// ```
     fn var(&self) -> Vec<f64> {
-        let mut container: Vec<f64> = Vec::new();
-        let c = self.col;
-
-        for i in 0..c {
-            container.push(self.col(i).var());
-        }
-        container
+        (0..self.col).map(|j| col_var(self, j)).collect()
     }
 
     /// Column Standard Deviation
@@ -400,13 +388,7 @@ impl Statistics for Matrix {
     /// }
     /// ```
     fn sd(&self) -> Vec<f64> {
-        let mut container: Vec<f64> = Vec::new();
-        let c = self.col;
-
-        for i in 0..c {
-            container.push(self.col(i).sd());
-        }
-        container
+        (0..self.col).map(|j| col_var(self, j).sqrt()).collect()
     }
 
     /// Covariance Matrix (Column based)
@@ -455,6 +437,35 @@ impl Statistics for Matrix {
         }
         m
     }
+}
+
+/// Welford accumulation `(mean, m2, count)` over column `j` of `m`, read in place
+/// in row order (the same arithmetic as `Vec<f64>::mean` and `Vec<f64>::var`).
+fn col_welford(m: &Matrix, j: usize) -> (f64, f64, f64) {
+    fn welford<'a>(xs: impl Iterator<Item = &'a f64>) -> (f64, f64, f64) {
+        let mut xn = 0f64;
+        let mut n = 0f64;
+        let mut m2n = 0f64;
+        for x in xs {
+            n += 1f64;
+            let diff_1 = x - xn;
+            xn += diff_1 / n;
+            m2n += diff_1 * (x - xn);
+        }
+        (xn, m2n, n)
+    }
+
+    match m.shape {
+        Col => welford(m.data[j * m.row..(j + 1) * m.row].iter()),
+        Row => welford(m.data.iter().skip(j).step_by(m.col)),
+    }
+}
+
+/// Sample variance of column `j`, matching `Vec<f64>::var` (including its panic for one row).
+fn col_var(m: &Matrix, j: usize) -> f64 {
+    let (_, m2n, n) = col_welford(m, j);
+    assert_ne!(n, 1f64);
+    m2n / (n - 1f64)
 }
 
 //impl Statistics for DataFrame {
