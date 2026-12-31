@@ -217,6 +217,7 @@ pub use crate::numerical::{
     ode::*,
     optimize::*,
     root::*,
+    signal::*,
     spline::{cubic_spline, CubicHermiteSpline, CubicSpline, Spline},
     utils::*,
 };

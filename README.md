@@ -69,7 +69,8 @@ Peroxide provides various features.
 - `default` - Pure Rust (No dependencies of architecture - Perfect cross compilation)
 - `O3-openblas` / `O3-openblas-system` / `O3-accelerate` / `O3-mkl` / `O3-netlib` - BLAS & LAPACK accelerated linear algebra; pick one backend flag (see [Pre-requisite](#pre-requisite))
 - `plot` - With matplotlib of python, we can draw any plots.
-- `complex` - With complex numbers (vector, matrix and integral)
+- `complex` - Complex vectors, matrices, integration and 1D/2D Fourier transforms
+- `rustfft` - Use RustFFT instead of the built-in FFT (enables `complex`)
 - `parallel` - With some parallel functions
 - `nc` - To handle netcdf file format with DataFrame
 - `csv` - To handle csv file format with Matrix or DataFrame
@@ -182,6 +183,9 @@ Peroxide can do many things.
 - Functional Programming: easier functional programming with `Vec<f64>`; matrix maps (`fmap`, `col_map`, `row_map`)
 - Automatic Differentiation: const-generic `Jet<N>` for arbitrary-order forward AD (`Dual`, `HyperDual` aliases), `#[ad_function]` proc macro, exact Jacobian via `jacobian()`, Hessian via `hessian()`, `Real` trait over `f64` and `Jet<N>`
 - Numerical Analysis
+  - Signal processing: `conv` and `conv2` compute real linear convolution. `ConvMode::Full` keeps all samples, `Same` centers the result on the first input (left center for even kernels), and `Valid` keeps only complete overlaps.
+  - With `complex`, `fft` accepts real or complex samples and `fft2` accepts a `ComplexMatrix`. The forward transform uses a negative exponent; `ifft` and `ifft2` divide by the number of samples. The native backend supports arbitrary lengths via radix-2 FFT and Bluestein's algorithm.
+  - Large dense 1D convolutions and polynomial products can use FFTs even without optional features. Expect floating-point roundoff, especially near cancellation. Short kernels and narrow output windows use direct summation.
   - Interpolation & splines: Lagrange interpolation, Cubic / Cubic Hermite (Akima, quadratic slope estimation) / B-Spline
   - Non-linear regression: Gradient Descent, Levenberg-Marquardt
   - ODE (trait-based since `v0.36.0`): explicit (Ralston 3rd & 4th, Runge-Kutta 4th & 5th), embedded (Bogacki-Shampine 3(2), Runge-Kutta-Fehlberg 5(4) & 8(7), Dormand-Prince 5(4), Tsitouras 5(4)), implicit (Gauss-Legendre 4th)
@@ -369,6 +373,8 @@ The remaining single-crate flags exist so advanced users can pull in just one op
 | `nc`             | HDF5 + netCDF-C         | NetCDF I/O for `DataFrame`                                    |
 | `parquet`        | (pure Rust)             | Parquet I/O for `DataFrame` (pulls in `arrow`, `indexmap`)    |
 | `complex`        | (pure Rust)             | Complex vectors / matrices + `cgemm` matmul                   |
+| `num-complex`    | (pure Rust)             | 1D `fft` and `ifft` without complex matrices. Core convolution already uses the underlying crate. |
+| `rustfft`        | (pure Rust)             | RustFFT for transforms and FFT convolution. Enables `complex`. |
 | `parallel`       | (pure Rust)             | Parallel iterators on vectors / matrices                      |
 | `csv`            | (pure Rust)             | CSV I/O for `DataFrame`                                       |
 | `json`           | (pure Rust)             | JSON I/O for `DataFrame`                                      |
@@ -389,7 +395,6 @@ Use them only if you want to depend on the underlying crate without the surround
 | `lapack`      | `lapack`         | Raw LAPACK bindings only                                    |
 | `pyo3`        | `pyo3`           | Python 3 interop without the `Plot2D` API                   |
 | `netcdf`      | `netcdf`         | Alias for `nc`                                              |
-| `num-complex` | `num-complex`    | Raw complex-number dependency only                          |
 | `rayon`       | `rayon`          | Raw rayon dependency only                                   |
 | `arrow`       | `arrow`          | Raw arrow dependency only                                   |
 | `indexmap`    | `indexmap`       | Raw indexmap dependency only                                |

@@ -351,30 +351,12 @@ where
     }
 }
 
+/// Large dense products use FFT convolution and are subject to roundoff.
 impl Mul<Polynomial> for Polynomial {
     type Output = Self;
     fn mul(self, other: Self) -> Self {
-        let (l1, l2) = (self.coef.len(), other.coef.len());
-        let (n1, n2) = (l1 - 1, l2 - 1);
-        let n = n1 + n2;
-        let mut result = vec![0f64; n + 1];
-
-        for i in 0..l1 {
-            let fixed_val = self.coef[i];
-            let fixed_exp = n1 - i;
-
-            for j in 0..l2 {
-                let target_val = other.coef[j];
-                let target_exp = n2 - j;
-
-                let result_val = fixed_val * target_val;
-                let result_exp = fixed_exp + target_exp;
-
-                result[n - result_exp] += result_val;
-            }
-        }
-
-        Self::new(result)
+        use crate::numerical::signal::{conv, ConvMode};
+        Self::new(conv(&self.coef, &other.coef, ConvMode::Full))
     }
 }
 
