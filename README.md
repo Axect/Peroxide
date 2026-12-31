@@ -276,11 +276,14 @@ The simplest path is to enable one of the convenience flags below; each pulls in
 | `O3-mkl`             | Intel MKL                      | Intel's redistributable (fetched automatically)  |
 | `O3-netlib`          | Netlib reference, compiled from source | `cmake` + Fortran toolchain (lowest performance) |
 
-`O3-openblas` does **not** use a system-installed OpenBLAS: the [`openblas-src`](https://crates.io/crates/openblas-src) crate downloads the OpenBLAS source tarball during the cargo build and compiles it, so it needs `gcc`, `gfortran`, `make`, and network access, but no BLAS system package.
+By default, `O3-openblas` uses [`openblas-src`](https://crates.io/crates/openblas-src) to download and compile OpenBLAS during the Cargo build. This requires `gcc`, `gfortran`, `make`, and network access, but no BLAS system package. Another dependency enabling `openblas-src/system` can change this behavior.
 The download happens over HTTPS through `openblas-src`'s default `rustls` TLS backend; if you depend on `openblas-src` directly with `default-features = false` (as some older guides suggest), you must re-enable one of its `rustls` / `native-tls` features yourself or the build will fail.
 
-`openblas-src` also reads `OPENBLAS_NUM_THREADS` during the build. If it is `1` while cargo compiles OpenBLAS, or if the machine has only one core, the library has no threads, and isn't thread-safe unless `OPENBLAS_USE_LOCKING=1` is set as well. For a build without threads or with OpenMP, Peroxide makes only one matrix-vector, matrix-matrix or LAPACK call at a time, so its operations stay correct in multi-threaded programs, but don't run in parallel.
-If your program also calls BLAS outside of Peroxide, or uses the bare `O3` flag with an OpenBLAS from `openblas-src`, unset `OPENBLAS_NUM_THREADS` for the build, or set `OPENBLAS_USE_LOCKING=1`. Then run `cargo clean -p openblas-src` (with `--release` for release builds), since an OpenBLAS that is already compiled is reused even if these variables change.
+`openblas-src` also reads `OPENBLAS_NUM_THREADS` at build time. With OpenBLAS 0.3.32, setting it to `1` produces a single-threaded build, as can detecting only one core. Without locking, concurrent calls can silently return wrong results.
+
+With `O3-openblas` alone, Peroxide serializes its matrix-vector, matrix-matrix and LAPACK calls for single-threaded and OpenMP builds. This does not disable parallelism within an OpenMP call or protect calls outside Peroxide. Bare `O3` and `O3-openblas-system` do not provide this protection.
+
+For concurrent calls outside this protection, use a pthread build or set `OPENBLAS_USE_LOCKING=1` when building single-threaded OpenBLAS with `openblas-src`. For OpenMP, follow OpenBLAS's limits on concurrent calls. Rebuild from a clean directory after changing build settings. With the default `openblas-src` configuration, run `cargo clean -p openblas-src` (add `--release` for release builds) before rebuilding to avoid reusing the old library.
 
 `O3-openblas-system` skips the source build and links the OpenBLAS already installed on the host, discovered via `pkg-config`:
 
