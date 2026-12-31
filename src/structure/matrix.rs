@@ -3233,7 +3233,7 @@ impl LinearAlgebra<Matrix> for Matrix {
 
     /// QR Decomposition
     ///
-    /// Translation of [RosettaCode#Python](https://rosettacode.org/wiki/QR_decomposition#Python)
+    /// Native QR applies Householder reflectors to the evolving trailing matrix.
     ///
     /// # Example
     /// ```
@@ -3246,9 +3246,9 @@ impl LinearAlgebra<Matrix> for Matrix {
     /// {
     ///     assert_eq!(r, qr.r);
     /// }
+    /// assert!((&qr.q * &qr.r - a).as_slice().iter().all(|x| x.abs() < 1e-12));
     /// qr.r.print();
     /// ```
-    #[allow(non_snake_case)]
     fn qr(&self) -> QR<Matrix> {
         match () {
             #[cfg(feature = "O3")]
@@ -3264,25 +3264,55 @@ impl LinearAlgebra<Matrix> for Matrix {
                 }
             }
             _ => {
-                let m = self.row;
-                let n = self.col;
-
-                let mut r = self.clone();
-                let mut q = eye(m);
-                let sub = if m == n { 1 } else { 0 };
-                for i in 0..n - sub {
-                    let mut H = eye(m);
-                    let hh = gen_householder(&self.col(i).skip(i));
-                    for j in i..m {
-                        for k in i..m {
-                            H[(j, k)] = hh[(j - i, k - i)];
-                        }
-                    }
-                    q = &q * &H;
-                    r = &H * &r;
+                let (m, n) = (self.row, self.col);
+                // A reflection of a single element would only flip its sign
+                let k = min(m.saturating_sub(1), n);
+                if k == 0 {
+                    return QR {
+                        q: eye(m),
+                        r: self.clone(),
+                    };
                 }
 
-                QR { q, r }
+                // Column-major R, reduced in place by Householder reflectors H_0, ..., H_{k-1}.
+                // The essential part of v_i is kept below the diagonal of column i.
+                let mut a = match self.shape {
+                    Col => self.data.clone(),
+                    Row => self.change_shape().data,
+                };
+                let mut betas = Vec::with_capacity(k);
+                let mut taus = Vec::with_capacity(k);
+                for i in 0..k {
+                    let (head, tail) = a.split_at_mut((i + 1) * m);
+                    let v = &mut head[i * m + i..];
+                    let (beta, tau) = householder(v);
+                    for col in tail.chunks_exact_mut(m) {
+                        reflect_scaled(v, tau, &mut col[i..]);
+                    }
+                    betas.push(beta);
+                    taus.push(tau);
+                }
+
+                // Q = H_0 ... H_{k-1}, accumulated backward: H_i only touches rows and columns i..m
+                // The diagonal of `a` still holds v_i[0] = 1 here
+                let mut q = vec![0f64; m.checked_mul(m).expect("QR: m * m overflows usize")];
+                q.iter_mut().step_by(m + 1).for_each(|t| *t = 1f64);
+                for i in (0..k).rev() {
+                    let v = &a[i * m + i..(i + 1) * m];
+                    for col in q[i * m..].chunks_exact_mut(m) {
+                        reflect(v, taus[i], &mut col[i..]);
+                    }
+                }
+
+                for (j, col) in a.chunks_exact_mut(m).enumerate().take(k) {
+                    col[j] = betas[j];
+                    col[j + 1..].fill(0f64);
+                }
+
+                QR {
+                    q: matrix(q, m, m, Col).change_shape(),
+                    r: matrix(a, m, n, Col).change_shape(),
+                }
             }
         }
     }
@@ -5171,6 +5201,35 @@ fn reflect(v: &[f64], tau: f64, x: &mut [f64]) {
     if tau != 0f64 {
         axpy(-tau * dot_f64_unrolled(v, x), v, x);
     }
+}
+
+/// x <- (I - tau·v·v^t)·x for v from `householder`, without intermediate overflow
+///
+/// Since |v_j| <= 1 and tau <= 2, the update is bounded by 2·len(x)·max|x_j|.
+/// If it overflows, x is scaled by a power of 2 so that max|x_j| <= 1, which is exact
+/// up to underflow of elements negligible against the largest one.
+fn reflect_scaled(v: &[f64], tau: f64, x: &mut [f64]) {
+    if tau == 0f64 {
+        return;
+    }
+    let s = tau * dot_f64_unrolled(v, x);
+    if s.is_finite() {
+        axpy(-s, v, x);
+        return;
+    }
+    let max = x.iter().fold(0f64, |acc, t| acc.max(t.abs()));
+    if !max.is_finite() {
+        axpy(-s, v, x);
+        return;
+    }
+    // max >= 1 here, so 0 < e <= 1024; 2^±e itself may not be representable, hence two factors
+    let e = max.log2().ceil() as i32;
+    let (e_1, e_2) = (e / 2, e - e / 2);
+    let (down_1, down_2) = (2f64.powi(-e_1), 2f64.powi(-e_2));
+    x.iter_mut().for_each(|t| *t = *t * down_1 * down_2);
+    axpy(-tau * dot_f64_unrolled(v, x), v, x);
+    let (up_1, up_2) = (2f64.powi(e_1), 2f64.powi(e_2));
+    x.iter_mut().for_each(|t| *t = *t * up_1 * up_2);
 }
 
 /// y <- a·x + y
