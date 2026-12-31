@@ -20,7 +20,7 @@ use crate::{
     traits::math::{InnerProduct, LinearOp, MatrixProduct, Norm, Normed, Vector},
     traits::matrix::{Form, LinearAlgebra, MatrixTrait, SolveKind, PQLU, QR, SVD, WAZD},
     traits::mutable::MutMatrix,
-    util::low_level::{copy_vec_ptr, swap_vec_ptr},
+    util::low_level::swap_vec_ptr,
     util::non_macro::ConcatenateError,
     util::useful::{nearly_eq, tab},
 };
@@ -1007,6 +1007,22 @@ impl InnerProduct for ComplexMatrix {
     fn dot(&self, rhs: &Self) -> C64 {
         if self.shape == rhs.shape {
             self.data.dot(&rhs.data)
+        } else if (self.row, self.col) == (rhs.row, rhs.col) {
+            // Pair entries in `self`'s storage order without relayouting `rhs`.
+            let (outer, inner) = match self.shape {
+                Shape::Row => (self.row, self.col),
+                Shape::Col => (self.col, self.row),
+            };
+            let mut s = C64::zero();
+            if inner == 0 {
+                return s;
+            }
+            for (i, line) in self.data.chunks_exact(inner).enumerate() {
+                for (j, x) in line.iter().enumerate() {
+                    s = s + x.conj() * rhs.data[j * outer + i];
+                }
+            }
+            s
         } else {
             self.data.dot(&rhs.change_shape().data)
         }
@@ -1877,16 +1893,15 @@ impl PQLU<ComplexMatrix> {
     }
 
     pub fn inv(&self) -> ComplexMatrix {
-        let (p, q, l, u) = self.extract();
-        let mut m = complex_inv_u(u) * complex_inv_l(l);
+        let mut m = complex_inv_u(self.u.clone()) * complex_inv_l(self.l.clone());
         // Q = Q1 Q2 Q3 ..
-        for (idx1, idx2) in q.into_iter().enumerate().rev() {
+        for (idx1, &idx2) in self.q.iter().enumerate().rev() {
             unsafe {
                 m.swap(idx1, idx2, Shape::Row);
             }
         }
         // P = Pn-1 .. P3 P2 P1
-        for (idx1, idx2) in p.into_iter().enumerate().rev() {
+        for (idx1, &idx2) in self.p.iter().enumerate().rev() {
             unsafe {
                 m.swap(idx1, idx2, Shape::Col);
             }
@@ -1911,31 +1926,15 @@ pub fn ceye(n: usize) -> ComplexMatrix {
 impl LinearAlgebra<ComplexMatrix> for ComplexMatrix {
     /// Backward Substitution for Upper Triangular
     fn back_subs(&self, b: &[C64]) -> Vec<C64> {
-        let n = self.col;
-        let mut y = vec![Complex::zero(); n];
-        y[n - 1] = b[n - 1] / self[(n - 1, n - 1)];
-        for i in (0..n - 1).rev() {
-            let mut s = Complex::zero();
-            for j in i + 1..n {
-                s += self[(i, j)] * y[j];
-            }
-            y[i] = 1f64 / self[(i, i)] * (b[i] - s);
-        }
+        let mut y = b[..self.col].to_vec();
+        self.back_subs_in_place(&mut y);
         y
     }
 
     /// Forward substitution for Lower Triangular
     fn forward_subs(&self, b: &[C64]) -> Vec<C64> {
-        let n = self.col;
-        let mut y = vec![Complex::zero(); n];
-        y[0] = b[0] / self[(0, 0)];
-        for i in 1..n {
-            let mut s = Complex::zero();
-            for j in 0..i {
-                s += self[(i, j)] * y[j];
-            }
-            y[i] = 1f64 / self[(i, i)] * (b[i] - s);
-        }
+        let mut y = b[..self.col].to_vec();
+        self.forward_subs_in_place(&mut y);
         y
     }
 
@@ -2009,14 +2008,10 @@ impl LinearAlgebra<ComplexMatrix> for ComplexMatrix {
                 u[(i, j)] = temp[(i, j)];
             }
         }
-        // Pivoting L
+        // Pivoting L (`l` is row-major, so `l[(j, i)]` is `l.data[j * n + i]`)
         for i in 0..n - 1 {
-            unsafe {
-                let l_i = l.col_mut(i);
-                for j in i + 1..l.col - 1 {
-                    let dst = p[j];
-                    std::ptr::swap(l_i[j], l_i[dst]);
-                }
+            for j in i + 1..n - 1 {
+                l.data.swap(j * n + i, p[j] * n + i);
             }
         }
         PQLU { p, q, l, u }
@@ -2175,14 +2170,18 @@ impl LinearAlgebra<ComplexMatrix> for ComplexMatrix {
     fn solve(&self, b: &[C64], sk: SolveKind) -> Vec<C64> {
         match sk {
             SolveKind::LU => {
-                let lu = self.lu();
-                let (p, q, l, u) = lu.extract();
+                let PQLU { p, q, l, u } = self.lu();
                 let mut v = b.to_vec();
-                v.swap_with_perm(&p.into_iter().enumerate().collect::<Vec<_>>());
-                let z = l.forward_subs(&v);
-                let mut y = u.back_subs(&z);
-                y.swap_with_perm(&q.into_iter().enumerate().rev().collect::<Vec<_>>());
-                y
+                for (r, &s) in p.iter().enumerate() {
+                    v.swap(r, s);
+                }
+                v.truncate(self.col);
+                l.forward_subs_in_place(&mut v);
+                u.back_subs_in_place(&mut v);
+                for (r, &s) in q.iter().enumerate().rev() {
+                    v.swap(r, s);
+                }
+                v
             }
             SolveKind::WAZ => {
                 unimplemented!()
@@ -2193,27 +2192,26 @@ impl LinearAlgebra<ComplexMatrix> for ComplexMatrix {
     fn solve_mat(&self, m: &ComplexMatrix, sk: SolveKind) -> ComplexMatrix {
         match sk {
             SolveKind::LU => {
-                let lu = self.lu();
-                let (p, q, l, u) = lu.extract();
-                let mut x = cmatrix(
-                    vec![Complex::zero(); self.col * m.col],
-                    self.col,
-                    m.col,
-                    Shape::Col,
+                let PQLU { p, q, l, u } = self.lu();
+                let n = self.col;
+                assert!(
+                    m.col == 0 || m.row >= n,
+                    "solve_mat: m.row must be at least self.col"
                 );
-                for i in 0..m.col {
-                    let mut v = m.col(i).clone();
+                let mut x = cmatrix(vec![Complex::zero(); n * m.col], n, m.col, Shape::Col);
+                // Solve each right-hand side in place in its column of `x`.
+                for (i, v) in x.data.chunks_exact_mut(n).enumerate() {
+                    // Rows past `n` never reach the solution, and pivots stay below `n`.
+                    for (dst, src) in v.iter_mut().zip(m.col_iter(i)) {
+                        *dst = src;
+                    }
                     for (r, &s) in p.iter().enumerate() {
                         v.swap(r, s);
                     }
-                    let z = l.forward_subs(&v);
-                    let mut y = u.back_subs(&z);
+                    l.forward_subs_in_place(v);
+                    u.back_subs_in_place(v);
                     for (r, &s) in q.iter().enumerate().rev() {
-                        y.swap(r, s);
-                    }
-                    unsafe {
-                        let mut c = x.col_mut(i);
-                        copy_vec_ptr(&mut c, &y);
+                        v.swap(r, s);
                     }
                 }
                 x
@@ -2239,6 +2237,34 @@ impl LinearAlgebra<ComplexMatrix> for ComplexMatrix {
             }
         }
         true
+    }
+}
+
+impl ComplexMatrix {
+    /// `y[..n] <- L^{-1} y[..n]` for lower triangular `self` with `n = self.col`
+    fn forward_subs_in_place(&self, y: &mut [C64]) {
+        let n = self.col;
+        y[0] = y[0] / self[(0, 0)];
+        for i in 1..n {
+            let mut s = Complex::zero();
+            for j in 0..i {
+                s += self[(i, j)] * y[j];
+            }
+            y[i] = 1f64 / self[(i, i)] * (y[i] - s);
+        }
+    }
+
+    /// `y[..n] <- U^{-1} y[..n]` for upper triangular `self` with `n = self.col`
+    fn back_subs_in_place(&self, y: &mut [C64]) {
+        let n = self.col;
+        y[n - 1] = y[n - 1] / self[(n - 1, n - 1)];
+        for i in (0..n - 1).rev() {
+            let mut s = Complex::zero();
+            for j in i + 1..n {
+                s += self[(i, j)] * y[j];
+            }
+            y[i] = 1f64 / self[(i, i)] * (y[i] - s);
+        }
     }
 }
 
@@ -2664,18 +2690,25 @@ pub fn cgemv(alpha: C64, a: &ComplexMatrix, b: &[C64], beta: C64, c: &mut [C64])
             }
         }
         Shape::Col => {
-            let mut acc = vec![C64::zero(); m];
-            for (col, &bj) in a.data.chunks_exact(m).zip(b) {
-                for (s, &x) in acc.iter_mut().zip(col) {
-                    *s += x * bj;
+            let accumulate = |acc: &mut [C64]| {
+                for (col, &bj) in a.data.chunks_exact(m).zip(b) {
+                    for (s, &x) in acc.iter_mut().zip(col) {
+                        *s += x * bj;
+                    }
                 }
+            };
+            let retry = |i: usize| retry_dot(a.data[i..].iter().step_by(m).zip(b));
+            if beta.is_zero() {
+                // The old `c` is ignored, so accumulate in place.
+                c.fill(C64::zero());
+                accumulate(c);
+                finish_in_place(alpha, c, retry);
+                return;
             }
+            let mut acc = vec![C64::zero(); m];
+            accumulate(&mut acc);
             for (i, (ci, s)) in c.iter_mut().zip(acc).enumerate() {
-                let s = if s.is_finite() {
-                    s
-                } else {
-                    retry_dot(a.data[i..].iter().step_by(m).zip(b))
-                };
+                let s = if s.is_finite() { s } else { retry(i) };
                 store_scaled(alpha, s, beta, ci);
             }
         }
@@ -2704,18 +2737,25 @@ pub fn complex_gevm(alpha: C64, a: &[C64], b: &ComplexMatrix, beta: C64, c: &mut
             }
         }
         Shape::Row => {
-            let mut acc = vec![C64::zero(); n];
-            for (row, &ai) in b.data.chunks_exact(n).zip(a) {
-                for (s, &x) in acc.iter_mut().zip(row) {
-                    *s += ai * x;
+            let accumulate = |acc: &mut [C64]| {
+                for (row, &ai) in b.data.chunks_exact(n).zip(a) {
+                    for (s, &x) in acc.iter_mut().zip(row) {
+                        *s += ai * x;
+                    }
                 }
+            };
+            let retry = |j: usize| retry_dot(a.iter().zip(b.data[j..].iter().step_by(n)));
+            if beta.is_zero() {
+                // The old `c` is ignored, so accumulate in place.
+                c.fill(C64::zero());
+                accumulate(c);
+                finish_in_place(alpha, c, retry);
+                return;
             }
+            let mut acc = vec![C64::zero(); n];
+            accumulate(&mut acc);
             for (j, (cj, s)) in c.iter_mut().zip(acc).enumerate() {
-                let s = if s.is_finite() {
-                    s
-                } else {
-                    retry_dot(a.iter().zip(b.data[j..].iter().step_by(n)))
-                };
+                let s = if s.is_finite() { s } else { retry(j) };
                 store_scaled(alpha, s, beta, cj);
             }
         }
@@ -2760,6 +2800,14 @@ fn retry_dot<'a>(pairs: impl Iterator<Item = (&'a C64, &'a C64)>) -> C64 {
 fn store_scaled(alpha: C64, ab: C64, beta: C64, c: &mut C64) {
     let ab = alpha * ab;
     *c = if beta.is_zero() { ab } else { *c * beta + ab };
+}
+
+/// `c[i] <- alpha * c[i]` for sums accumulated in `c`, recomputing nonfinite ones with `retry(i)`
+fn finish_in_place(alpha: C64, c: &mut [C64], retry: impl Fn(usize) -> C64) {
+    for (i, ci) in c.iter_mut().enumerate() {
+        let s = if ci.is_finite() { *ci } else { retry(i) };
+        *ci = alpha * s;
+    }
 }
 
 /// `c <- beta * c` for an empty product, where a zero `beta` clears `c` (as in BLAS)
@@ -2819,21 +2867,23 @@ fn gecp(m: &mut ComplexMatrix) -> (Vec<usize>, Vec<usize>) {
     let mut s = vec![0usize; n - 1];
     for k in 0..n - 1 {
         // Find pivot
+        // Line `i` (column for `Col`, row for `Row`) occupies `m.data[i * n..(i + 1) * n]`.
+        let line_max = |i: usize| {
+            m.data[i * n + k..(i + 1) * n]
+                .iter()
+                .enumerate()
+                .max_by(|x1, x2| C64::norm(*x1.1).partial_cmp(&C64::norm(*x2.1)).unwrap())
+                .unwrap()
+        };
         let (r_k, s_k) = match m.shape {
             Shape::Col => {
                 let mut row_ics = 0usize;
                 let mut col_ics = 0usize;
                 let mut max_val = 0f64;
                 for i in k..n {
-                    let c = m
-                        .col(i)
-                        .into_iter()
-                        .skip(k)
-                        .enumerate()
-                        .max_by(|x1, x2| x1.1.norm().partial_cmp(&x2.1.norm()).unwrap())
-                        .unwrap();
+                    let c = line_max(i);
                     let c_ics = c.0 + k;
-                    let c_val = c.1.norm();
+                    let c_val = C64::norm(*c.1);
                     if c_val > max_val {
                         row_ics = c_ics;
                         col_ics = i;
@@ -2847,15 +2897,9 @@ fn gecp(m: &mut ComplexMatrix) -> (Vec<usize>, Vec<usize>) {
                 let mut col_ics = 0usize;
                 let mut max_val = 0f64;
                 for i in k..n {
-                    let c = m
-                        .row(i)
-                        .into_iter()
-                        .skip(k)
-                        .enumerate()
-                        .max_by(|x1, x2| x1.1.norm().partial_cmp(&x2.1.norm()).unwrap())
-                        .unwrap();
+                    let c = line_max(i);
                     let c_ics = c.0 + k;
-                    let c_val = c.1.norm();
+                    let c_val = C64::norm(*c.1);
                     if c_val > max_val {
                         col_ics = c_ics;
                         row_ics = i;
@@ -2882,12 +2926,35 @@ fn gecp(m: &mut ComplexMatrix) -> (Vec<usize>, Vec<usize>) {
             m[(i, s_k)] = tmp;
         }
 
-        // Form the multipliers
-        for i in k + 1..n {
-            m[(i, k)] = -m[(i, k)] / m[(k, k)];
-            for j in k + 1..n {
-                let local_m = m[(i, k)] * m[(k, j)];
-                m[(i, j)] += local_m;
+        // Form the multipliers and update the trailing block. Each entry gets one
+        // update `m[(i, j)] += m[(i, k)] * m[(k, j)]` from untouched row and column `k`,
+        // so the storage-order traversal below matches the row-by-row reference.
+        let pivot = m[(k, k)];
+        match m.shape {
+            Shape::Row => {
+                let (head, tail) = m.data.split_at_mut((k + 1) * n);
+                let row_k = &head[k * n + k + 1..];
+                for row_i in tail.chunks_exact_mut(n) {
+                    let mult = -row_i[k] / pivot;
+                    row_i[k] = mult;
+                    for (x, &ukj) in row_i[k + 1..].iter_mut().zip(row_k) {
+                        *x += mult * ukj;
+                    }
+                }
+            }
+            Shape::Col => {
+                let (head, tail) = m.data.split_at_mut((k + 1) * n);
+                let col_k = &mut head[k * n + k + 1..];
+                for x in col_k.iter_mut() {
+                    *x = -*x / pivot;
+                }
+                let col_k = &*col_k;
+                for col_j in tail.chunks_exact_mut(n) {
+                    let ukj = col_j[k];
+                    for (x, &mult) in col_j[k + 1..].iter_mut().zip(col_k) {
+                        *x += mult * ukj;
+                    }
+                }
             }
         }
     }
