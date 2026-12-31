@@ -373,6 +373,8 @@ The remaining single-crate flags exist so advanced users can pull in just one op
 | `nc`             | HDF5 + netCDF-C         | NetCDF I/O for `DataFrame`                                    |
 | `parquet`        | (pure Rust)             | Parquet I/O for `DataFrame` (pulls in `arrow`, `indexmap`)    |
 | `complex`        | (pure Rust)             | Complex vectors / matrices + `cgemm` matmul                   |
+| `num-complex`    | (pure Rust)             | 1D `fft` and `ifft` without complex matrices. Core convolution already uses the underlying crate. |
+| `rustfft`        | (pure Rust)             | RustFFT for transforms and FFT convolution. Enables `complex`. |
 | `parallel`       | (pure Rust)             | Parallel iterators on vectors / matrices                      |
 | `csv`            | (pure Rust)             | CSV I/O for `DataFrame`                                       |
 | `json`           | (pure Rust)             | JSON I/O for `DataFrame`                                      |
@@ -393,8 +395,6 @@ Use them only if you want to depend on the underlying crate without the surround
 | `lapack`      | `lapack`         | Raw LAPACK bindings only                                    |
 | `pyo3`        | `pyo3`           | Python 3 interop without the `Plot2D` API                   |
 | `netcdf`      | `netcdf`         | Alias for `nc`                                              |
-| `num-complex` | `num-complex`    | 1D `fft` and `ifft` without the complex matrix API         |
-| `rustfft`     | `rustfft`        | Optional FFT backend, includes `complex`                    |
 | `rayon`       | `rayon`          | Raw rayon dependency only                                   |
 | `arrow`       | `arrow`          | Raw arrow dependency only                                   |
 | `indexmap`    | `indexmap`       | Raw indexmap dependency only                                |

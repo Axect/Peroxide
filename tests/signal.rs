@@ -41,6 +41,55 @@ fn large_linear_products() {
 }
 
 #[test]
+fn long_valid_window() {
+    let a: Vec<_> = (0..8192).map(|i| (i + 1) as f64).collect();
+    let result = conv(&a, &vec![1.; 4096], Valid);
+    assert_eq!(result.len(), 4097);
+    for (i, &v) in result.iter().enumerate() {
+        assert!((v - (4097 + 2 * i) as f64 * 2048.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn small_products_at_dispatch_boundary() {
+    for n in [1535, 1536, 2048, 2049] {
+        let mut a = vec![1e6; n];
+        a[..4].fill(1.);
+        let p = poly(a);
+        assert_eq!(&(p.clone() * p).coef[..4], &[1., 2., 3., 4.]);
+    }
+}
+
+#[test]
+fn tall_column_major_identity() {
+    for cols in [1, 2] {
+        let a = matrix(
+            (0..65538 * cols).map(|i| i as f64).collect(),
+            65538,
+            cols,
+            Col,
+        );
+        let y = conv2(&a, &matrix(vec![1.], 1, 1, Row), Full);
+        for j in 0..cols {
+            assert_eq!(y[(65536, j)], (j * 65538 + 65536) as f64);
+        }
+    }
+}
+
+#[cfg(feature = "complex")]
+#[test]
+fn extreme_inverse() {
+    for x in [1e308, f64::MIN_POSITIVE, f64::from_bits(1)] {
+        for z in [C64::new(x, 0.), C64::new(0., x)] {
+            assert_eq!(ifft(&[z, z]), [z, C64::default()]);
+            let y = ifft2(&cmatrix(vec![z; 4], 2, 2, Row));
+            assert_eq!(y[(0, 0)], z);
+            assert_eq!(y[(1, 1)], C64::default());
+        }
+    }
+}
+
+#[test]
 fn exact_polynomial_support() {
     let mut a = vec![0.1; 2048];
     a[..3].fill(0.);

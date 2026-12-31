@@ -1141,30 +1141,25 @@ impl MatrixTrait for Matrix {
     /// assert_eq!(b.layout(), Col);
     /// ```
     fn change_shape(&self) -> Self {
-        let r = self.row;
-        let c = self.col;
-        assert_eq!(r * c, self.data.len());
-        let l = r * c - 1;
-        let mut data: Vec<f64> = self.data.clone();
-        let ref_data = &self.data;
-
-        match self.shape {
-            Row => {
-                for (i, slot) in data.iter_mut().enumerate().take(l) {
-                    let s = (i * c) % l;
-                    *slot = ref_data[s];
+        // Compute offsets from coordinates. The modular permutation i * stride
+        // can overflow usize even when every matrix offset fits (e.g. wasm32).
+        let (outer, inner, shape) = match self.shape {
+            Row => (self.row, self.col, Col),
+            Col => (self.col, self.row, Row),
+        };
+        let mut data = Vec::with_capacity(self.data.len());
+        if !self.data.is_empty() {
+            for j in 0..inner {
+                for i in 0..outer {
+                    data.push(self.data[i * inner + j]);
                 }
-                data[l] = ref_data[l];
-                matrix(data, r, c, Col)
             }
-            Col => {
-                for (i, slot) in data.iter_mut().enumerate().take(l) {
-                    let s = (i * r) % l;
-                    *slot = ref_data[s];
-                }
-                data[l] = ref_data[l];
-                matrix(data, r, c, Row)
-            }
+        }
+        Self {
+            data,
+            shape,
+            row: self.row,
+            col: self.col,
         }
     }
 
@@ -1182,30 +1177,7 @@ impl MatrixTrait for Matrix {
     /// assert_eq!(b.layout(), Col);
     /// ```
     fn change_shape_mut(&mut self) {
-        let r = self.row;
-        let c = self.col;
-        assert_eq!(r * c, self.data.len());
-        let l = r * c - 1;
-        let ref_data = self.data.clone();
-
-        match self.shape {
-            Row => {
-                for i in 0..l {
-                    let s = (i * c) % l;
-                    self.data[i] = ref_data[s];
-                }
-                self.data[l] = ref_data[l];
-                self.shape = Col;
-            }
-            Col => {
-                for i in 0..l {
-                    let s = (i * r) % l;
-                    self.data[i] = ref_data[s];
-                }
-                self.data[l] = ref_data[l];
-                self.shape = Row;
-            }
-        }
+        *self = self.change_shape();
     }
 
     /// Spread data(1D vector) to 2D formatted String

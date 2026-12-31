@@ -135,11 +135,28 @@ fn radix2(data: &mut [C], roots: &[C]) {
 
 impl Plan {
     fn inverse(&mut self, data: &mut [C]) {
+        // Leave headroom for unnormalized butterflies (including Bluestein's
+        // intermediate convolution). Scale by an exact power of two only at
+        // the extremes, so small inputs aren't divided away before summation.
+        let mut peak = 0f64;
         for z in data.iter_mut() {
+            peak = peak.max(z.re.abs()).max(z.im.abs());
             z.im = -z.im;
         }
+        let factor = if peak > 1e200 {
+            2f64.powi(-512)
+        } else if peak > 0. && peak < 1e-200 {
+            2f64.powi(512)
+        } else {
+            1.
+        };
+        if factor != 1. {
+            for z in data.iter_mut() {
+                *z *= factor;
+            }
+        }
         self.forward(data);
-        let scale = 1. / data.len() as f64;
+        let scale = 1. / (data.len() as f64 * factor);
         for z in data {
             *z = z.conj() * scale;
         }
@@ -225,6 +242,7 @@ pub(super) fn convolve(a: &[f64], b: &[f64], start: usize, len: usize) -> Option
     }
     // Keep non-finite values local. Avoid spreading FFT noise into sparse
     // products or losing small coefficients across extreme dynamic ranges.
+    let mut noise = f64::EPSILON * n as f64 * n.trailing_zeros() as f64;
     for input in [a, b] {
         let mut largest = 0f64;
         let mut smallest = f64::INFINITY;
@@ -239,13 +257,15 @@ pub(super) fn convolve(a: &[f64], b: &[f64], start: usize, len: usize) -> Option
                 nonzero += 1;
             }
         }
-        if nonzero <= input.len() / 4
-            || largest > 1e120
-            || smallest < 1e-120
-            || largest > 1e6 * smallest
-        {
+        if nonzero <= input.len() / 4 || largest > 1e120 || smallest < 1e-120 {
             return None;
         }
+        noise *= largest / smallest;
+    }
+    // Estimate transform roundoff relative to the smallest nonzero product.
+    // This heuristic cannot guarantee relative accuracy under cancellation.
+    if noise > 1e-3 {
+        return None;
     }
     let mut plan = Plan::new(n);
     let pad = |x: &[f64]| {
