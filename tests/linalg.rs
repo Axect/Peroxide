@@ -447,7 +447,7 @@ fn test_complex_expm() {
 
 #[test]
 fn test_concurrent_operations() {
-    // OpenBLAS built from source isn't thread-safe
+    // OpenBLAS isn't thread-safe if it is built with `OPENBLAS_NUM_THREADS=1`
     let threads: Vec<_> = (0..8)
         .map(|t| {
             std::thread::spawn(move || {
