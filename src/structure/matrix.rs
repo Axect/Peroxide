@@ -1068,15 +1068,18 @@ impl fmt::Display for Matrix {
 /// PartialEq implements
 impl PartialEq for Matrix {
     fn eq(&self, other: &Matrix) -> bool {
+        if self.shape() != other.shape() {
+            return false;
+        }
         if self.shape == other.shape {
             self.data
-                .clone()
-                .into_iter()
-                .zip(other.data.clone())
-                .all(|(x, y)| nearly_eq(x, y))
-                && self.row == other.row
+                .iter()
+                .zip(&other.data)
+                .all(|(&x, &y)| nearly_eq(x, y))
         } else {
-            self.eq(&other.change_shape())
+            self.iter()
+                .zip(other.iter())
+                .all(|(&x, &y)| nearly_eq(x, y))
         }
     }
 }

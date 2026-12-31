@@ -6,7 +6,8 @@ use std::ops::Range;
 // Fundamental Utils
 // =============================================================================
 
-/// Near equal
+/// Compare signed values using absolute or symmetric relative tolerance `1e-7`.
+/// Identical infinities compare equal. NaN never compares equal.
 ///
 /// # Examples
 /// ```
@@ -20,14 +21,12 @@ where
     S: Into<f64>,
     T: Into<f64>,
 {
-    let mut b: bool = false;
-    let e = 1e-7;
-    let p: f64 = x.into().abs();
-    let q: f64 = y.into().abs();
-    if (p - q).abs() < e || (p - q).abs() / (p + q).min(f64::MAX) < e {
-        b = true;
+    let (p, q) = (x.into(), y.into());
+    if p == q {
+        return true;
     }
-    b
+    let diff = (p - q).abs();
+    diff < 1e-7 || diff / (p.abs() + q.abs()).min(f64::MAX) < 1e-7
 }
 
 #[allow(unused_comparisons)]
