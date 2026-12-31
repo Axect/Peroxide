@@ -41,7 +41,7 @@ fn check(a: &Matrix, svd: &SVD<Matrix>, u_col: usize, vt_row: usize) {
     assert!(max_abs_diff(&usv, a) <= tol * svd.s[0]);
 }
 
-/// Row counts that aren't multiples of the rotation block, and enough columns for long sweeps
+/// Exercise full and thin factors across square, tall and wide matrices.
 #[test]
 fn svd_wave_full_thin_consistency() {
     for &(m, n) in &[

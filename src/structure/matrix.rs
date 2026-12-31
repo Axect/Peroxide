@@ -5136,8 +5136,6 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
         let d_lo = d[lo] / norm;
         let mut y = d_lo * d_lo - wilkinson_shift(&d[lo..=hi], &e[lo..hi], norm);
         let mut z = d_lo * (e[lo] / norm);
-        let mut previous_v = (0., 0.);
-        let mut previous_u = (0., 0.);
         for k in lo..hi {
             let (c, s, r) = givens(y, z);
             if k > lo {
@@ -5147,7 +5145,7 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
             e[k] = c * e[k] - s * d[k];
             z = s * d[k + 1];
             d[k + 1] *= c;
-            let current_v = (c, s);
+            rotate(v, n, (k, k + 1), (c, s));
 
             let (c, s, r) = givens(y, z);
             d[k] = r;
@@ -5158,37 +5156,8 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
                 z = s * e[k + 1];
                 e[k + 1] *= c;
             }
-            if (k - lo) % 2 == 1 {
-                rotate_pair(v, n, k - 1, previous_v, current_v);
-                rotate_pair(u, m, k - 1, previous_u, (c, s));
-            } else if k + 1 == hi {
-                rotate(v, n, (k, k + 1), current_v);
-                rotate(u, m, (k, k + 1), (c, s));
-            } else {
-                previous_v = current_v;
-                previous_u = (c, s);
-            }
+            rotate(u, m, (k, k + 1), (c, s));
         }
-    }
-}
-
-// Consecutive rotations share the middle column. Fuse them in one
-// contiguous pass without materializing the intermediate column.
-fn rotate_pair(
-    mat: &mut [f64],
-    rows: usize,
-    first: usize,
-    (c, s): (f64, f64),
-    (d, t): (f64, f64),
-) {
-    let (x, rest) = mat[first * rows..].split_at_mut(rows);
-    let (y, rest) = rest.split_at_mut(rows);
-    let z = &mut rest[..rows];
-    for i in 0..rows {
-        let mid = c * y[i] - s * x[i];
-        x[i] = c * x[i] + s * y[i];
-        y[i] = d * mid + t * z[i];
-        z[i] = d * z[i] - t * mid;
     }
 }
 
