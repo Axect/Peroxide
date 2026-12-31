@@ -200,7 +200,7 @@ pub use crate::special::function::*;
 
 #[allow(unused_imports)]
 pub use crate::numerical::{
-    eigen::*, integral::*, interp::*, ode::*, optimize::*, root::*, spline::*, utils::*,
+    eigen::*, integral::*, interp::*, ode::*, optimize::*, root::*, signal::*, spline::*, utils::*,
 };
 
 #[allow(unused_imports)]

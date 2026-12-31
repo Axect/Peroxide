@@ -1,6 +1,6 @@
 [package]
 name = "peroxide"
-version = "0.44.1"
+version = "0.45.0"
 authors = ["axect <axect@outlook.kr>"]
 edition = "2018"
 description = "Rust comprehensive scientific computation library contains linear algebra, numerical analysis, statistics and machine learning tools with familiar syntax"
@@ -57,7 +57,9 @@ json = { version = "0.12", optional = true }
 parquet = { version = "55", features = ["arrow", "snap"], optional = true }
 arrow = { version = "55", optional = true }
 indexmap = { version = "1", optional = true }
-num-complex = { version = "0.4", optional = true }
+# Already used by puruspe. The deterministic core uses it for real convolution.
+num-complex = { version = "0.4", default-features = false }
+rustfft = { version = "6.4", optional = true }
 num-traits = { version = "0.2", optional = true }
 rayon = { version = "1.10", optional = true }
 
@@ -119,5 +121,7 @@ O3-netlib     = ["O3", "blas-src/netlib",     "lapack-src/netlib"]
 plot = ["pyo3"]
 nc = ["netcdf"]
 parquet = ["dep:parquet", "arrow", "indexmap"]
+num-complex = ["num-complex/std"]
+rustfft = ["dep:rustfft", "complex"]
 complex = ["num-complex", "num-traits", "matrixmultiply/cgemm"]
 parallel = ["rayon"]
