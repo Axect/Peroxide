@@ -1849,13 +1849,7 @@ impl Normed for Matrix {
     /// ```
     fn norm(&self, kind: Norm) -> f64 {
         match kind {
-            Norm::F => {
-                let mut s = 0f64;
-                for i in 0..self.data.len() {
-                    s += self.data[i].powi(2);
-                }
-                s.sqrt()
-            }
+            Norm::F => crate::structure::vector::euclidean_norm(&self.data),
             Norm::Lpq(p, q) => {
                 let mut s = 0f64;
                 for j in 0..self.col {
@@ -1906,13 +1900,7 @@ impl ParallelNormed for Matrix {
     ///
     fn par_norm(&self, kind: Norm) -> f64 {
         match kind {
-            Norm::F => {
-                let mut s = 0f64;
-                for i in 0..self.data.len() {
-                    s += self.data[i].powi(2);
-                }
-                s.sqrt()
-            }
+            Norm::F => crate::structure::vector::euclidean_norm(&self.data),
             Norm::Lpq(p, q) => {
                 let s = (0..self.col)
                     .into_par_iter()
