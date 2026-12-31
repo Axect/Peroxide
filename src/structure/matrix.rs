@@ -4130,6 +4130,7 @@ fn scale_by_beta(beta: f64, c: &mut [f64]) {
 // Both directions are the same product once the effective layout is known.
 // Compute the dot before multiplying by alpha: alpha*x can overflow even
 // when A*x and the final result are both finite.
+#[inline]
 fn matvec(data: &[f64], rows_contiguous: bool, alpha: f64, x: &[f64], beta: f64, y: &mut [f64]) {
     let (m, k) = (y.len(), x.len());
     if m == 0 {
@@ -4149,9 +4150,9 @@ fn matvec(data: &[f64], rows_contiguous: bool, alpha: f64, x: &[f64], beta: f64,
             };
             // SAFETY: the public entry points check the two vector lengths;
             // both matrix layouts contain exactly rows * cols elements.
-            out.fill(0.);
+            // BLAS beta=0 overwrites the destination; avoid a separate clear.
             unsafe {
-                dgemv(op, rows, cols, 1., data, rows, x, 1, 1., out, 1);
+                dgemv(op, rows, cols, 1., data, rows, x, 1, 0., out, 1);
             }
             return;
         }
@@ -4170,6 +4171,11 @@ fn matvec(data: &[f64], rows_contiguous: bool, alpha: f64, x: &[f64], beta: f64,
     // adjacent products would cancel. Retry only affected outputs in order.
     let checked_product = |out: &mut [f64]| {
         product(out);
+        // A branchless reduction lets the compiler vectorize the common
+        // all-finite case. Only locate individual lanes on the retry path.
+        if out.iter().fold(true, |ok, v| ok & v.is_finite()) {
+            return;
+        }
         for (i, v) in out.iter_mut().enumerate() {
             if !v.is_finite() {
                 *v = x
@@ -4225,6 +4231,7 @@ fn matvec(data: &[f64], rows_contiguous: bool, alpha: f64, x: &[f64], beta: f64,
 ///     assert_eq!(c, c!(14, 32));
 /// }
 /// ```
+#[inline]
 pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
     assert_eq!(a.col, b.len(), "gemv: b.len() must equal a.col");
     assert_eq!(a.row, c.len(), "gemv: c.len() must equal a.row");
@@ -4253,6 +4260,7 @@ pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
 ///     assert_eq!(c, c!(9, 12, 15));
 /// }
 /// ```
+#[inline]
 pub fn gevm(alpha: f64, a: &[f64], b: &Matrix, beta: f64, c: &mut [f64]) {
     assert_eq!(a.len(), b.row, "gevm: a.len() must equal b.row");
     assert_eq!(b.col, c.len(), "gevm: c.len() must equal b.col");
