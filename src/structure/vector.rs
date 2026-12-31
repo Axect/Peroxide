@@ -798,7 +798,6 @@ impl Vector for Vec<f64> {
     }
 }
 
-#[cfg(not(feature = "O3"))]
 #[inline]
 fn sum_sq_f64_unrolled(xs: &[f64]) -> f64 {
     let mut s0 = 0.0f64;
@@ -826,6 +825,36 @@ fn sum_sq_f64_unrolled(xs: &[f64]) -> f64 {
         tail += x * x;
     }
     (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) + tail
+}
+
+/// Fast for ordinary inputs; rescale when squaring could have lost precision.
+/// Even a normal sum may contain many rounded or underflowed squares.
+#[inline]
+pub(crate) fn euclidean_norm(xs: &[f64]) -> f64 {
+    finish_norm(xs, sum_sq_f64_unrolled(xs))
+}
+
+fn finish_norm(xs: &[f64], sum: f64) -> f64 {
+    if sum.is_finite() && sum >= f64::MIN_POSITIVE * xs.len() as f64 {
+        return sum.sqrt();
+    }
+    if sum.is_nan() {
+        return sum;
+    }
+    let scale = xs.iter().fold(0f64, |m, x| m.max(x.abs()));
+    if scale == 0. || !scale.is_finite() {
+        return scale;
+    }
+    // Compensate only on this exceptional path: after rescaling, many
+    // individually negligible terms can still contribute to the norm.
+    let (mut total, mut correction) = (0., 0.);
+    for x in xs {
+        let term = (x / scale).powi(2) - correction;
+        let next = total + term;
+        correction = (next - total) - term;
+        total = next;
+    }
+    scale * total.sqrt()
 }
 
 #[inline]
@@ -870,16 +899,14 @@ impl Normed for Vec<f64> {
             Norm::L2 => {
                 #[cfg(feature = "O3")]
                 {
-                    let n_i32 = self.len() as i32;
-                    let res: f64;
-                    unsafe {
-                        res = dnrm2(n_i32, self, 1);
+                    if self.len() > i32::MAX as usize {
+                        return euclidean_norm(self);
                     }
-                    res
+                    unsafe { dnrm2(self.len() as i32, self, 1) }
                 }
                 #[cfg(not(feature = "O3"))]
                 {
-                    sum_sq_f64_unrolled(self).sqrt()
+                    euclidean_norm(self)
                 }
             }
             Norm::Lp(p) => {
@@ -917,19 +944,12 @@ impl ParallelNormed for Vec<f64> {
             Norm::L2 => {
                 #[cfg(feature = "O3")]
                 {
-                    let n_i32 = self.len() as i32;
-                    let res: f64;
-                    unsafe {
-                        res = dnrm2(n_i32, self, 1);
-                    }
-                    res
+                    self.norm(Norm::L2)
                 }
                 #[cfg(not(feature = "O3"))]
                 {
-                    self.par_iter()
-                        .map(|x| x.powi(2))
-                        .sum::<Self::UnsignedScalar>()
-                        .sqrt()
+                    use rayon::slice::ParallelSlice;
+                    finish_norm(self, self.par_chunks(8192).map(sum_sq_f64_unrolled).sum())
                 }
             }
             Norm::Lp(p) => {
