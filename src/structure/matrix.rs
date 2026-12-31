@@ -3086,14 +3086,24 @@ impl LinearAlgebra<Matrix> for Matrix {
     /// Backward Substitution for Upper Triangular
     fn back_subs(&self, b: &[f64]) -> Vec<f64> {
         let n = self.col;
+        assert!(n <= self.row, "Index out of range");
+        let (sr, sc) = match self.shape {
+            Row => (self.col, 1),
+            Col => (1, self.row),
+        };
+        let a = &self.data;
         let mut y = vec![0f64; n];
-        y[n - 1] = b[n - 1] / self[(n - 1, n - 1)];
+        y[n - 1] = b[n - 1] / a[(n - 1) * (sr + sc)];
         for i in (0..n - 1).rev() {
-            let mut s = 0f64;
-            for j in i + 1..n {
-                s += self[(i, j)] * y[j];
-            }
-            y[i] = 1f64 / self[(i, i)] * (b[i] - s);
+            let s = if sc == 1 {
+                a[i * sr + i + 1..i * sr + n]
+                    .iter()
+                    .zip(&y[i + 1..])
+                    .fold(0f64, |s, (&u, &y)| s + u * y)
+            } else {
+                (i + 1..n).fold(0f64, |s, j| s + a[i + j * sc] * y[j])
+            };
+            y[i] = 1f64 / a[i * (sr + sc)] * (b[i] - s);
         }
         y
     }
@@ -3101,14 +3111,27 @@ impl LinearAlgebra<Matrix> for Matrix {
     /// Forward substitution for Lower Triangular
     fn forward_subs(&self, b: &[f64]) -> Vec<f64> {
         let n = self.col;
+        assert!(n <= self.row, "Index out of range");
+        let (sr, sc) = match self.shape {
+            Row => (self.col, 1),
+            Col => (1, self.row),
+        };
+        let a = &self.data;
         let mut y = vec![0f64; n];
-        y[0] = b[0] / self[(0, 0)];
+        y[0] = b[0] / a[0];
         for i in 1..n {
-            let mut s = 0f64;
-            for j in 0..i {
-                s += self[(i, j)] * y[j];
-            }
-            y[i] = 1f64 / self[(i, i)] * (b[i] - s);
+            let (done, rest) = y.split_at_mut(i);
+            let s = if sc == 1 {
+                a[i * sr..i * sr + i]
+                    .iter()
+                    .zip(done.iter())
+                    .fold(0f64, |s, (&l, &y)| s + l * y)
+            } else {
+                done.iter()
+                    .enumerate()
+                    .fold(0f64, |s, (j, &y)| s + a[i + j * sc] * y)
+            };
+            rest[0] = 1f64 / a[i * (sr + sc)] * (b[i] - s);
         }
         y
     }
@@ -3138,32 +3161,17 @@ impl LinearAlgebra<Matrix> for Matrix {
     /// assert_eq!(u, matrix(vec![4.0,3.0,0.0,-0.5],2,2,Row));
     /// ```
     fn lu(&self) -> PQLU<Matrix> {
-        assert_eq!(self.col, self.row);
-        let n = self.row;
-        let len: usize = n * n;
-
-        let mut l = eye(n);
-        let mut u = matrix(vec![0f64; len], n, n, self.shape);
-
-        let mut temp = self.clone();
-        let (p, q) = gecp(&mut temp);
-        for i in 0..n {
+        let (p, q, mut u) = lu_packed(self);
+        let n = u.row;
+        let l = matrix(full_l(&u, &p), n, n, Row);
+        // U reuses the packed storage
+        let (sr, sc) = match u.shape {
+            Row => (n, 1),
+            Col => (1, n),
+        };
+        for i in 1..n {
             for j in 0..i {
-                // Inverse multiplier
-                l[(i, j)] = -temp[(i, j)];
-            }
-            for j in i..n {
-                u[(i, j)] = temp[(i, j)];
-            }
-        }
-        // Pivoting L
-        for i in 0..n - 1 {
-            unsafe {
-                let l_i = l.col_mut(i);
-                for j in i + 1..l.col - 1 {
-                    let dst = p[j];
-                    std::ptr::swap(l_i[j], l_i[dst]);
-                }
+                u.data[i * sr + j * sc] = 0f64;
             }
         }
         PQLU { p, q, l, u }
@@ -3634,13 +3642,10 @@ impl LinearAlgebra<Matrix> for Matrix {
             }
             #[cfg(not(feature = "O3"))]
             SolveKind::LU => {
-                let lu = self.lu();
-                let (p, q, l, u) = lu.extract();
-                let mut v = b.to_vec();
-                v.swap_with_perm(&p.into_iter().enumerate().collect::<Vec<_>>());
-                let z = l.forward_subs(&v);
-                let mut y = u.back_subs(&z);
-                y.swap_with_perm(&q.into_iter().enumerate().rev().collect::<Vec<_>>());
+                let n = self.col;
+                assert!(b.len() >= n, "index out of bounds");
+                let mut y = b[..n].to_vec();
+                lu_solve_in_place(self, &mut y, 1);
                 y
             }
             SolveKind::WAZ => {
@@ -3670,23 +3675,38 @@ impl LinearAlgebra<Matrix> for Matrix {
             }
             #[cfg(not(feature = "O3"))]
             SolveKind::LU => {
-                let lu = self.lu();
-                let (p, q, l, u) = lu.extract();
-                let mut data = Vec::with_capacity(self.col * m.col);
-                for i in 0..m.col {
-                    let mut v = m.col(i);
-                    for (r, &s) in p.iter().enumerate() {
-                        v.swap(r, s);
-                    }
-                    let z = l.forward_subs(&v);
-                    let mut y = u.back_subs(&z);
-                    for (r, &s) in q.iter().enumerate().rev() {
-                        y.swap(r, s);
-                    }
-                    assert_eq!(y.len(), self.col);
-                    data.extend_from_slice(&y);
+                let n = self.col;
+                let k = m.col;
+                if k == 0 {
+                    // Keep the factorization panics (non-square, NaN pivots) of a real solve.
+                    let _ = lu_packed(self);
+                    return matrix(Vec::<f64>::new(), n, 0, Col);
                 }
-                matrix(data, self.col, m.col, Col)
+                assert_eq!(self.col, self.row);
+                assert!(m.row >= n, "Index out of range");
+                // Right-hand sides as an n x k row-major block, so every substitution step
+                // streams one factor row against contiguous rows of all right-hand sides.
+                let mut w = vec![0f64; n * k];
+                match m.shape {
+                    Row => {
+                        w.copy_from_slice(&m.data[..n * k]);
+                    }
+                    Col => {
+                        for (c, col) in m.data.chunks_exact(m.row).enumerate() {
+                            for (i, &x) in col[..n].iter().enumerate() {
+                                w[i * k + c] = x;
+                            }
+                        }
+                    }
+                }
+                lu_solve_in_place(self, &mut w, k);
+                let mut data = vec![0f64; n * k];
+                for (i, row) in w.chunks_exact(k).enumerate() {
+                    for (c, &x) in row.iter().enumerate() {
+                        data[c * n + i] = x;
+                    }
+                }
+                matrix(data, n, k, Col)
             }
             SolveKind::WAZ => {
                 let wazd = match self.waz(Form::Identity) {
@@ -5280,83 +5300,272 @@ fn gepp(m: &mut Matrix) -> Vec<usize> {
     r
 }
 
+/// Index of the last maximum of `|x|` in a non-empty slice (ties pick the last one, NaN panics),
+/// with the same semantics as `Iterator::max_by` over `partial_cmp(..).unwrap()`.
+#[inline]
+fn last_abs_max(v: &[f64]) -> (usize, f64) {
+    v.iter()
+        .map(|x| x.abs())
+        .enumerate()
+        .max_by(|x1, x2| x1.1.partial_cmp(&x2.1).unwrap())
+        .unwrap()
+}
+
+/// Swap rows `a` and `b` (`a < b`) of a row-major square buffer over columns `from..n`.
+#[inline]
+fn swap_row_tail(data: &mut [f64], n: usize, a: usize, b: usize, from: usize) {
+    let (top, bottom) = data.split_at_mut(b * n);
+    top[a * n + from..a * n + n].swap_with_slice(&mut bottom[from..n]);
+}
+
 /// LU via Gauss Elimination with Complete Pivoting
+///
+/// Works in place on the native storage order of `m`, so every inner loop is contiguous.
+/// On return the strict lower part holds the negated multipliers and the upper part holds `U`.
 fn gecp(m: &mut Matrix) -> (Vec<usize>, Vec<usize>) {
     let n = m.col;
     let mut r = vec![0usize; n - 1];
     let mut s = vec![0usize; n - 1];
+    let shape = m.shape;
+    let a = &mut m.data[..n * n];
     for k in 0..n - 1 {
-        // Find pivot
-        let (r_k, s_k) = match m.shape {
-            Col => {
-                let mut row_ics = 0usize;
-                let mut col_ics = 0usize;
-                let mut max_val = 0f64;
-                for i in k..n {
-                    let c = m
-                        .col(i)
-                        .into_iter()
-                        .skip(k)
-                        .enumerate()
-                        .max_by(|x1, x2| x1.1.abs().partial_cmp(&x2.1.abs()).unwrap())
-                        .unwrap();
-                    let c_ics = c.0 + k;
-                    let c_val = c.1.abs();
-                    if c_val > max_val {
-                        row_ics = c_ics;
+        // Find pivot: the first line (column for Col, row for Row) whose maximum strictly beats
+        // the previous ones, and the last maximum inside that line.
+        let mut row_ics = 0usize;
+        let mut col_ics = 0usize;
+        let mut max_val = 0f64;
+        for i in k..n {
+            let (c_ics, c_val) = last_abs_max(&a[i * n + k..i * n + n]);
+            if c_val > max_val {
+                match shape {
+                    Col => {
+                        row_ics = c_ics + k;
                         col_ics = i;
-                        max_val = c_val;
                     }
-                }
-                (row_ics, col_ics)
-            }
-            Row => {
-                let mut row_ics = 0usize;
-                let mut col_ics = 0usize;
-                let mut max_val = 0f64;
-                for i in k..n {
-                    let c = m
-                        .row(i)
-                        .into_iter()
-                        .skip(k)
-                        .enumerate()
-                        .max_by(|x1, x2| x1.1.abs().partial_cmp(&x2.1.abs()).unwrap())
-                        .unwrap();
-                    let c_ics = c.0 + k;
-                    let c_val = c.1.abs();
-                    if c_val > max_val {
-                        col_ics = c_ics;
+                    Row => {
                         row_ics = i;
-                        max_val = c_val;
+                        col_ics = c_ics + k;
                     }
                 }
-                (row_ics, col_ics)
+                max_val = c_val;
             }
-        };
+        }
+        let (r_k, s_k) = (row_ics, col_ics);
         r[k] = r_k;
         s[k] = s_k;
 
-        // Interchange rows
-        for j in k..n {
-            let tmp = m[(k, j)];
-            m[(k, j)] = m[(r_k, j)];
-            m[(r_k, j)] = tmp;
-        }
-
-        // Interchange cols
-        for i in 0..n {
-            let tmp = m[(i, k)];
-            m[(i, k)] = m[(i, s_k)];
-            m[(i, s_k)] = tmp;
-        }
-
-        // Form the multipliers
-        for i in k + 1..n {
-            m[(i, k)] = -m[(i, k)] / m[(k, k)];
-            for j in k + 1..n {
-                m[(i, j)] += m[(i, k)] * m[(k, j)];
+        match shape {
+            Row => {
+                // Interchange rows (columns k..n only)
+                if r_k > k {
+                    swap_row_tail(a, n, k, r_k, k);
+                } else if r_k < k {
+                    swap_row_tail(a, n, r_k, k, k);
+                }
+                // Interchange cols (all rows)
+                if s_k != k {
+                    for row in a.chunks_exact_mut(n) {
+                        row.swap(k, s_k);
+                    }
+                }
+                // Form the multipliers and update the trailing block
+                let (top, bottom) = a.split_at_mut((k + 1) * n);
+                let pivot_row = &top[k * n..];
+                let pivot = pivot_row[k];
+                let u_k = &pivot_row[k + 1..n];
+                for row in bottom.chunks_exact_mut(n) {
+                    let l_ik = -row[k] / pivot;
+                    row[k] = l_ik;
+                    for (x, &u) in row[k + 1..].iter_mut().zip(u_k) {
+                        *x += l_ik * u;
+                    }
+                }
+            }
+            Col => {
+                // Interchange rows (columns k..n only)
+                if r_k != k {
+                    for col in a[k * n..].chunks_exact_mut(n) {
+                        col.swap(k, r_k);
+                    }
+                }
+                // Interchange cols (all rows)
+                if s_k > k {
+                    swap_row_tail(a, n, k, s_k, 0);
+                } else if s_k < k {
+                    swap_row_tail(a, n, s_k, k, 0);
+                }
+                // Form the multipliers and update the trailing block
+                let (left, right) = a.split_at_mut((k + 1) * n);
+                let col_k = &mut left[k * n..];
+                let pivot = col_k[k];
+                for x in col_k[k + 1..].iter_mut() {
+                    *x = -*x / pivot;
+                }
+                let l_k = &col_k[k + 1..];
+                for col in right.chunks_exact_mut(n) {
+                    let u_kj = col[k];
+                    for (x, &l) in col[k + 1..].iter_mut().zip(l_k) {
+                        *x += l * u_kj;
+                    }
+                }
             }
         }
     }
     (r, s)
+}
+
+/// Packed complete-pivoting LU of a square matrix, in the storage order of `m`.
+///
+/// The strict lower part holds the negated multipliers (`L` before its row pivoting, see
+/// [`pivot_l`]; its unit diagonal is implicit) and the upper part holds `U`.
+fn lu_packed(m: &Matrix) -> (Vec<usize>, Vec<usize>, Matrix) {
+    assert_eq!(m.col, m.row);
+    let n = m.row;
+    let mut a = m.clone();
+    let (p, q) = gecp(&mut a);
+    let (sr, sc) = match a.shape {
+        Row => (n, 1),
+        Col => (1, n),
+    };
+    let data = &mut a.data[..n * n];
+    for i in 1..n {
+        for j in 0..i {
+            let x = &mut data[i * sr + j * sc];
+            *x = -*x;
+        }
+    }
+    (p, q, a)
+}
+
+/// Row-pivot the columns of `L` (`for i, for j in i+1..n-1: swap L[j][i], L[p[j]][i]`).
+fn pivot_l(data: &mut [f64], n: usize, sr: usize, sc: usize, p: &[usize]) {
+    for i in 0..n.saturating_sub(1) {
+        for j in i + 1..n - 1 {
+            data.swap(j * sr + i * sc, p[j] * sr + i * sc);
+        }
+    }
+}
+
+/// Full row-major `L` (unit diagonal, pivoted) from the packed lower part of [`lu_packed`].
+fn full_l(packed: &Matrix, p: &[usize]) -> Vec<f64> {
+    let n = packed.row;
+    let (sr, sc) = match packed.shape {
+        Row => (n, 1),
+        Col => (1, n),
+    };
+    let mut l = vec![0f64; n * n];
+    for i in 0..n {
+        l[i * n + i] = 1f64;
+        for j in 0..i {
+            l[i * n + j] = packed.data[i * sr + j * sc];
+        }
+    }
+    // Pivots from a zero trailing block (p[j] < j) move entries onto or above the diagonal,
+    // so the swaps run on the full matrix.
+    pivot_l(&mut l, n, n, 1, p);
+    l
+}
+
+/// Complete-pivoting solve of `self * X = W` in place, `W` being `n x k` row-major.
+#[cfg(not(feature = "O3"))]
+fn lu_solve_in_place(m: &Matrix, w: &mut [f64], k: usize) {
+    let (p, q, lu) = lu_packed(m);
+    let mut lu = match lu.shape {
+        Row => lu,
+        Col => lu.change_shape(),
+    };
+    let n = lu.row;
+    if p.iter().enumerate().all(|(j, &r)| r >= j) {
+        // Every swap stays in the strict lower part: keep L packed with an implicit unit diagonal.
+        pivot_l(&mut lu.data, n, n, 1, &p);
+        lu_solve_rows(&lu.data, None, n, &p, &q, w, k);
+    } else {
+        let l = full_l(&lu, &p);
+        lu_solve_rows(&lu.data, Some(&l), n, &p, &q, w, k);
+    }
+}
+
+/// Solve `A X = B` in place for `k` right-hand sides stored row-major in `w` (`n x k`),
+/// given the row-major packed LU of [`lu_packed`] with `L` pivoted, or a separate full `L`.
+///
+/// Each column of `X` is bitwise identical to permuting the column, applying
+/// `forward_subs` on `L`, `back_subs` on `U` and the reverse column permutation.
+#[cfg(not(feature = "O3"))]
+fn lu_solve_rows(
+    lu: &[f64],
+    full_l: Option<&[f64]>,
+    n: usize,
+    p: &[usize],
+    q: &[usize],
+    w: &mut [f64],
+    k: usize,
+) {
+    for (r, &s) in p.iter().enumerate() {
+        if r != s {
+            let (a, b) = (r.min(s), r.max(s));
+            let (top, bottom) = w.split_at_mut(b * k);
+            top[a * k..(a + 1) * k].swap_with_slice(&mut bottom[..k]);
+        }
+    }
+    let mut acc = vec![0f64; k];
+    // Forward substitution with L (a unit diagonal gives `1 / 1 * x == x` exactly)
+    let l_mat = full_l.unwrap_or(lu);
+    if let Some(l) = full_l {
+        let d = l[0];
+        for x in w[..k].iter_mut() {
+            *x /= d;
+        }
+    }
+    for i in 1..n {
+        acc.fill(0f64);
+        let (done, rest) = w.split_at_mut(i * k);
+        for (&l, y) in l_mat[i * n..i * n + i].iter().zip(done.chunks_exact(k)) {
+            for (s, &y) in acc.iter_mut().zip(y) {
+                *s += l * y;
+            }
+        }
+        match full_l {
+            None => {
+                for (x, &s) in rest[..k].iter_mut().zip(&acc) {
+                    *x -= s;
+                }
+            }
+            Some(l) => {
+                let inv = 1f64 / l[i * n + i];
+                for (x, &s) in rest[..k].iter_mut().zip(&acc) {
+                    *x = inv * (*x - s);
+                }
+            }
+        }
+    }
+    // Backward substitution with U
+    if n > 0 {
+        let d = lu[n * n - 1];
+        for x in w[(n - 1) * k..n * k].iter_mut() {
+            *x /= d;
+        }
+    }
+    for i in (0..n.saturating_sub(1)).rev() {
+        acc.fill(0f64);
+        let (head, done) = w.split_at_mut((i + 1) * k);
+        for (&u, y) in lu[i * n + i + 1..(i + 1) * n]
+            .iter()
+            .zip(done.chunks_exact(k))
+        {
+            for (s, &y) in acc.iter_mut().zip(y) {
+                *s += u * y;
+            }
+        }
+        let inv = 1f64 / lu[i * n + i];
+        for (x, &s) in head[i * k..].iter_mut().zip(&acc) {
+            *x = inv * (*x - s);
+        }
+    }
+    for (r, &s) in q.iter().enumerate().rev() {
+        if r != s {
+            let (a, b) = (r.min(s), r.max(s));
+            let (top, bottom) = w.split_at_mut(b * k);
+            top[a * k..(a + 1) * k].swap_with_slice(&mut bottom[..k]);
+        }
+    }
 }
