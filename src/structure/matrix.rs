@@ -1876,7 +1876,14 @@ impl Normed for Matrix {
                     return scale;
                 }
                 let a = self.fmap(|x| x / scale);
-                let eig = eigen(&(&a.t() * &a), EigenMethod::Jacobi);
+                // A A^T and A^T A have the same nonzero eigenvalues. Keep
+                // the Jacobi problem and its workspace on the smaller axis.
+                let gram = if a.row < a.col {
+                    &a * &a.t()
+                } else {
+                    &a.t() * &a
+                };
+                let eig = eigen(&gram, EigenMethod::Jacobi);
                 scale * eig.eigenvalue.norm(Norm::LInf).sqrt()
             }
             Norm::Lp(_) => unimplemented!(),
@@ -4425,6 +4432,25 @@ pub fn gevm(alpha: f64, a: &[f64], b: &Matrix, beta: f64, c: &mut [f64]) {
 // BLAS & LAPACK Area
 // =============================================================================
 
+#[cfg(feature = "O3")]
+fn blas_dimensions(m: usize, n: usize, k: usize) -> Option<(i32, i32, i32)> {
+    Some((
+        i32::try_from(m).ok()?,
+        i32::try_from(n).ok()?,
+        i32::try_from(k).ok()?,
+    ))
+}
+
+#[cfg(all(test, feature = "O3"))]
+#[test]
+fn blas_dimension_boundary() {
+    let limit = i32::MAX as usize;
+    assert_eq!(blas_dimensions(1, 1, limit), Some((1, 1, i32::MAX)));
+    assert_eq!(blas_dimensions(1, 1, limit + 1), None);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(blas_dimensions(1, 1, (1usize << 32) + 1), None);
+}
+
 /// Matrix multiplication with BLAS
 ///
 /// * m1: m x k matrix
@@ -4437,9 +4463,9 @@ pub fn blas_mul(m1: &Matrix, m2: &Matrix) -> Matrix {
     assert_eq!(k, m2.row);
     let n = m2.col;
 
-    let m_i32 = m as i32;
-    let n_i32 = n as i32;
-    let k_i32 = k as i32;
+    let Some((m_i32, n_i32, k_i32)) = blas_dimensions(m, n, k) else {
+        return matmul(m1, m2);
+    };
 
     let a = &m1.data;
     let b = &m2.data;
