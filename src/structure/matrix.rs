@@ -5029,10 +5029,6 @@ pub fn gen_householder(a: &Vec<f64>) -> Matrix {
 ///
 /// The result has the same layout as the one of LAPACK.
 fn golub_reinsch_svd(mat: &Matrix, is_thin: bool) -> SVD<Matrix> {
-    assert!(
-        mat.data.iter().all(|x| x.is_finite()),
-        "SVD: matrix must not contain NaN or infinity"
-    );
     assert!(!mat.data.is_empty(), "SVD: matrix must not be empty");
 
     // Column-major data of an m x n matrix with m >= n: `mat`, or its transpose if `mat` is wide
@@ -5045,8 +5041,11 @@ fn golub_reinsch_svd(mat: &Matrix, is_thin: bool) -> SVD<Matrix> {
         mat.change_shape().data
     };
 
-    // Squares of the scaled elements can't overflow
-    let scale = a.iter().fold(0f64, |acc, x| acc.max(x.abs()));
+    // Squares of the scaled elements can't overflow. `max` ignores NaN, so check it separately.
+    let (scale, is_finite) = a.iter().fold((0f64, true), |(acc, fin), x| {
+        (acc.max(x.abs()), fin & x.is_finite())
+    });
+    assert!(is_finite, "SVD: matrix must not contain NaN or infinity");
     if scale > 0f64 {
         a.iter_mut().for_each(|x| *x /= scale);
     }
@@ -5074,16 +5073,13 @@ fn golub_reinsch_svd(mat: &Matrix, is_thin: bool) -> SVD<Matrix> {
     }
 
     // Column-major data of a matrix is row-major data of its transpose
-    let (u, vt) = if is_wide {
+    let (u, mut vt) = if is_wide {
         (matrix(v, n, n, Col), matrix(u, u_col, m, Row))
     } else {
         (matrix(u, m, u_col, Col), matrix(v, n, n, Row))
     };
-    SVD {
-        s,
-        u,
-        vt: vt.change_shape(),
-    }
+    vt.change_shape_mut();
+    SVD { s, u, vt }
 }
 
 /// Returns d, e, U, V such that A = U·B·V^t, where B is upper bidiagonal with the
@@ -5091,7 +5087,8 @@ fn golub_reinsch_svd(mat: &Matrix, is_thin: bool) -> SVD<Matrix> {
 ///
 /// Only the first `u_col` (at least n) columns of U are returned. The others don't contribute to A.
 ///
-/// `a`, U and V are column-major. `a` must be m x n with m >= n, and is overwritten.
+/// `a`, U and V are column-major. `a` must be m x n with m >= n, and is overwritten with the
+/// reflectors: the left ones below the diagonal and the right ones right of the superdiagonal.
 fn bidiagonalize(
     a: &mut [f64],
     m: usize,
@@ -5101,8 +5098,10 @@ fn bidiagonalize(
     let mut d = vec![0f64; n];
     let mut e = vec![0f64; n - 1];
     let mut left_tau = vec![0f64; n];
-    let mut right: Vec<(Vec<f64>, f64)> = Vec::with_capacity(n - 1);
+    let mut right_tau = vec![0f64; n - 1];
     let mut w = vec![0f64; m];
+    // The current right reflector, stored in the row k of `a` while it isn't used
+    let mut y_buf = vec![0f64; n - 1];
 
     for k in 0..n {
         // Zero the elements below the diagonal
@@ -5117,20 +5116,28 @@ fn bidiagonalize(
 
         // Zero the elements right of the superdiagonal
         if k + 1 < n {
-            let mut y: Vec<f64> = tail.chunks_exact(m).map(|col| col[k]).collect();
-            let (beta, tau) = householder(&mut y);
+            let y = &mut y_buf[k..];
+            for (y_j, col) in y.iter_mut().zip(tail.chunks_exact(m)) {
+                *y_j = col[k];
+            }
+            let (beta, tau) = householder(y);
             e[k] = beta;
+            right_tau[k] = tau;
             if tau != 0f64 {
                 let w = &mut w[k + 1..];
                 w.fill(0f64);
-                for (col, &y_j) in tail.chunks_exact(m).zip(&y) {
+                for (col, &y_j) in tail.chunks_exact(m).zip(y.iter()) {
                     axpy(y_j, &col[k + 1..], w);
                 }
-                for (col, &y_j) in tail.chunks_exact_mut(m).zip(&y) {
+                for (col, &y_j) in tail.chunks_exact_mut(m).zip(y.iter()) {
                     axpy(-tau * y_j, w, &mut col[k + 1..]);
+                    col[k] = y_j;
+                }
+            } else {
+                for (col, &y_j) in tail.chunks_exact_mut(m).zip(y.iter()) {
+                    col[k] = y_j;
                 }
             }
-            right.push((y, tau));
         }
     }
 
@@ -5144,9 +5151,16 @@ fn bidiagonalize(
     }
     let mut v = vec![0f64; n * n];
     v.iter_mut().step_by(n + 1).for_each(|x| *x = 1f64);
-    for (k, (y, tau)) in right.iter().enumerate().rev() {
+    for (k, &tau) in right_tau.iter().enumerate().rev() {
+        if tau == 0f64 {
+            continue;
+        }
+        let y = &mut y_buf[k..];
+        for (y_j, col) in y.iter_mut().zip(a[(k + 1) * m..].chunks_exact(m)) {
+            *y_j = col[k];
+        }
         for col in v[(k + 1) * n..].chunks_exact_mut(n) {
-            reflect(y, *tau, &mut col[k + 1..]);
+            reflect(y, tau, &mut col[k + 1..]);
         }
     }
 
