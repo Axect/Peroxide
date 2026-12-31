@@ -1955,34 +1955,12 @@ impl ParallelInnerProduct for Matrix {
 }
 
 /// Matrix as Linear operator for Vector
-#[allow(non_snake_case)]
 impl LinearOp<Vec<f64>, Vec<f64>> for Matrix {
     fn apply(&self, other: &Vec<f64>) -> Vec<f64> {
-        assert_eq!(self.col, other.len());
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = other;
-                let mut y = vec![0f64; self.row];
-                let A = &self.data;
-                let m_i32 = self.row as i32;
-                let n_i32 = self.col as i32;
-                match self.shape {
-                    Row => unsafe {
-                        dgemv(b'T', n_i32, m_i32, 1f64, A, n_i32, x, 1, 0f64, &mut y, 1);
-                    },
-                    Col => unsafe {
-                        dgemv(b'N', m_i32, n_i32, 1f64, A, m_i32, x, 1, 0f64, &mut y, 1);
-                    },
-                }
-                y
-            }
-            _ => {
-                let mut c = vec![0f64; self.row];
-                gemv(1f64, self, other, 0f64, &mut c);
-                c
-            }
-        }
+        assert_eq!(self.col, other.len(), "gemv: b.len() must equal a.col");
+        let mut c = vec![0f64; self.row];
+        gemv(1f64, self, other, 0f64, &mut c);
+        c
     }
 }
 
@@ -4276,7 +4254,95 @@ pub fn gemm(alpha: f64, a: &Matrix, b: &Matrix, beta: f64, c: &mut Matrix) {
     }
 }
 
-/// General Matrix-Vector multiplication
+/// `c <- beta * c`, overwriting `c` when `beta` is zero as BLAS does
+fn scale_by_beta(beta: f64, c: &mut [f64]) {
+    if beta == 0f64 {
+        c.fill(0f64);
+    } else if beta != 1f64 {
+        c.iter_mut().for_each(|c_i| *c_i *= beta);
+    }
+}
+
+// Both directions are the same product once the effective layout is known.
+// Compute the dot before multiplying by alpha: alpha*x can overflow even
+// when A*x and the final result are both finite.
+fn matvec(data: &[f64], rows_contiguous: bool, alpha: f64, x: &[f64], beta: f64, y: &mut [f64]) {
+    let (m, k) = (y.len(), x.len());
+    if m == 0 {
+        return;
+    }
+    if k == 0 || alpha == 0. {
+        scale_by_beta(beta, y);
+        return;
+    }
+    let product = |out: &mut [f64]| {
+        #[cfg(feature = "O3")]
+        if let (Ok(m), Ok(k)) = (i32::try_from(m), i32::try_from(k)) {
+            let (op, rows, cols) = if rows_contiguous {
+                (b'T', k, m)
+            } else {
+                (b'N', m, k)
+            };
+            // SAFETY: the public entry points check the two vector lengths;
+            // both matrix layouts contain exactly rows * cols elements.
+            out.fill(0.);
+            unsafe {
+                dgemv(op, rows, cols, 1., data, rows, x, 1, 1., out, 1);
+            }
+            return;
+        }
+        if rows_contiguous {
+            for (v, row) in out.iter_mut().zip(data.chunks_exact(k)) {
+                *v = dot_f64_unrolled(row, x);
+            }
+        } else {
+            out.fill(0.);
+            for (&factor, col) in x.iter().zip(data.chunks_exact(m)) {
+                axpy(factor, col, out);
+            }
+        }
+    };
+    // Separate dot lanes (including those inside BLAS) can overflow when
+    // adjacent products would cancel. Retry only affected outputs in order.
+    let checked_product = |out: &mut [f64]| {
+        product(out);
+        for (i, v) in out.iter_mut().enumerate() {
+            if !v.is_finite() {
+                *v = x
+                    .iter()
+                    .enumerate()
+                    .map(|(j, xj)| {
+                        let offset = if rows_contiguous {
+                            i * k + j
+                        } else {
+                            j * m + i
+                        };
+                        data[offset] * xj
+                    })
+                    .sum();
+            }
+        }
+    };
+    if beta == 0. {
+        checked_product(y);
+        if alpha != 1. {
+            for v in y {
+                *v *= alpha;
+            }
+        }
+    } else {
+        let mut tmp = vec![0.; m];
+        checked_product(&mut tmp);
+        for (v, p) in y.iter_mut().zip(tmp) {
+            *v = alpha * p + beta * *v;
+        }
+    }
+}
+
+/// General Matrix-Vector multiplication: `c <- alpha * a * b + beta * c`
+///
+/// A zero `beta` ignores previous output values. A zero `alpha` ignores the inputs.
+/// For an empty inner dimension, Peroxide returns `beta * c`.
 ///
 /// # Panics
 /// Panics if `b.len() != a.col` or `c.len() != a.row`.
@@ -4298,37 +4364,13 @@ pub fn gemm(alpha: f64, a: &Matrix, b: &Matrix, beta: f64, c: &mut Matrix) {
 pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
     assert_eq!(a.col, b.len(), "gemv: b.len() must equal a.col");
     assert_eq!(a.row, c.len(), "gemv: c.len() must equal a.row");
-    let m = a.row;
-    let k = a.col;
-    let n = 1usize;
-    let (rsa, csa) = match a.shape {
-        Row => (a.col as isize, 1isize),
-        Col => (1isize, a.row as isize),
-    };
-    let (rsb, csb) = (1isize, 1isize);
-    let (rsc, csc) = (1isize, 1isize);
-
-    unsafe {
-        matrixmultiply::dgemm(
-            m,
-            k,
-            n,
-            alpha,
-            a.ptr(),
-            rsa,
-            csa,
-            b.as_ptr(),
-            rsb,
-            csb,
-            beta,
-            c.as_mut_ptr(),
-            rsc,
-            csc,
-        )
-    }
+    matvec(&a.data, a.shape == Row, alpha, b, beta, c);
 }
 
-/// General Vector-Matrix multiplication
+/// General Vector-Matrix multiplication: `c <- alpha * a * b + beta * c`
+///
+/// A zero `beta` ignores previous output values. A zero `alpha` ignores the inputs.
+/// For an empty inner dimension, Peroxide returns `beta * c`.
 ///
 /// # Panics
 /// Panics if `a.len() != b.row` or `c.len() != b.col`.
@@ -4350,34 +4392,7 @@ pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
 pub fn gevm(alpha: f64, a: &[f64], b: &Matrix, beta: f64, c: &mut [f64]) {
     assert_eq!(a.len(), b.row, "gevm: a.len() must equal b.row");
     assert_eq!(b.col, c.len(), "gevm: c.len() must equal b.col");
-    let m = 1usize;
-    let k = a.len();
-    let n = b.col;
-    let (rsa, csa) = (1isize, 1isize);
-    let (rsb, csb) = match b.shape {
-        Row => (b.col as isize, 1isize),
-        Col => (1isize, b.row as isize),
-    };
-    let (rsc, csc) = (1isize, 1isize);
-
-    unsafe {
-        matrixmultiply::dgemm(
-            m,
-            k,
-            n,
-            alpha,
-            a.as_ptr(),
-            rsa,
-            csa,
-            b.ptr(),
-            rsb,
-            csb,
-            beta,
-            c.as_mut_ptr(),
-            rsc,
-            csc,
-        )
-    }
+    matvec(&b.data, b.shape == Col, alpha, a, beta, c);
 }
 
 //fn matmul(a: &Matrix, b: &Matrix) -> Matrix {
