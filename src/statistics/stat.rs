@@ -336,105 +336,6 @@ impl Statistics for Vec<f32> {
     }
 }
 
-impl Statistics for Matrix {
-    type Array = Matrix;
-    type Value = Vec<f64>;
-
-    /// Column Mean
-    ///
-    /// # Examples
-    /// ```
-    /// #[macro_use]
-    /// extern crate peroxide;
-    /// use peroxide::fuga::*;
-    ///
-    /// fn main() {
-    ///     let m = matrix(c!(1,3,3,1), 2, 2, Col);
-    ///     assert_eq!(m.mean(), c!(2,2));
-    /// }
-    /// ```
-    fn mean(&self) -> Vec<f64> {
-        let mut container: Vec<f64> = Vec::new();
-        let c = self.col;
-
-        for i in 0..c {
-            container.push(self.col(i).mean());
-        }
-        container
-    }
-
-    /// Column variance
-    ///
-    /// # Examples
-    /// ```
-    /// #[macro_use]
-    /// extern crate peroxide;
-    /// use peroxide::fuga::*;
-    ///
-    /// fn main() {
-    ///     let m = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     assert!(nearly_eq(m.var()[0], 1));
-    /// }
-    /// ```
-    fn var(&self) -> Vec<f64> {
-        let mut container: Vec<f64> = Vec::new();
-        let c = self.col;
-
-        for i in 0..c {
-            container.push(self.col(i).var());
-        }
-        container
-    }
-
-    /// Column Standard Deviation
-    ///
-    /// # Examples
-    /// ```
-    /// #[macro_use]
-    /// extern crate peroxide;
-    /// use peroxide::fuga::*;
-    ///
-    /// fn main() {
-    ///     let m = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     assert!(nearly_eq(m.sd()[0], 1));
-    /// }
-    /// ```
-    fn sd(&self) -> Vec<f64> {
-        let mut container: Vec<f64> = Vec::new();
-        let c = self.col;
-
-        for i in 0..c {
-            container.push(self.col(i).sd());
-        }
-        container
-    }
-
-    /// Covariance Matrix (Column based)
-    ///
-    /// # Examples
-    /// ```
-    /// #[macro_use]
-    /// extern crate peroxide;
-    /// use peroxide::fuga::*;
-    ///
-    /// fn main() {
-    ///     let m = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     println!("{}", m.cov());
-    ///
-    ///     //         c[0]    c[1]
-    ///     // r[0]  1.0000 -1.0000
-    ///     // r[1] -1.0000  1.0000
-    /// }
-    /// ```
-    fn cov(&self) -> Self {
-        column_gram(self, false)
-    }
-
-    fn cor(&self) -> Self {
-        column_gram(self, true)
-    }
-}
-
 /// Scale before subtracting: even the difference of two finite values can
 /// overflow. Powers of two leave room for both sums and products.
 fn dev_params(x: &[f64]) -> (f64, f64) {
@@ -485,7 +386,7 @@ fn unscaled_cov(n: usize, pair: impl Fn(usize) -> (f64, f64)) -> f64 {
         }
     };
     let (mx, my) = (mean(|p| p.0), mean(|p| p.1));
-    // The correction makes the covariance invariant to either shift.
+    // In exact arithmetic the correction makes covariance invariant to either shift.
     // Centering both columns can itself overflow (a large entry originally
     // paired with zero). Retry one-sided and original products in that case.
     let nf = n as f64;
@@ -608,6 +509,105 @@ fn centered_moments(v1: &[f64], v2: &[f64]) -> (f64, f64, f64, f64, f64, f64) {
         1f64 / fx,
         1f64 / fy,
     )
+}
+
+impl Statistics for Matrix {
+    type Array = Matrix;
+    type Value = Vec<f64>;
+
+    /// Column Mean
+    ///
+    /// # Examples
+    /// ```
+    /// #[macro_use]
+    /// extern crate peroxide;
+    /// use peroxide::fuga::*;
+    ///
+    /// fn main() {
+    ///     let m = matrix(c!(1,3,3,1), 2, 2, Col);
+    ///     assert_eq!(m.mean(), c!(2,2));
+    /// }
+    /// ```
+    fn mean(&self) -> Vec<f64> {
+        let mut container: Vec<f64> = Vec::new();
+        let c = self.col;
+
+        for i in 0..c {
+            container.push(self.col(i).mean());
+        }
+        container
+    }
+
+    /// Column variance
+    ///
+    /// # Examples
+    /// ```
+    /// #[macro_use]
+    /// extern crate peroxide;
+    /// use peroxide::fuga::*;
+    ///
+    /// fn main() {
+    ///     let m = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
+    ///     assert!(nearly_eq(m.var()[0], 1));
+    /// }
+    /// ```
+    fn var(&self) -> Vec<f64> {
+        let mut container: Vec<f64> = Vec::new();
+        let c = self.col;
+
+        for i in 0..c {
+            container.push(self.col(i).var());
+        }
+        container
+    }
+
+    /// Column Standard Deviation
+    ///
+    /// # Examples
+    /// ```
+    /// #[macro_use]
+    /// extern crate peroxide;
+    /// use peroxide::fuga::*;
+    ///
+    /// fn main() {
+    ///     let m = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
+    ///     assert!(nearly_eq(m.sd()[0], 1));
+    /// }
+    /// ```
+    fn sd(&self) -> Vec<f64> {
+        let mut container: Vec<f64> = Vec::new();
+        let c = self.col;
+
+        for i in 0..c {
+            container.push(self.col(i).sd());
+        }
+        container
+    }
+
+    /// Covariance Matrix (Column based)
+    ///
+    /// # Examples
+    /// ```
+    /// #[macro_use]
+    /// extern crate peroxide;
+    /// use peroxide::fuga::*;
+    ///
+    /// fn main() {
+    ///     let m = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
+    ///     println!("{}", m.cov());
+    ///
+    ///     //         c[0]    c[1]
+    ///     // r[0]  1.0000 -1.0000
+    ///     // r[1] -1.0000  1.0000
+    /// }
+    /// ```
+    fn cov(&self) -> Self {
+        column_gram(self, false)
+    }
+
+    fn cor(&self) -> Self {
+        column_gram(self, true)
+    }
 }
 
 //impl Statistics for DataFrame {
