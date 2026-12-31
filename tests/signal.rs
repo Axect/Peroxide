@@ -79,6 +79,20 @@ fn tall_column_major_identity() {
 #[cfg(feature = "complex")]
 #[test]
 fn extreme_inverse() {
+    for big in [1e201, 1e308] {
+        for small in [1e-200, f64::from_bits(1)] {
+            let z = C64::new(big, small);
+            assert_eq!(
+                ifft(&[z, z.conj()]),
+                [C64::new(big, 0.), C64::new(0., small)]
+            );
+            let z = C64::new(small, big);
+            assert_eq!(
+                ifft(&[z, -z.conj()]),
+                [C64::new(0., big), C64::new(small, 0.)]
+            );
+        }
+    }
     for x in [1e308, f64::MIN_POSITIVE, f64::from_bits(1)] {
         for z in [C64::new(x, 0.), C64::new(0., x)] {
             assert_eq!(ifft(&[z, z]), [z, C64::default()]);

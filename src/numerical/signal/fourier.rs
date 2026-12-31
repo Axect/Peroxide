@@ -135,30 +135,53 @@ fn radix2(data: &mut [C], roots: &[C]) {
 
 impl Plan {
     fn inverse(&mut self, data: &mut [C]) {
-        // Leave headroom for unnormalized butterflies (including Bluestein's
-        // intermediate convolution). Scale by an exact power of two only at
-        // the extremes, so small inputs aren't divided away before summation.
+        // Bound intermediate growth before the final normalization. Bluestein
+        // also transforms a padded kernel and takes an unnormalized inverse.
         let mut peak = 0f64;
         for z in data.iter_mut() {
             peak = peak.max(z.re.abs()).max(z.im.abs());
             z.im = -z.im;
         }
-        let factor = if peak > 1e200 {
-            2f64.powi(-512)
-        } else if peak > 0. && peak < 1e-200 {
-            2f64.powi(512)
-        } else {
-            1.
-        };
+        let n = data.len();
+        let mut growth = 2. * n as f64;
+        if !n.is_power_of_two() {
+            let padded = (2 * n - 1).next_power_of_two() as f64;
+            growth *= padded * padded;
+        }
+        let mut factor = 1.;
+        if peak.is_finite() {
+            while peak > f64::MAX / growth {
+                peak *= 0.5;
+                factor *= 0.5;
+            }
+            if peak > 0. && peak < f64::MIN_POSITIVE {
+                factor = 2f64.powi(53);
+            }
+        }
+        // If scaling down would round a tiny component, transform that
+        // component separately by linearity. Only allocate in this rare case.
+        let mut residual = None;
         if factor != 1. {
-            for z in data.iter_mut() {
-                *z *= factor;
+            for (i, z) in data.iter_mut().enumerate() {
+                let scaled = *z * factor;
+                if factor < 1. && z.is_finite() && scaled / factor != *z {
+                    let tail = residual.get_or_insert_with(|| vec![C::default(); n]);
+                    tail[i] = (*z - scaled / factor) * 2f64.powi(53);
+                }
+                *z = scaled;
             }
         }
         self.forward(data);
-        let scale = 1. / (data.len() as f64 * factor);
-        for z in data {
+        let scale = 1. / (n as f64 * factor);
+        for z in data.iter_mut() {
             *z = z.conj() * scale;
+        }
+        if let Some(mut tail) = residual {
+            self.forward(&mut tail);
+            let scale = 2f64.powi(-53) / n as f64;
+            for (z, delta) in data.iter_mut().zip(tail) {
+                *z += delta.conj() * scale;
+            }
         }
     }
 }
