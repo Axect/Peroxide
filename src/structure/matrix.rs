@@ -610,7 +610,7 @@ use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterato
 use serde::{Deserialize, Serialize};
 
 pub use self::Shape::{Col, Row};
-use crate::numerical::eigen::{eigen, EigenMethod};
+use crate::numerical::eigen::jacobi_eigenvalues;
 #[cfg(feature = "O3")]
 use crate::structure::blas_lapack::{
     dgecon, dgemm, dgemv, dgeqrf, dgesvd, dgetrf, dgetri, dgetrs, dorgqr, dpotrf,
@@ -1888,8 +1888,9 @@ impl Normed for Matrix {
                 } else {
                     &a.t() * &a
                 };
-                let eig = eigen(&gram, EigenMethod::Jacobi);
-                scale * eig.eigenvalue.norm(Norm::LInf).sqrt()
+                // Only the largest eigenvalue is needed: skip eigenvectors and sorting.
+                let eig = jacobi_eigenvalues(gram);
+                scale * eig.norm(Norm::LInf).sqrt()
             }
             Norm::Lp(_) => unimplemented!(),
         }
