@@ -515,21 +515,12 @@ impl MatrixTrait for ComplexMatrix {
     /// assert_eq!(b.layout(), Col);
     /// ```
     fn change_shape(&self) -> Self {
-        assert_eq!(self.row * self.col, self.data.len());
-        // Compute offsets from coordinates. The modular permutation i * stride
-        // can overflow usize even when every matrix offset fits (e.g. wasm32).
         let (outer, inner, shape) = match self.shape {
             Shape::Row => (self.row, self.col, Shape::Col),
             Shape::Col => (self.col, self.row, Shape::Row),
         };
-        let mut data = Vec::with_capacity(self.data.len());
-        if !self.data.is_empty() {
-            for j in 0..inner {
-                data.extend((0..outer).map(|i| self.data[i * inner + j]));
-            }
-        }
-        ComplexMatrix {
-            data,
+        Self {
+            data: crate::structure::matrix::reorder(&self.data, outer, inner),
             row: self.row,
             col: self.col,
             shape,
@@ -558,7 +549,17 @@ impl MatrixTrait for ComplexMatrix {
     /// assert_eq!(a.layout(), Col);
     /// ```
     fn change_shape_mut(&mut self) {
-        *self = self.change_shape();
+        if self.row == self.col {
+            crate::structure::matrix::reorder_square(&mut self.data, self.row);
+        } else if self.row.min(self.col) > 1 {
+            *self = self.change_shape();
+            return;
+        }
+        self.shape = if self.shape == Shape::Row {
+            Shape::Col
+        } else {
+            Shape::Row
+        };
     }
 
     /// Spread data(1D vector) to 2D formatted String
@@ -750,9 +751,15 @@ impl MatrixTrait for ComplexMatrix {
     /// assert_eq!(a.transpose(), a_t);
     /// ```
     fn transpose(&self) -> Self {
-        match self.shape {
-            Shape::Row => cmatrix(self.data.clone(), self.col, self.row, Shape::Col),
-            Shape::Col => cmatrix(self.data.clone(), self.col, self.row, Shape::Row),
+        Self {
+            data: self.data.clone(),
+            row: self.col,
+            col: self.row,
+            shape: if self.shape == Shape::Row {
+                Shape::Col
+            } else {
+                Shape::Row
+            },
         }
     }
 

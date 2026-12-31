@@ -1084,6 +1084,43 @@ impl PartialEq for Matrix {
     }
 }
 
+// Change physical storage order without transposing the logical matrix.
+// Group nearby source rows so a wide stride does not repeatedly evict
+// cache lines before the next column can use them.
+pub(crate) fn reorder<T: Copy + Default>(src: &[T], outer: usize, inner: usize) -> Vec<T> {
+    if src.is_empty() || outer == 1 || inner == 1 {
+        return src.to_vec();
+    }
+    if outer.min(inner) < 16 || src.len() < 4096 {
+        let mut out = Vec::with_capacity(src.len());
+        for j in 0..inner {
+            out.extend((0..outer).map(|i| src[i * inner + j]));
+        }
+        return out;
+    }
+    let mut out = vec![T::default(); src.len()];
+    for first in (0..outer).step_by(32) {
+        let end = (first + 32).min(outer);
+        for (j, dst) in out.chunks_exact_mut(outer).enumerate() {
+            for (i, slot) in dst[first..end].iter_mut().enumerate() {
+                *slot = src[(first + i) * inner + j];
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn reorder_square<T>(data: &mut [T], n: usize) {
+    for base in (0..n).step_by(32) {
+        let end = (base + 32).min(n);
+        for j in base..n {
+            for i in base..end.min(j) {
+                data.swap(i * n + j, j * n + i);
+            }
+        }
+    }
+}
+
 /// Main matrix structure
 #[allow(dead_code)]
 impl MatrixTrait for Matrix {
@@ -1143,22 +1180,12 @@ impl MatrixTrait for Matrix {
     /// assert_eq!(b.layout(), Col);
     /// ```
     fn change_shape(&self) -> Self {
-        // Compute offsets from coordinates. The modular permutation i * stride
-        // can overflow usize even when every matrix offset fits (e.g. wasm32).
         let (outer, inner, shape) = match self.shape {
             Row => (self.row, self.col, Col),
             Col => (self.col, self.row, Row),
         };
-        let mut data = Vec::with_capacity(self.data.len());
-        if !self.data.is_empty() {
-            for j in 0..inner {
-                for i in 0..outer {
-                    data.push(self.data[i * inner + j]);
-                }
-            }
-        }
         Self {
-            data,
+            data: reorder(&self.data, outer, inner),
             shape,
             row: self.row,
             col: self.col,
@@ -1179,7 +1206,13 @@ impl MatrixTrait for Matrix {
     /// assert_eq!(b.layout(), Col);
     /// ```
     fn change_shape_mut(&mut self) {
-        *self = self.change_shape();
+        if self.row == self.col {
+            reorder_square(&mut self.data, self.row);
+        } else if self.row.min(self.col) > 1 {
+            *self = self.change_shape();
+            return;
+        }
+        self.shape = if self.shape == Row { Col } else { Row };
     }
 
     /// Spread data(1D vector) to 2D formatted String
@@ -1355,9 +1388,11 @@ impl MatrixTrait for Matrix {
     /// println!("{}", a); // [[1,3],[2,4]]
     /// ```
     fn transpose(&self) -> Self {
-        match self.shape {
-            Row => matrix(self.data.clone(), self.col, self.row, Col),
-            Col => matrix(self.data.clone(), self.col, self.row, Row),
+        Self {
+            data: self.data.clone(),
+            row: self.col,
+            col: self.row,
+            shape: if self.shape == Row { Col } else { Row },
         }
     }
 
