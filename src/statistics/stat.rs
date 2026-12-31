@@ -427,34 +427,187 @@ impl Statistics for Matrix {
     /// }
     /// ```
     fn cov(&self) -> Self {
-        let c = self.col;
-
-        let mut m: Self = matrix(vec![0f64; c * c], c, c, self.shape);
-
-        for i in 0..c {
-            let m1 = self.col(i);
-            for j in 0..c {
-                let m2 = self.col(j);
-                m[(i, j)] = cov(&m1, &m2);
-            }
-        }
-        m
+        column_gram(self, false)
     }
 
     fn cor(&self) -> Self {
-        let c = self.col;
-
-        let mut m: Self = matrix(vec![0f64; c * c], c, c, self.shape);
-
-        for i in 0..c {
-            let m1 = self.col(i);
-            for j in 0..c {
-                let m2 = self.col(j);
-                m[(i, j)] = cor(&m1, &m2);
-            }
-        }
-        m
+        column_gram(self, true)
     }
+}
+
+/// Scale before subtracting: even the difference of two finite values can
+/// overflow. Powers of two leave room for both sums and products.
+fn dev_params(x: &[f64]) -> (f64, f64) {
+    let peak = x.iter().fold(0f64, |acc, v| acc.max(v.abs()));
+    // Allow headroom for n squared deviations and the mean correction,
+    // without shrinking unrelated, small cross-products more than needed.
+    let factor = if peak > 0. && peak.is_finite() {
+        let exponent = peak.log2().ceil() as i32;
+        let upper = 508 - (x.len().next_power_of_two().trailing_zeros() as i32 + 1) / 2;
+        2f64.powi(exponent.clamp(-440, upper) - exponent)
+    } else {
+        1.
+    };
+    let origin = x.first().copied().unwrap_or(0.) * factor;
+    let mean = origin + x.iter().map(|v| v * factor - origin).sum::<f64>() / x.len() as f64;
+    (mean, factor)
+}
+
+fn sample_cov(g: f64, n: f64, inv_x: f64, inv_y: f64, original: impl FnOnce() -> f64) -> f64 {
+    // Large entries in different rows can force both columns to scale down
+    // even when the only overlapping products are tiny. Recover those terms
+    // from the original observations, not the already rounded deviations.
+    // Do not infer the loss from the final sum: other terms may survive.
+    if inv_x > 1. || inv_y > 1. {
+        let raw = original();
+        if raw.is_finite() {
+            return raw;
+        }
+    }
+    let value = g / (n - 1.);
+    let combined = inv_x * inv_y;
+    if combined.is_normal() {
+        value * combined
+    } else {
+        value * inv_x * inv_y
+    }
+}
+
+fn unscaled_cov(n: usize, pair: impl Fn(usize) -> (f64, f64)) -> f64 {
+    // Preserve exact cancellation of opposite terms. Only move division
+    // inside the sum if the sum itself overflows.
+    let mean = |coordinate: fn((f64, f64)) -> f64| {
+        let sum: f64 = (0..n).map(|i| coordinate(pair(i))).sum();
+        if sum.is_finite() {
+            sum / n as f64
+        } else {
+            (0..n).map(|i| coordinate(pair(i)) / n as f64).sum()
+        }
+    };
+    let (mx, my) = (mean(|p| p.0), mean(|p| p.1));
+    // The correction makes the covariance invariant to either shift.
+    // Centering both columns can itself overflow (a large entry originally
+    // paired with zero). Retry one-sided and original products in that case.
+    let nf = n as f64;
+    for (ox, oy) in [(mx, my), (mx, 0.), (0., my), (0., 0.)] {
+        let (mut sx, mut sy, mut xy) = (0., 0., 0.);
+        for i in 0..n {
+            let (a, b) = pair(i);
+            let (a, b) = (a - ox, b - oy);
+            sx += a;
+            sy += b;
+            xy += a * b;
+        }
+        let cov = (xy - (sx / nf) * sy) / (nf - 1.);
+        if cov.is_finite() {
+            return cov;
+        }
+    }
+    f64::NAN
+}
+
+/// Clamp a rounded diagonal second moment at zero, keeping NaN.
+fn nonneg(x: f64) -> f64 {
+    if x < 0f64 {
+        0f64
+    } else {
+        x
+    }
+}
+
+/// Pearson correlation from (scaled, centered) second moments.
+fn normalize_cor(g: f64, g_ii: f64, g_jj: f64) -> f64 {
+    let (a, b) = (nonneg(g_ii), nonneg(g_jj));
+    // Avoid an extra rounding step when possible. Use separate square
+    // roots if the product overflows or loses precision near underflow.
+    let p = a * b;
+    let denom = if p.is_normal() {
+        p.sqrt()
+    } else {
+        a.sqrt() * b.sqrt()
+    };
+    (g / denom).clamp(-1f64, 1f64)
+}
+
+/// Compute only the upper triangle of the centered Gram matrix. Subtract
+/// the residual mean product to correct for rounding in the first pass.
+fn column_gram(m: &Matrix, correlation: bool) -> Matrix {
+    let (n, c) = (m.row, m.col);
+    if c == 0 {
+        return matrix(Vec::<f64>::new(), 0, 0, m.shape);
+    }
+    assert_ne!(n, 1);
+
+    // Column-major copy, centered and scaled in place.
+    let mut dev = match m.shape {
+        Shape::Col => m.data.clone(),
+        Shape::Row => m.change_shape().into_vec(),
+    };
+    let nf = n as f64;
+    let mut sums = vec![0f64; c];
+    let mut inv = vec![1f64; c];
+    // `max(1)` only guards the empty (n = 0) case, which yields no chunks.
+    for (j, col) in dev.chunks_exact_mut(n.max(1)).enumerate() {
+        let (mean, f) = dev_params(col);
+        let mut s = 0f64;
+        for v in col.iter_mut() {
+            *v = *v * f - mean;
+            s += *v;
+        }
+        sums[j] = s;
+        inv[j] = 1f64 / f;
+    }
+    let dot = |i: usize, j: usize| -> f64 {
+        let (a, b) = (&dev[i * n..(i + 1) * n], &dev[j * n..(j + 1) * n]);
+        crate::structure::vector::dot_f64_unrolled(a, b) - (sums[i] / nf) * sums[j]
+    };
+    let diag: Vec<f64> = (0..c).map(|i| nonneg(dot(i, i))).collect();
+
+    let mut out = vec![0f64; c.checked_mul(c).expect("covariance size overflow")];
+    for i in 0..c {
+        for j in i..c {
+            let g = if i == j { diag[i] } else { dot(i, j) };
+            let v = if correlation {
+                normalize_cor(g, diag[i], diag[j])
+            } else {
+                sample_cov(g, nf, inv[i], inv[j], || {
+                    unscaled_cov(n, |r| (m[(r, i)], m[(r, j)]))
+                })
+            };
+            out[i * c + j] = v;
+            out[j * c + i] = v;
+        }
+    }
+    matrix(out, c, c, m.shape)
+}
+
+/// Corrected two-pass centered moments `(sxy, sxx, syy, n, inv_x, inv_y)`
+/// over the common prefix of `v1` and `v2`.
+fn centered_moments(v1: &[f64], v2: &[f64]) -> (f64, f64, f64, f64, f64, f64) {
+    let n = v1.len().min(v2.len());
+    assert_ne!(n, 1);
+    let (x, y) = (&v1[..n], &v2[..n]);
+    let (mx, fx) = dev_params(x);
+    let (my, fy) = dev_params(y);
+    let (mut sx, mut sy, mut sxy, mut sxx, mut syy) = (0f64, 0f64, 0f64, 0f64, 0f64);
+    for (a, b) in x.iter().zip(y) {
+        let dx = a * fx - mx;
+        let dy = b * fy - my;
+        sx += dx;
+        sy += dy;
+        sxy += dx * dy;
+        sxx += dx * dx;
+        syy += dy * dy;
+    }
+    let nf = n as f64;
+    (
+        sxy - (sx / nf) * sy,
+        nonneg(sxx - (sx / nf) * sx),
+        nonneg(syy - (sy / nf) * sy),
+        nf,
+        1f64 / fx,
+        1f64 / fy,
+    )
 }
 
 //impl Statistics for DataFrame {
@@ -510,19 +663,10 @@ impl Statistics for Matrix {
 /// }
 /// ```
 pub fn cov(v1: &[f64], v2: &[f64]) -> f64 {
-    let mut ss = 0f64;
-    let mut sx = 0f64;
-    let mut sy = 0f64;
-    let mut l = 0f64;
-
-    for (x, y) in v1.iter().zip(v2) {
-        ss += x * y;
-        sx += *x;
-        sy += *y;
-        l += 1f64;
-    }
-    assert_ne!(l, 1f64);
-    (ss / l - (sx * sy) / (l.powf(2f64))) * l / (l - 1f64)
+    let (sxy, _, _, n, inv_x, inv_y) = centered_moments(v1, v2);
+    sample_cov(sxy, n, inv_x, inv_y, || {
+        unscaled_cov(v1.len().min(v2.len()), |i| (v1[i], v2[i]))
+    })
 }
 
 /// Pearson's correlation coefficient
@@ -540,7 +684,14 @@ pub fn cov(v1: &[f64], v2: &[f64]) -> f64 {
 /// }
 /// ```
 pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
-    cov(v1, v2) / (v1.sd() * v2.sd())
+    if v1.len() == v2.len() {
+        let (sxy, sxx, syy, _, _, _) = centered_moments(v1, v2);
+        normalize_cor(sxy, sxx, syy)
+    } else {
+        // Mismatched lengths: covariance of the common prefix over the
+        // standard deviations of the full inputs.
+        cov(v1, v2) / (v1.sd() * v2.sd())
+    }
 }
 
 /// R like linear regression
