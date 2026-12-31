@@ -1039,25 +1039,13 @@ pub fn complex_rbind(m1: ComplexMatrix, m2: ComplexMatrix) -> Result<ComplexMatr
 
 impl MatrixProduct for ComplexMatrix {
     fn kronecker(&self, other: &Self) -> Self {
-        let r1 = self.row;
-        let c1 = self.col;
-
-        let mut result = self[(0, 0)] * other;
-
-        for j in 1..c1 {
-            let n = self[(0, j)] * other;
-            result = complex_cbind(result, n).unwrap();
+        let (data, row, col, shape) = crate::structure::matrix::kron_data(self, other, other.shape);
+        Self {
+            data,
+            row,
+            col,
+            shape,
         }
-
-        for i in 1..r1 {
-            let mut m = self[(i, 0)] * other;
-            for j in 1..c1 {
-                let n = self[(i, j)] * other;
-                m = complex_cbind(m, n).unwrap();
-            }
-            result = complex_rbind(result, m).unwrap();
-        }
-        result
     }
 
     fn hadamard(&self, other: &Self) -> Self {
