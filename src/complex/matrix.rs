@@ -2224,8 +2224,8 @@ impl LinearAlgebra<ComplexMatrix> for ComplexMatrix {
 
         for i in 0..self.row {
             for j in i..self.col {
-                if (!nearly_eq(self[(i, j)].re, self[(j, i)].re))
-                    && (!nearly_eq(self[(i, j)].im, self[(j, i)].im))
+                if !nearly_eq(self[(i, j)].re, self[(j, i)].re)
+                    || !nearly_eq(self[(i, j)].im, self[(j, i)].im)
                 {
                     return false;
                 }
