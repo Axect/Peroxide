@@ -1,3 +1,24 @@
+# Release 0.45.0 (2026-12-31)
+
+This release adds signal processing and speeds up large dense polynomial products ([#164](https://github.com/Axect/Peroxide/pull/164)).
+
+## New features
+
+- Add `numerical::signal`, also exported by `prelude` and `fuga` ([#68](https://github.com/Axect/Peroxide/issues/68)). Thanks to [@NoeMurr](https://github.com/NoeMurr) for the proposal.
+  - `conv` and `conv2` compute real linear convolution without optional features. `ConvMode::Full` returns all samples, `Same` keeps the first input's shape, and `Valid` keeps only complete overlaps.
+  - `num-complex` enables `fft` and `ifft`. `complex` also enables `fft2` and `ifft2` for `ComplexMatrix`. The forward transform is unnormalized and the inverse divides by the number of samples.
+  - The built-in FFT supports arbitrary lengths via radix-2 and Bluestein's algorithm. The optional `rustfft` feature selects RustFFT instead and enables `complex`.
+
+## Performance
+
+- `Polynomial * Polynomial` and `conv` can use FFT convolution for large dense inputs in O(n log n) time ([#45](https://github.com/Axect/Peroxide/issues/45)). Thanks to [@jonasvanderschaaf](https://github.com/jonasvanderschaaf) for the suggestion.
+  - Small products, narrow output windows and some numerically sensitive cases still use direct summation. `conv2` uses direct summation.
+  - FFT multiplication can change interior coefficients through roundoff, especially when terms cancel. The first and last nonzero input coefficients are multiplied directly to preserve the product boundaries.
+
+## Bug fixes
+
+- Avoid index overflow when changing the storage order of a real `Matrix` on 32-bit targets, including wasm32.
+
 # Release 0.44.1 (2026-12-30)
 
 This release fixes silently wrong results of `integrate` for reversed intervals, and of matrix operations in multi-threaded programs if OpenBLAS was built with `OPENBLAS_NUM_THREADS=1`. It also speeds up adaptive integration.
