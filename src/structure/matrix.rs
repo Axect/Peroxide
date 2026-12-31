@@ -5074,9 +5074,11 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
     let n = d.len();
     let max_iter = 60 * n;
     let mut iter = 0;
-    // Rotations of a Golub-Kahan step, applied to V and U after the step
-    let mut rot_v = vec![(0f64, 0f64); n - 1];
-    let mut rot_u = vec![(0f64, 0f64); n - 1];
+    // Short columns already fit in cache. Apply their rotations directly
+    // and reserve chain buffers only for the longer side(s).
+    const BLOCK_AT: usize = 96;
+    let mut rot_v = vec![(0., 0.); if n >= BLOCK_AT { n - 1 } else { 0 }];
+    let mut rot_u = vec![(0., 0.); if m >= BLOCK_AT { n - 1 } else { 0 }];
 
     let mut hi = n - 1;
     while hi > 0 {
@@ -5148,7 +5150,11 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
             e[k] = c * e[k] - s * d[k];
             z = s * d[k + 1];
             d[k + 1] *= c;
-            rot_v[k] = (c, s);
+            if rot_v.is_empty() {
+                rotate(v, n, (k, k + 1), (c, s));
+            } else {
+                rot_v[k] = (c, s);
+            }
 
             let (c, s, r) = givens(y, z);
             d[k] = r;
@@ -5159,10 +5165,18 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
                 z = s * e[k + 1];
                 e[k + 1] *= c;
             }
-            rot_u[k] = (c, s);
+            if rot_u.is_empty() {
+                rotate(u, m, (k, k + 1), (c, s));
+            } else {
+                rot_u[k] = (c, s);
+            }
         }
-        rotate_chain(v, n, lo, &rot_v[lo..hi]);
-        rotate_chain(u, m, lo, &rot_u[lo..hi]);
+        if !rot_v.is_empty() {
+            rotate_chain(v, n, lo, &rot_v[lo..hi]);
+        }
+        if !rot_u.is_empty() {
+            rotate_chain(u, m, lo, &rot_u[lo..hi]);
+        }
     }
 }
 
@@ -5174,23 +5188,28 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], u: &mut [f64], v: &mut [f64], m: us
 fn rotate_chain(mat: &mut [f64], row: usize, lo: usize, rot: &[(f64, f64)]) {
     const BLOCK: usize = 16;
     let cols = &mut mat[lo * row..(lo + rot.len() + 1) * row];
-    let mut r0 = 0;
-    while r0 < row {
-        let len = min(BLOCK, row - r0);
-        let mut x = [0f64; BLOCK];
-        let x = &mut x[..len];
-        x.copy_from_slice(&cols[r0..r0 + len]);
+    let full = row / BLOCK * BLOCK;
+    for r0 in (0..full).step_by(BLOCK) {
+        let mut x = [0.; BLOCK];
+        x.copy_from_slice(&cols[r0..r0 + BLOCK]);
         for (k, &(c, s)) in rot.iter().enumerate() {
             let (head, tail) = cols.split_at_mut((k + 1) * row);
-            let out = &mut head[k * row + r0..][..len];
-            let y = &tail[r0..r0 + len];
-            for ((x_i, o_i), &y_i) in x.iter_mut().zip(out).zip(y) {
-                *o_i = c * *x_i + s * y_i;
-                *x_i = c * y_i - s * *x_i;
+            let out = &mut head[k * row + r0..][..BLOCK];
+            let y = &tail[r0..r0 + BLOCK];
+            for i in 0..BLOCK {
+                out[i] = c * x[i] + s * y[i];
+                x[i] = c * y[i] - s * x[i];
             }
         }
-        cols[rot.len() * row + r0..][..len].copy_from_slice(x);
-        r0 += len;
+        cols[rot.len() * row + r0..][..BLOCK].copy_from_slice(&x);
+    }
+    if full < row {
+        for (k, &(c, s)) in rot.iter().enumerate() {
+            let (x, y) = two_cols(cols, row, k, k + 1);
+            for (p, q) in x[full..].iter_mut().zip(&mut y[full..]) {
+                (*p, *q) = (c * *p + s * *q, c * *q - s * *p);
+            }
+        }
     }
 }
 
