@@ -153,6 +153,7 @@ fn radix2(data: &mut [C], roots: &[C]) {
     }
 }
 
+#[cfg(feature = "num-complex")]
 impl Plan {
     fn inverse(&mut self, data: &mut [C]) {
         // Bound intermediate growth before the final normalization. Bluestein
