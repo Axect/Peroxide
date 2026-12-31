@@ -605,11 +605,7 @@ use self::csv::{ReaderBuilder, StringRecord, WriterBuilder};
 #[cfg(feature = "O3")]
 extern crate blas;
 #[cfg(feature = "O3")]
-extern crate lapack;
-#[cfg(feature = "O3")]
-use blas::{daxpy, dgemm, dgemv};
-#[cfg(feature = "O3")]
-use lapack::{dgecon, dgeqrf, dgesvd, dgetrf, dgetri, dgetrs, dorgqr, dpotrf};
+use blas::daxpy;
 #[cfg(feature = "parallel")]
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 #[cfg(feature = "serde")]
@@ -617,6 +613,10 @@ use serde::{Deserialize, Serialize};
 
 pub use self::Shape::{Col, Row};
 use crate::numerical::eigen::{eigen, EigenMethod};
+#[cfg(feature = "O3")]
+use crate::structure::blas_lapack::{
+    dgecon, dgemm, dgemv, dgeqrf, dgesvd, dgetrf, dgetri, dgetrs, dorgqr, dpotrf,
+};
 use crate::structure::dataframe::{Series, TypedVector};
 use crate::structure::vector::dot_f64_unrolled;
 #[cfg(feature = "parallel")]

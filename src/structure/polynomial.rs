@@ -242,6 +242,11 @@ impl Polynomial {
         assert_eq!(other.coef.len(), 2usize);
         assert_eq!(other.coef[0], 1.0f64);
 
+        // The quotient of a constant is the zero polynomial
+        if self.coef.len() == 1 {
+            return (Self::new(vec![0f64]), self.coef[0]);
+        }
+
         let mut coef = vec![0f64; self.coef.len() - 1];
         coef[0] = self.coef[0];
 
@@ -391,7 +396,11 @@ impl Div<Polynomial> for Polynomial {
     fn div(self, other: Self) -> Self::Output {
         let l1 = self.coef.len();
         let l2 = other.coef.len();
-        assert!(l1 >= l2);
+
+        // The divisor has a higher degree, so nothing is divided
+        if l1 < l2 {
+            return (poly(vec![0f64]), self);
+        }
 
         let mut temp = self.clone();
         let mut quot_vec: Vec<f64> = Vec::new();
@@ -415,7 +424,12 @@ impl Div<Polynomial> for Polynomial {
             temp = poly(temp_vec);
         }
 
-        let rem = temp;
+        // The remainder of a division by a constant is the zero polynomial
+        let rem = if temp.coef.is_empty() {
+            poly(vec![0f64])
+        } else {
+            temp
+        };
 
         (poly(quot_vec), rem)
     }
@@ -467,8 +481,9 @@ impl Mul<Polynomial> for f64 {
 impl PowOps for Polynomial {
     type Float = f64;
     fn powi(&self, n: i32) -> Self {
-        let mut result = self.clone();
-        for _i in 0..n - 1 {
+        assert!(n >= 0, "A polynomial has no negative powers");
+        let mut result = Self::new(vec![1f64]);
+        for _i in 0..n {
             result = result * self.clone();
         }
         result
@@ -499,6 +514,10 @@ pub trait Calculus {
 impl Calculus for Polynomial {
     fn derivative(&self) -> Self {
         let l = self.coef.len() - 1;
+        // The derivative of a constant is the zero polynomial
+        if l == 0 {
+            return Self::new(vec![0f64]);
+        }
         let mut result = vec![0f64; l];
 
         for (i, slot) in result.iter_mut().enumerate() {

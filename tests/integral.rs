@@ -326,3 +326,184 @@ fn test_qags_complex() {
     assert_close(r.re, 1.809048475800544);
     assert_close(r.im, 0.620536603446763);
 }
+
+fn count_evaluations(
+    f: impl Fn(f64) -> f64,
+    interval: (f64, f64),
+    method: Integral,
+) -> (f64, usize) {
+    let count = Cell::new(0usize);
+    let g = |x: f64| {
+        count.set(count.get() + 1);
+        f(x)
+    };
+    let result = integrate(g, interval, method);
+    (result, count.get())
+}
+
+#[test]
+fn test_tolerance_below_rounding_errors() {
+    // These used to bisect up to 2^20 times
+    for m in gk_methods(1e-16) {
+        let (s, n) = count_evaluations(|x| x.powi(3), (-1.0, 1.1), m);
+        assert_close(s, (1.1f64.powi(4) - 1.0) / 4.0);
+        assert!(n < 1000, "{:?}: {} evaluations", m, n);
+        // The integral is 0, so the relative tolerance is as well
+        let (s, n) = count_evaluations(f64::sin, (0.0, 2.0 * PI), m);
+        assert_close(s, 0.0);
+        assert!(n < 1000, "{:?}: {} evaluations", m, n);
+        let (s, n) = count_evaluations(|x| 1.0 / (1e-6 + x * x), (-1.0, 1.0), m);
+        assert!((s / (2e3 * 1e3f64.atan()) - 1.0).abs() < 1e-14);
+        assert!(n < 10000, "{:?}: {} evaluations", m, n);
+    }
+}
+
+#[test]
+fn test_tails_do_not_need_relative_precision() {
+    let inf = f64::INFINITY;
+    for m in gk_methods(1e-10) {
+        for interval in [(-10.0, 10.0), (-inf, inf)] {
+            let (s, n) = count_evaluations(|x| (-x * x).exp(), interval, m);
+            assert_close(s, PI.sqrt());
+            assert!(n < 1000, "{:?}, {:?}: {} evaluations", interval, m, n);
+        }
+    }
+}
+
+#[test]
+fn test_reversed_interval() {
+    // Reversed intervals used to be never bisected
+    for m in gk_methods(1e-12) {
+        let forward: f64 = integrate(|x: f64| (50.0 * x).cos(), (0.0, 1.0), m);
+        let backward: f64 = integrate(|x: f64| (50.0 * x).cos(), (1.0, 0.0), m);
+        assert_close(forward, 50f64.sin() / 50.0);
+        assert_close(backward, -forward);
+    }
+}
+
+#[test]
+fn test_error_after_a_large_cancelled_estimate() {
+    // The first estimate is dominated by a peak that is much larger than the integral
+    let f = |x: f64| 1e12 * (50.0 * PI * x).cos() + x.sqrt();
+    for m in gk_methods(1e-6) {
+        let s: f64 = integrate(f, (0.0, 1.0), m);
+        assert!((s - 2.0 / 3.0).abs() < 1e-2, "{:?}: {}", m, s);
+    }
+}
+
+#[test]
+fn test_isolated_non_finite_value() {
+    // The midpoint is a node, but not after the first bisection
+    let f = |x: f64| if x == 0.5 { f64::NAN } else { x };
+    for m in gk_methods(1e-10) {
+        assert_close(integrate(f, (0.0, 1.0), m), 0.5);
+    }
+}
+
+#[test]
+fn test_error_estimate_around_a_kink() {
+    // Gauss and Kronrod sums agree by chance for some positions of the kink
+    for tol in [1e-4, 1e-6, 1e-8] {
+        for m in gk_methods(tol) {
+            let missed = (0..1000)
+                .map(|i| (i as f64 + 0.1234) / 1000.0)
+                .filter(|&c| {
+                    let s: f64 = integrate(|x: f64| (x - c).abs(), (0.0, 1.0), m);
+                    let exact = (c * c + (1.0 - c) * (1.0 - c)) / 2.0;
+                    (s - exact).abs() > tol * exact
+                })
+                .count();
+            assert!(missed < 40, "{:?}: {} of 1000", m, missed);
+        }
+    }
+}
+
+#[test]
+fn test_oscillation_close_to_overflow() {
+    // The integral of |f| over the weights overflows, but not the integral of f
+    let exact = 1.7e308 * (50f64.sin() / 50.0);
+    for m in gk_methods(1e-10) {
+        let s: f64 = integrate(|x: f64| 1.7e308 * (50.0 * x).cos(), (0.0, 1.0), m);
+        assert!((s / exact - 1.0).abs() < 1e-9, "{:?}: {:e}", m, s);
+    }
+}
+
+#[test]
+fn test_huge_values_and_bounds() {
+    for m in gk_methods(1e-10) {
+        // The integral of |f| overflows
+        let f = |x: f64| if x < 0.3 { -6e307 } else { 6e307 };
+        let s: f64 = integrate(f, (-2.0, 2.0), m);
+        assert!((s / (-0.6 * 6e307) - 1.0).abs() < 1e-5, "{:?}: {:e}", m, s);
+        // a + b or b - a overflows
+        assert_close(
+            integrate(|x: f64| 1.0 / x, (1e308, 1.1e308), m),
+            1.1f64.ln(),
+        );
+        let f = |x: f64| 1e-308 * (x / 1e308).cos();
+        assert_close(
+            integrate(f, (-1e308, 1.5e308), m),
+            1f64.sin() + 1.5f64.sin(),
+        );
+    }
+}
+
+#[test]
+fn test_noise_does_not_exhaust_memory() {
+    // Every subinterval would need more bisections, up to 2^40 in total
+    let noise = |x: f64| ((x * 1e6).sin() * 43758.5453).fract();
+    let (s, n) = count_evaluations(noise, (0.0, 1.0), G7K15(1e-12, 40));
+    assert!(s.is_finite());
+    assert!(n < 40_000_000, "{} evaluations", n);
+}
+
+#[test]
+fn test_tiny_interval() {
+    for i in [1, 3] {
+        let a = f64::from_bits((1 << 52) + i);
+        let b = f64::from_bits(a.to_bits() + 2);
+        let s: f64 = integrate(|_: f64| 1e307, (a, b), G7K15R(1e-10, 20));
+        assert!(
+            (s / ((b - a) * 1e307) - 1.0).abs() < 1e-12,
+            "{}: {:e}",
+            i,
+            s
+        );
+    }
+}
+
+#[test]
+fn test_newton_cotes_away_from_zero() {
+    // The interpolating polynomial used to lose all digits on these intervals
+    for (a, b) in [
+        (1f64, 2f64),
+        (10f64, 11f64),
+        (-101f64, -100f64),
+        (2f64, 1f64),
+    ] {
+        let exact = a.cos() - b.cos();
+        for n in [8, 10, 12] {
+            let r: f64 = integrate(|x: f64| x.sin(), (a, b), NewtonCotes(n));
+            assert!(
+                (r - exact).abs() < 1e-10,
+                "({}, {}), n = {}: {:e}",
+                a,
+                b,
+                n,
+                r - exact
+            );
+        }
+    }
+}
+
+#[test]
+fn test_newton_cotes_stays_in_the_interval() {
+    // 0.25 - 0.15 is less than 0.1, where the square root is NaN
+    let f = |x: f64| (x - 0.1).sqrt() + (0.4 - x).sqrt();
+    for interval in [(0.1, 0.4), (0.4, 0.1)] {
+        for n in 1..12 {
+            let r: f64 = integrate(f, interval, NewtonCotes(n));
+            assert!(r.is_finite(), "{:?}, n = {}", interval, n);
+        }
+    }
+}
