@@ -118,7 +118,26 @@ pub trait ODEProblem {
 ///
 /// Implement this trait to define your own ODE integrator.
 pub trait ODEIntegrator {
+    /// Advance `y` by one step and return the step size for the next step.
+    ///
+    /// An adaptive integrator can advance `y` by less than `dt`. Use `step_with_size` to get the
+    /// step size that was used.
     fn step<P: ODEProblem>(&self, problem: &P, t: f64, y: &mut [f64], dt: f64) -> Result<f64>;
+
+    /// Same as `step`, but return the step size that was used and the step size for the next step.
+    ///
+    /// The default implementation assumes that `step` advances `y` by `dt`. Override it if your
+    /// integrator can use a different step size.
+    fn step_with_size<P: ODEProblem>(
+        &self,
+        problem: &P,
+        t: f64,
+        y: &mut [f64],
+        dt: f64,
+    ) -> Result<(f64, f64)> {
+        let dt_next = self.step(problem, t, y, dt)?;
+        Ok((dt, dt_next))
+    }
 }
 
 /// Enum for ODE errors.
@@ -238,11 +257,11 @@ impl<I: ODEIntegrator> ODESolver for BasicODESolver<I> {
         let mut y_vec = vec![y.clone()];
 
         while t < t_span.1 {
-            let dt_step = self.integrator.step(problem, t, &mut y, dt)?;
-            t += dt;
+            let (dt_used, dt_next) = self.integrator.step_with_size(problem, t, &mut y, dt)?;
+            t += dt_used;
             t_vec.push(t);
             y_vec.push(y.clone());
-            dt = dt_step;
+            dt = dt_next;
         }
 
         Ok((t_vec, y_vec))
@@ -300,6 +319,17 @@ pub trait ButcherTableau {
 
 impl<BU: ButcherTableau> ODEIntegrator for BU {
     fn step<P: ODEProblem>(&self, problem: &P, t: f64, y: &mut [f64], dt: f64) -> Result<f64> {
+        let (_, dt_next) = self.step_with_size(problem, t, y, dt)?;
+        Ok(dt_next)
+    }
+
+    fn step_with_size<P: ODEProblem>(
+        &self,
+        problem: &P,
+        t: f64,
+        y: &mut [f64],
+        dt: f64,
+    ) -> Result<(f64, f64)> {
         let n = y.len();
         let mut iter_count = 0usize;
         let mut dt = dt;
@@ -346,7 +376,7 @@ impl<BU: ButcherTableau> ODEIntegrator for BU {
                         }
                         y[i] += dt * s;
                     }
-                    return Ok(new_dt);
+                    return Ok((dt, new_dt));
                 } else {
                     iter_count += 1;
                     if iter_count >= self.max_step_iter() {
@@ -362,7 +392,7 @@ impl<BU: ButcherTableau> ODEIntegrator for BU {
                     }
                     y[i] += dt * s;
                 }
-                return Ok(dt);
+                return Ok((dt, dt));
             }
         }
     }
@@ -473,13 +503,13 @@ impl ButcherTableau for RK5 {
         ],
     ];
     const BU: &'static [f64] = &[
-        5179.0 / 57600.0,
+        35.0 / 384.0,
         0.0,
-        7571.0 / 16695.0,
-        393.0 / 640.0,
-        -92097.0 / 339200.0,
-        187.0 / 2100.0,
-        1.0 / 40.0,
+        500.0 / 1113.0,
+        125.0 / 192.0,
+        -2187.0 / 6784.0,
+        11.0 / 84.0,
+        0.0,
     ];
     const BE: &'static [f64] = &[];
 }
@@ -906,14 +936,15 @@ impl ButcherTableau for TSIT45 {
         2.324710524099774,
         0.0,
     ];
+    // Tsitouras gives the coefficients of the error estimate, BU - BE
     const BE: &'static [f64] = &[
-        0.001780011052226,
-        0.000816434459657,
-        -0.007880878010262,
-        0.144711007173263,
-        -0.582357165452555,
-        0.458082105929187,
-        1.0 / 66.0,
+        Self::BU[0] - 0.001780011052226,
+        Self::BU[1] - 0.000816434459657,
+        Self::BU[2] + 0.007880878010262,
+        Self::BU[3] - 0.144711007173263,
+        Self::BU[4] + 0.582357165452555,
+        Self::BU[5] - 0.458082105929187,
+        Self::BU[6] + 1.0 / 66.0,
     ];
 
     fn tol(&self) -> f64 {
@@ -1267,7 +1298,7 @@ impl ODEIntegrator for GL4 {
 
                     for i in 0..n {
                         y1[i] = y[i] + dt * (A11 * k1[i] + A12 * k2[i]);
-                        y2[i] = y[i] + dt * (A11 * k1[i] + A12 * k2[i]);
+                        y2[i] = y[i] + dt * (A21 * k1[i] + A22 * k2[i]);
                     }
 
                     // Compute new k1 and k2
