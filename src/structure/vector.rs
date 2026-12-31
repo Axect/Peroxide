@@ -442,9 +442,7 @@ impl ParallelFPVector for Vec<f64> {
     where
         F: Fn(f64) -> f64 + Sync + Send,
     {
-        let mut v = self.clone();
-        v.par_iter_mut().for_each(|x| *x = f(*x));
-        v
+        self.par_iter().map(|&x| f(x)).collect()
     }
 
     /// reduce for `Vec<f64>`
@@ -501,9 +499,9 @@ impl ParallelFPVector for Vec<f64> {
     where
         F: Fn(f64) -> bool + Send + Sync,
     {
-        self.clone()
-            .into_par_iter()
-            .filter(|x| f(*x))
+        self.par_iter()
+            .copied()
+            .filter(|&x| f(x))
             .collect::<Vec<f64>>()
     }
 }
@@ -529,9 +527,7 @@ where
     F: Fn(T) -> T + Send + Sync,
     T: Default + Copy + Send + Sync,
 {
-    let mut result = vec![T::default(); xs.len()];
-    result.par_iter_mut().for_each(|x| *x = f(*x));
-    result
+    xs.par_iter().copied().map(f).collect()
 }
 
 /// Explicit version of `reduce`
@@ -934,13 +930,58 @@ impl Normed for Vec<f64> {
     }
 }
 
+/// Elements per task in parallel reductions over `f64` slices. Inputs no longer
+/// than this stay on the calling thread and match the sequential kernels exactly.
+#[cfg(feature = "parallel")]
+const PAR_REDUCE_CHUNK: usize = 8192;
+
+/// Applies `f` to consecutive chunks in parallel and adds the partial results in
+/// chunk order, so the value does not depend on how rayon schedules the chunks.
+#[cfg(feature = "parallel")]
+fn par_chunked_sum<F>(xs: &[f64], f: F) -> f64
+where
+    F: Fn(&[f64]) -> f64 + Sync,
+{
+    use rayon::slice::ParallelSlice;
+    if xs.len() <= PAR_REDUCE_CHUNK {
+        return f(xs);
+    }
+    let partials: Vec<f64> = xs.par_chunks(PAR_REDUCE_CHUNK).map(&f).collect();
+    partials.iter().sum()
+}
+
+/// Parallel `dot_f64_unrolled`: truncates to the shorter slice, then sums the
+/// chunk partials in chunk order.
+#[cfg(all(feature = "parallel", not(feature = "O3")))]
+fn par_dot_f64(xs: &[f64], ys: &[f64]) -> f64 {
+    use rayon::slice::ParallelSlice;
+    let n = xs.len().min(ys.len());
+    let (xs, ys) = (&xs[..n], &ys[..n]);
+    let sum = if n <= PAR_REDUCE_CHUNK {
+        dot_f64_unrolled(xs, ys)
+    } else {
+        let partials: Vec<f64> = xs
+            .par_chunks(PAR_REDUCE_CHUNK)
+            .zip(ys.par_chunks(PAR_REDUCE_CHUNK))
+            .map(|(a, b)| dot_f64_unrolled(a, b))
+            .collect();
+        partials.iter().sum()
+    };
+    if sum.is_finite() {
+        sum
+    } else {
+        // Chunk boundaries and independent lanes can separate cancelling terms.
+        xs.iter().zip(ys).map(|(x, y)| x * y).sum()
+    }
+}
+
 #[cfg(feature = "parallel")]
 impl ParallelNormed for Vec<f64> {
     type UnsignedScalar = f64;
 
     fn par_norm(&self, kind: Norm) -> f64 {
         match kind {
-            Norm::L1 => self.iter().map(|x| x.abs()).sum(),
+            Norm::L1 => par_chunked_sum(self, |c| c.iter().map(|x| x.abs()).sum()),
             Norm::L2 => {
                 #[cfg(feature = "O3")]
                 {
@@ -948,8 +989,7 @@ impl ParallelNormed for Vec<f64> {
                 }
                 #[cfg(not(feature = "O3"))]
                 {
-                    use rayon::slice::ParallelSlice;
-                    finish_norm(self, self.par_chunks(8192).map(sum_sq_f64_unrolled).sum())
+                    finish_norm(self, par_chunked_sum(self, sum_sq_f64_unrolled))
                 }
             }
             Norm::Lp(p) => {
@@ -958,15 +998,20 @@ impl ParallelNormed for Vec<f64> {
                     "lp norm is only defined for p>=1, the given value was p={}",
                     p
                 );
-                self.par_iter()
-                    .map(|x| x.abs().powf(p))
-                    .sum::<Self::UnsignedScalar>()
+                par_chunked_sum(self, |c| c.iter().map(|x| x.abs().powf(p)).sum::<f64>())
                     .powf(1_f64 / p)
             }
-            Norm::LInf => self
-                .par_iter()
-                .fold(|| 0f64, |x, y| x.max(y.abs()))
-                .reduce(|| 0f64, |acc1, acc2| acc1.max(acc2.abs())),
+            Norm::LInf => {
+                use rayon::slice::ParallelSlice;
+                let max_abs = |c: &[f64]| c.iter().fold(0f64, |m, y| m.max(y.abs()));
+                if self.len() <= PAR_REDUCE_CHUNK {
+                    max_abs(self)
+                } else {
+                    self.par_chunks(PAR_REDUCE_CHUNK)
+                        .map(max_abs)
+                        .reduce(|| 0f64, f64::max)
+                }
+            }
             Norm::F => unimplemented!(),
             Norm::Lpq(_, _) => unimplemented!(),
         }
@@ -977,13 +1022,11 @@ impl InnerProduct for Vec<f64> {
     fn dot(&self, rhs: &Self) -> f64 {
         #[cfg(feature = "O3")]
         {
-            // Truncate to the shorter vector, as `zip` does without `O3`
-            let n_i32 = min(self.len(), rhs.len()) as i32;
-            let res: f64;
-            unsafe {
-                res = ddot(n_i32, self, 1, rhs, 1);
+            let n = min(self.len(), rhs.len());
+            if n > i32::MAX as usize {
+                return dot_f64_unrolled(self, rhs);
             }
-            res
+            unsafe { ddot(n as i32, self, 1, rhs, 1) }
         }
         #[cfg(not(feature = "O3"))]
         {
@@ -997,20 +1040,11 @@ impl ParallelInnerProduct for Vec<f64> {
     fn par_dot(&self, rhs: &Self) -> f64 {
         #[cfg(feature = "O3")]
         {
-            // Truncate to the shorter vector, as `zip` does without `O3`
-            let n_i32 = min(self.len(), rhs.len()) as i32;
-            let res: f64;
-            unsafe {
-                res = ddot(n_i32, self, 1, rhs, 1);
-            }
-            res
+            self.dot(rhs)
         }
         #[cfg(not(feature = "O3"))]
         {
-            self.par_iter()
-                .zip(rhs.into_par_iter())
-                .fold(|| 0_f64, |x, (y1, y2)| x + y1 * y2)
-                .sum::<f64>()
+            par_dot_f64(self, rhs)
         }
     }
 }

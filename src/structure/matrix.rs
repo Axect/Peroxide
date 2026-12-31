@@ -1962,9 +1962,20 @@ impl ParallelNormed for Matrix {
                 let s = (0..self.col)
                     .into_par_iter()
                     .map(|j| {
-                        let s_row = (0..self.row)
-                            .map(|i| self[(i, j)].abs().powf(p))
-                            .sum::<f64>();
+                        // Same per-column summation order as indexing `self[(i, j)]`.
+                        let s_row = match self.shape {
+                            Col => self.data[j * self.row..(j + 1) * self.row]
+                                .iter()
+                                .map(|x| x.abs().powf(p))
+                                .sum::<f64>(),
+                            Row => self
+                                .data
+                                .iter()
+                                .skip(j)
+                                .step_by(self.col)
+                                .map(|x| x.abs().powf(p))
+                                .sum::<f64>(),
+                        };
                         s_row.powf(q / p)
                     })
                     .sum::<f64>();
