@@ -1,0 +1,147 @@
+use peroxide::fuga::*;
+use ConvMode::*;
+
+#[test]
+fn cropped_convolution() {
+    let a = [1., 2., 3.];
+    let b = [4., 5.];
+    assert_eq!(conv(&a, &b, Full), [4., 13., 22., 15.]);
+    assert_eq!(conv(&a, &b, Same), [4., 13., 22.]);
+    assert_eq!(conv(&b, &a, Same), [13., 22.]);
+    assert_eq!(conv(&b, &a, Valid), [13., 22.]);
+    assert_eq!(conv(&a, &a, Valid), [10.]);
+    assert_eq!(conv(&[2.], &[1., 3., 5., 7.], Same), [6.]);
+}
+
+#[test]
+#[should_panic(expected = "nonempty")]
+fn empty_input() {
+    conv(&[1.], &[], Full);
+}
+
+#[test]
+fn large_linear_products() {
+    let a: Vec<_> = (0..4096).map(|i| (i % 7) as f64 - 2.).collect();
+    let b: Vec<_> = (0..3073).map(|i| (i % 5) as f64 - 3.).collect();
+    let mut expected = vec![0.; a.len() + b.len() - 1];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            expected[i + j] += x * y;
+        }
+    }
+    let check = |actual: Vec<f64>, start: usize, len: usize| {
+        assert_eq!(actual.len(), len);
+        for (x, y) in actual.iter().zip(&expected[start..]) {
+            assert!((x - y).abs() < 1e-8, "{} vs {}", x, y);
+        }
+    };
+    check(conv(&a, &b, Same), 1536, 4096);
+    check(conv(&a, &b, Valid), 3072, 1024);
+    check((poly(a) * poly(b)).coef, 0, expected.len());
+}
+
+#[test]
+fn exact_polynomial_support() {
+    let mut a = vec![0.1; 2048];
+    a[..3].fill(0.);
+    a[2046..].fill(0.);
+    let p = poly(a);
+    let result = (p.clone() * p).coef;
+    assert_eq!(&result[..6], &[0.; 6]);
+    assert_eq!(result[6], 0.1 * 0.1);
+    assert_eq!(result[4090], 0.1 * 0.1);
+    assert_eq!(&result[4091..], &[0.; 4]);
+}
+
+#[test]
+fn nonfinite_and_small_coefficients_stay_local() {
+    let mut a = vec![1.; 2048];
+    a[1] = 1e-200;
+    let mut b = vec![1.; 2048];
+    b[1] = 0.;
+    assert_eq!(conv(&a, &b, Full)[1], 1e-200);
+    a[1] = f64::NAN;
+    let out = conv(&a, &b, Full);
+    assert!(out[1].is_nan());
+    assert_eq!(out[2049], 2046.);
+}
+
+#[test]
+fn matrix_convolution() {
+    let a = matrix(vec![1., 2., 3., 4., 5., 6.], 2, 3, Row);
+    let b = matrix(vec![1., 2., 3., 4.], 2, 2, Row);
+    for x in [&a, &a.change_shape()] {
+        for y in [&b, &b.change_shape()] {
+            let full = conv2(x, y, Full);
+            assert_eq!((full.nrow(), full.ncol()), (3, 4));
+            assert_eq!(
+                full.as_slice(),
+                &[1., 4., 7., 6., 7., 23., 33., 24., 12., 31., 38., 24.]
+            );
+            assert_eq!(conv2(x, y, Same).as_slice(), &[1., 4., 7., 7., 23., 33.]);
+            assert_eq!(conv2(y, x, Valid).as_slice(), &[23., 33.]);
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "fit inside")]
+fn crossed_shapes() {
+    conv2(
+        &matrix(vec![1.; 2], 1, 2, Row),
+        &matrix(vec![1.; 2], 2, 1, Row),
+        Valid,
+    );
+}
+
+#[cfg(feature = "num-complex")]
+#[test]
+fn transforms_match_direct_dft() {
+    use num_complex::Complex64 as Z;
+    assert!(fft::<f64>(&[]).is_empty());
+    assert!(ifft(&[]).is_empty());
+    assert_eq!(fft(&[3., 1.]), [Z::from(4.), Z::from(2.)]);
+    for n in [1, 2, 3, 4, 5, 6, 8, 15, 32, 97] {
+        let x: Vec<_> = (0..n)
+            .map(|i| Z::new((i % 5) as f64, (i % 3) as f64))
+            .collect();
+        let y = fft(&x);
+        assert_eq!(y.len(), n);
+        for (k, z) in y.iter().enumerate() {
+            let expected: Z = x
+                .iter()
+                .enumerate()
+                .map(|(j, v)| {
+                    v * Z::from_polar(1., -std::f64::consts::TAU * (j * k) as f64 / n as f64)
+                })
+                .sum();
+            assert!((*z - expected).norm() < 1e-10);
+        }
+        for (actual, expected) in ifft(&y).iter().zip(x) {
+            assert!((*actual - expected).norm() < 1e-11);
+        }
+    }
+}
+
+#[cfg(feature = "complex")]
+#[test]
+fn rectangular_transform() {
+    let mut a = cmatrix(vec![0.; 15], 3, 5, Row);
+    a[(1, 2)] = C64::new(1., -2.);
+    for x in [&a, &a.change_shape()] {
+        let y = fft2(x);
+        assert_eq!(y.layout(), x.layout());
+        let back = ifft2(&y);
+        for r in 0..3 {
+            for c in 0..5 {
+                let expected = a[(1, 2)]
+                    * C64::from_polar(
+                        1.,
+                        -std::f64::consts::TAU * (r as f64 / 3. + 2. * c as f64 / 5.),
+                    );
+                assert!((y[(r, c)] - expected).norm() < 1e-11);
+                assert!((back[(r, c)] - x[(r, c)]).norm() < 1e-11);
+            }
+        }
+    }
+}

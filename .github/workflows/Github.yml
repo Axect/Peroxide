@@ -62,6 +62,8 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       - name: Test without the rand stack
         run: cargo test --verbose --no-default-features
+      - name: Test the optional RustFFT backend
+        run: cargo test --no-default-features --features rustfft --test signal --test polynomial
       - name: Build for wasm32
         run: cargo build --verbose --no-default-features --target wasm32-unknown-unknown
 

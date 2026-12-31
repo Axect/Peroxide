@@ -9,5 +9,6 @@ pub mod ode;
 pub mod optimize;
 mod qags;
 pub mod root;
+pub mod signal;
 pub mod spline;
 pub mod utils;
