@@ -519,10 +519,10 @@ macro_rules! single_derivative {
     }};
 }
 
-/// `|fx| < tol`, or an exact root (so `tol = 0` still accepts `f(x) = 0`)
+/// A finite `x` with `|fx| < tol`, or an exact root (so `tol = 0` still accepts `f(x) = 0`)
 #[inline]
-fn is_scalar_root(fx: f64, tol: f64) -> bool {
-    fx.abs() < tol || fx == 0.0
+fn is_scalar_root(x: f64, fx: f64, tol: f64) -> bool {
+    x.is_finite() && (fx.abs() < tol || fx == 0.0)
 }
 
 /// Sign test equivalent to `x * y < 0.0` without underflow of the product
@@ -548,37 +548,43 @@ fn bisection_midpoint(a: f64, b: f64) -> f64 {
     }
 }
 
-/// `f0 / (f0 - f1)` without overflow of the difference
+/// Secant point `x0 + (x1 - x0) f0 / (f0 - f1)` through `(x0, f0)` and `(x1, f1)`, `f0 != 0`
+///
+/// Computes the displacement `(x1 - x0) f0` first while that product is a finite
+/// normal number, so a weight `f0 / (f0 - f1)` that would underflow is never formed.
+/// Only when the product, `f0 - f1` or `x1 - x0` leave the finite range is the
+/// bounded weight used instead.
 #[inline]
-fn secant_weight(f0: f64, f1: f64) -> f64 {
-    let d = f0 - f1;
-    if d.is_finite() {
-        f0 / d
+fn secant_step(x0: f64, x1: f64, f0: f64, f1: f64) -> f64 {
+    let d = x1 - x0;
+    let den = f0 - f1;
+    if d.is_finite() && den.is_finite() {
+        let p = d * f0;
+        if p.is_finite() && p.abs() >= f64::MIN_POSITIVE {
+            return x0 + p / den;
+        }
+    }
+    let w = if den.is_finite() {
+        f0 / den
     } else {
         1.0 / (1.0 - f1 / f0)
-    }
-}
-
-/// `x0 + (x1 - x0) * s` without overflow of the difference
-#[inline]
-fn secant_step(x0: f64, x1: f64, s: f64) -> f64 {
-    let d = x1 - x0;
+    };
     if d.is_finite() {
-        x0 + d * s
+        x0 + d * w
     } else {
-        x0 + (x1 * s - x0 * s)
+        x0 + (x1 * w - x0 * w)
     }
 }
 
-/// Regula falsi point `(a fb - b fa) / (fb - fa)` written as a step from the
-/// endpoint with the smaller residual, so the small weight is never rounded away
-/// and `a fb`, `b fa`, `fb - fa`, `b - a` cannot overflow
+/// Regula falsi point `(a fb - b fa) / (fb - fa)` written as a secant step from the
+/// endpoint with the smaller residual, so the displacement is small and computed
+/// directly instead of as the complement of a weight that rounds to one
 #[inline]
 fn false_position_point(a: f64, b: f64, fa: f64, fb: f64) -> f64 {
     if fa.abs() <= fb.abs() {
-        secant_step(a, b, secant_weight(fa, fb))
+        secant_step(a, b, fa, fb)
     } else {
-        secant_step(b, a, secant_weight(fb, fa))
+        secant_step(b, a, fb, fa)
     }
 }
 
@@ -622,9 +628,9 @@ impl RootFinder<1, 1, (f64, f64)> for BisectionMethod {
         let mut fa = single_function!(problem, a);
         let mut fb = single_function!(problem, b);
 
-        if is_scalar_root(fa, self.tol) {
+        if is_scalar_root(a, fa, self.tol) {
             return Ok([a]);
-        } else if is_scalar_root(fb, self.tol) {
+        } else if is_scalar_root(b, fb, self.tol) {
             return Ok([b]);
         } else if same_signs(fa, fb) {
             bail!(RootError::<1>::NoRoot);
@@ -634,7 +640,7 @@ impl RootFinder<1, 1, (f64, f64)> for BisectionMethod {
             let c = bisection_midpoint(a, b);
             let fc = single_function!(problem, c);
 
-            if is_scalar_root(fc, self.tol) {
+            if is_scalar_root(c, fc, self.tol) {
                 return Ok([c]);
             } else if opposite_signs(fa, fc) {
                 b = c;
@@ -689,7 +695,7 @@ impl RootFinder<1, 1, f64> for NewtonMethod {
         let mut f = single_function!(problem, x);
 
         for _ in 0..self.max_iter {
-            if is_scalar_root(f, self.tol) {
+            if is_scalar_root(x, f, self.tol) {
                 return Ok([x]);
             }
             // The derivative is only needed when an update is taken
@@ -705,7 +711,7 @@ impl RootFinder<1, 1, f64> for NewtonMethod {
             f = single_function!(problem, x);
         }
         // `f` belongs to the iterate produced by the last update
-        if is_scalar_root(f, self.tol) {
+        if is_scalar_root(x, f, self.tol) {
             return Ok([x]);
         }
         bail!(RootError::NotConverge([x]));
@@ -749,14 +755,14 @@ impl RootFinder<1, 1, (f64, f64)> for SecantMethod {
         let (mut x0, mut x1) = state;
         let mut f0 = single_function!(problem, x0);
 
-        if is_scalar_root(f0, self.tol) {
+        if is_scalar_root(x0, f0, self.tol) {
             return Ok([x0]);
         }
 
         for _ in 0..self.max_iter {
             let f1 = single_function!(problem, x1);
 
-            if is_scalar_root(f1, self.tol) {
+            if is_scalar_root(x1, f1, self.tol) {
                 return Ok([x1]);
             }
 
@@ -766,14 +772,14 @@ impl RootFinder<1, 1, (f64, f64)> for SecantMethod {
 
             let f0_old = f0;
             f0 = f1;
-            (x0, x1) = (x1, secant_step(x1, x0, secant_weight(f1, f0_old)));
+            (x0, x1) = (x1, secant_step(x1, x0, f1, f0_old));
             if !x1.is_finite() {
                 // A non-finite iterate is never a root and cannot recover
                 bail!(RootError::NotConverge([x1]));
             }
         }
         // Test the iterate produced by the last update
-        if is_scalar_root(single_function!(problem, x1), self.tol) {
+        if is_scalar_root(x1, single_function!(problem, x1), self.tol) {
             return Ok([x1]);
         }
         bail!(RootError::NotConverge([x1]));
@@ -817,9 +823,9 @@ impl RootFinder<1, 1, (f64, f64)> for FalsePositionMethod {
         let mut fa = single_function!(problem, a);
         let mut fb = single_function!(problem, b);
 
-        if is_scalar_root(fa, self.tol) {
+        if is_scalar_root(a, fa, self.tol) {
             return Ok([a]);
-        } else if is_scalar_root(fb, self.tol) {
+        } else if is_scalar_root(b, fb, self.tol) {
             return Ok([b]);
         } else if same_signs(fa, fb) {
             bail!(RootError::<1>::NoRoot);
@@ -829,7 +835,7 @@ impl RootFinder<1, 1, (f64, f64)> for FalsePositionMethod {
             let c = false_position_point(a, b, fa, fb);
             let fc = single_function!(problem, c);
 
-            if is_scalar_root(fc, self.tol) {
+            if is_scalar_root(c, fc, self.tol) {
                 return Ok([c]);
             } else if opposite_signs(fa, fc) {
                 b = c;

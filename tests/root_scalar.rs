@@ -161,6 +161,42 @@ fn false_position_first_point_exact_for_linear() -> Result<()> {
     Ok(())
 }
 
+// The weight 2^-1200 underflows, but the displacement 2^-600 is representable.
+#[test]
+fn interpolation_displacement_does_not_underflow() -> Result<()> {
+    let root = 2f64.powi(-600);
+    let f = move |x: f64| x - root;
+    let big = 2f64.powi(600);
+    let tol = 2f64.powi(-650);
+    for (a, b) in [(0.0, big), (big, 0.0)] {
+        assert_eq!(falsepos(1, tol).find(&Bracket { f, a, b })?, [root]);
+    }
+    let s = SecantMethod { max_iter: 1, tol };
+    assert_eq!(s.find(&Bracket { f, a: big, b: 0.0 })?, [root]);
+    Ok(())
+}
+
+// A non-finite initial guess or endpoint is never accepted as a root.
+#[test]
+fn nonfinite_starting_points_are_not_roots() {
+    let recip = |x: f64| 1.0 / x;
+    for max_iter in [0, 1, 10] {
+        let q = Start {
+            f: recip,
+            df: |_| 0.0,
+            x0: f64::INFINITY,
+        };
+        assert!(NewtonMethod { max_iter, tol: 0.0 }.find(&q).is_err());
+        let s = SecantMethod { max_iter, tol: 0.0 };
+        for (a, b) in [(f64::INFINITY, 1.0), (1.0, f64::INFINITY)] {
+            let p = Bracket { f: recip, a, b };
+            assert!(s.find(&p).is_err());
+            assert!(bisect(max_iter, 0.0).find(&p).is_err());
+            assert!(falsepos(max_iter, 0.0).find(&p).is_err());
+        }
+    }
+}
+
 fn is_not_converge(r: Result<[f64; 1]>) -> bool {
     matches!(
         r.unwrap_err().downcast_ref::<RootError<1>>(),
