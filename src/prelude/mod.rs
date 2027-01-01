@@ -172,7 +172,8 @@ pub use crate::structure::dataframe::WithCSV;
 pub use crate::structure::{
     ad::*,
     dataframe::{
-        DType, DTypeArray, DTypeValue, DataFrame, Scalar, Series, TypedScalar, TypedVector,
+        Agg, AsofDirection, AsofTolerance, DType, DTypeArray, DTypeValue, DataFrame, DescribeStat,
+        GroupBy, PivotAgg, RankMethod, Scalar, Series, TypedScalar, TypedVector,
     },
     matrix::{
         combine, diag, gemm, gemv, gen_householder, inv_l, inv_u, matrix, ml_matrix, py_matrix,

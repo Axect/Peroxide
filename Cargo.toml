@@ -75,6 +75,7 @@ features = [
   "json",
   "nc-native",
   "npz",
+  "fits",
   "lapack",
   "num-complex",
   "parallel",
@@ -122,6 +123,7 @@ O3-accelerate = ["O3", "blas-src/accelerate", "lapack-src/accelerate"]
 O3-mkl        = ["O3", "blas-src/intel-mkl-dynamic-parallel", "lapack-src/intel-mkl-dynamic-parallel"]
 O3-netlib     = ["O3", "blas-src/netlib",     "lapack-src/netlib"]
 plot = ["pyo3"]
+fits = []
 nc-native = []
 nc = []
 netcdf = ["nc"]

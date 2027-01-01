@@ -326,6 +326,7 @@ impl DataFrame {
     /// Sample covariance matrix, in numeric column order. Each pair uses its own
     /// complete rows, so the matrix need not be positive semidefinite. Errors on
     /// fewer than two paired observations, nonfinite results or no numeric columns.
+    /// All present values in the numeric columns must be finite.
     /// ```
     /// use peroxide::fuga::*;
     /// let df = DataFrame::new(vec![Series::from(vec![1, 2]), Series::from(vec![4, 2])]);
@@ -338,6 +339,7 @@ impl DataFrame {
     }
 
     /// Pairwise complete Pearson correlations. Constant paired samples error.
+    /// All present values in the numeric columns must be finite.
     pub fn corr(&self) -> Result<Matrix> {
         self.pairwise(true)
     }
@@ -549,11 +551,17 @@ impl DataFrame {
                 DTypeArray::Str(v) => Cow::Borrowed(v[i].as_str()),
                 _ => Cow::Owned(s.at(i).to_string()),
             };
-            let j = *levels.entry(key).or_insert_with_key(|level| {
-                names.push(format!("{}={}", name, level));
-                columns.push(vec![0; s.len()]);
-                columns.len() - 1
-            });
+            let j = match levels.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let mut indicator = Vec::new();
+                    indicator.try_reserve_exact(s.len())?;
+                    indicator.resize(s.len(), 0);
+                    names.push(format!("{}={}", name, e.key()));
+                    columns.push(indicator);
+                    *e.insert(columns.len() - 1)
+                }
+            };
             columns[j][i] = 1;
         }
         ensure!(!columns.is_empty(), "No observed categories");

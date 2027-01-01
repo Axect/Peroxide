@@ -1,5 +1,5 @@
 use super::keys::{key_columns, row_key};
-use super::{DType, DType::*, DTypeArray, DataFrame, Series, TypedVector};
+use super::{gather, DType, DType::*, DTypeArray, DataFrame, Series, TypedVector};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 
@@ -13,26 +13,6 @@ pub enum PivotAgg {
     /// Sum in f64 and divide by the present count, with IEEE rounding and
     /// overflow. Reject integer inputs not exactly representable in f64.
     Mean,
-}
-
-// Dispatch once per output column. A missing position represents a pivot gap.
-fn gather<'a>(
-    dtype: DType,
-    positions: impl ExactSizeIterator<Item = Option<(&'a Series, usize)>>,
-) -> Series {
-    fn collect<'a, T: Default>(
-        _: Option<T>,
-        positions: impl ExactSizeIterator<Item = Option<(&'a Series, usize)>>,
-    ) -> Series
-    where
-        Series: TypedVector<T>,
-    {
-        Series::from_optional_iter::<T>(positions.map(|pos| {
-            let (s, i) = pos?;
-            (!s.is_null(i)).then(|| s.at_raw(i))
-        }))
-    }
-    dtype_match!(dtype, None, |ty| collect(ty, positions); Option)
 }
 
 fn uniform(columns: &[&Series]) -> Result<DType> {
@@ -197,7 +177,7 @@ impl DataFrame {
                     );
                     positions[dst] = Some((values, src));
                 }
-                gather(values.dtype, positions.into_iter())
+                gather(values.dtype, positions.into_iter())?
             });
         }
         Ok(Self { data, ics: headers })
@@ -233,7 +213,7 @@ impl DataFrame {
         let len = n.checked_mul(values.len()).context("Melt size overflow")?;
         let mut data = Vec::with_capacity(index.len() + 2);
         for &id in ids {
-            data.push(gather(id.dtype, (0..len).map(|i| Some((id, i % n)))));
+            data.push(gather(id.dtype, (0..len).map(|i| Some((id, i % n))))?);
         }
         data.push(Series::new(
             (0..len).map(|i| values[i / n].to_owned()).collect(),
@@ -241,7 +221,7 @@ impl DataFrame {
         data.push(gather(
             dtype,
             (0..len).map(|i| Some((measures[i / n], i % n))),
-        ));
+        )?);
         names.truncate(index.len());
         names.extend([variable, value]);
         Ok(Self {
@@ -307,7 +287,7 @@ impl DataFrame {
                 let name = i.to_string();
                 ensure!(name != label, "Transpose header collision");
                 ics.push(name);
-                data.push(gather(first.dtype, self.data.iter().map(|s| Some((s, i)))));
+                data.push(gather(first.dtype, self.data.iter().map(|s| Some((s, i))))?);
             }
         }
         Ok(Self { data, ics })

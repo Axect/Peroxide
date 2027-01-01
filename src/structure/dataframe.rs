@@ -2543,8 +2543,38 @@ impl WithParquet for DataFrame {
     }
 }
 
-mod keys;
-pub use self::keys::RankMethod;
+// Materialize a typed output column from different source rows. Both a
+// missing source (join/pivot gap) and a null source cell produce a null.
+fn gather<'a>(
+    dtype: DType,
+    rows: impl ExactSizeIterator<Item = Option<(&'a Series, usize)>>,
+) -> anyhow::Result<Series> {
+    fn typed<'a, T: Default>(
+        _: Option<T>,
+        rows: impl ExactSizeIterator<Item = Option<(&'a Series, usize)>>,
+    ) -> anyhow::Result<Series>
+    where
+        Series: TypedVector<T>,
+    {
+        std::alloc::Layout::array::<T>(rows.len())?;
+        Ok(Series::from_optional_iter::<T>(rows.map(|pos| {
+            let (s, i) = pos?;
+            (!s.is_null(i)).then(|| s.at_raw(i))
+        })))
+    }
+    dtype_match!(dtype, None, |ty| typed(ty, rows); Option)
+}
 
+#[cfg(feature = "fits")]
+mod fits_io;
 mod group;
+mod join;
+mod keys;
+mod reshape;
+mod science;
+mod window;
 pub use self::group::{Agg, GroupBy};
+pub use self::join::{AsofDirection, AsofTolerance};
+pub use self::keys::RankMethod;
+pub use self::reshape::PivotAgg;
+pub use self::science::DescribeStat;

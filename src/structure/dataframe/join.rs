@@ -1,5 +1,5 @@
 use super::keys::{key_columns, row_key, RowKey};
-use super::{DType::*, DTypeArray, DataFrame, Raw, Series, Slice, TypedVector, Validity};
+use super::{gather, DType::*, DTypeArray, DataFrame, Raw, Series, Slice, TypedVector, Validity};
 use anyhow::{ensure, Context, Result};
 use std::collections::{HashMap, HashSet};
 
@@ -206,7 +206,7 @@ impl DataFrame {
         for (name, col) in self.ics.iter().zip(&self.data) {
             let fallback = keys.contains(name.as_str()).then(|| &right[name.as_str()]);
             data.push(gather(
-                col,
+                col.dtype,
                 pairs
                     .clone()
                     .map(|(i, j)| i.map(|i| (col, i)).or_else(|| fallback.zip(j))),
@@ -214,7 +214,7 @@ impl DataFrame {
         }
         for col in columns {
             data.push(gather(
-                col,
+                col.dtype,
                 pairs.clone().map(|(_, j)| j.map(|j| (col, j))),
             )?);
         }
@@ -244,25 +244,6 @@ where
     let mut out = Series::new(values);
     out.validity = validity;
     Ok(out)
-}
-
-fn gather<'a>(
-    col: &Series,
-    rows: impl ExactSizeIterator<Item = Option<(&'a Series, usize)>>,
-) -> Result<Series> {
-    fn typed<'a, T: Default>(
-        _: &[T],
-        rows: impl ExactSizeIterator<Item = Option<(&'a Series, usize)>>,
-    ) -> Result<Series>
-    where
-        Series: TypedVector<T>,
-    {
-        std::alloc::Layout::array::<T>(rows.len())?;
-        Ok(Series::from_optional_iter(rows.map(|r| {
-            r.and_then(|(s, i)| (!s.is_null(i)).then(|| <Series as TypedVector<T>>::at_raw(s, i)))
-        })))
-    }
-    dtype_match!(col.dtype, col.values.raw(), |v| typed(v, rows); Slice)
 }
 
 enum Join {
