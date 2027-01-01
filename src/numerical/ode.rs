@@ -138,6 +138,16 @@ pub trait ODEIntegrator {
         let dt_next = self.step(problem, t, y, dt)?;
         Ok((dt, dt_next))
     }
+
+    /// Create a reusable step function with the same contract as `step_with_size`.
+    /// The default implementation supports existing custom integrators. Built-in
+    /// Runge-Kutta methods keep scratch storage local to this function.
+    fn stepper<'a, P: ODEProblem + 'a>(
+        &'a self,
+        problem: &'a P,
+    ) -> impl FnMut(f64, &mut [f64], f64) -> Result<(f64, f64)> + 'a {
+        move |t, y, dt| self.step_with_size(problem, t, y, dt)
+    }
 }
 
 /// Enum for ODE errors.
@@ -265,40 +275,90 @@ impl<I: ODEIntegrator> ODESolver for BasicODESolver<I> {
         dt: f64,
         initial_conditions: &[f64],
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
-        let (mut t, end) = t_span;
-        if !t.is_finite() || !end.is_finite() || end < t {
-            bail!("BasicODESolver requires a finite forward interval");
-        }
-        let mut dt = dt;
-        let mut y = initial_conditions.to_vec();
-        let mut t_vec = vec![t];
-        let mut y_vec = vec![y.clone()];
+        solve_steps(
+            self.integrator.stepper(problem),
+            t_span,
+            dt,
+            initial_conditions,
+        )
+    }
+}
 
-        while t < end {
-            if !dt.is_finite() || dt <= 0. {
-                bail!("ODE step size must be positive and finite");
-            }
-            let mut trial = dt.min(end - t);
-            // Subtraction across zero can round the remaining distance up.
-            // Reduce the positive trial by one ULP before evaluating the RHS.
-            if t + trial > end {
-                trial = f64::from_bits(trial.to_bits() - 1);
-            }
-            check_clock(t, trial)?;
-            let (dt_used, dt_next) = self.integrator.step_with_size(problem, t, &mut y, trial)?;
-            if !(dt_used > 0. && dt_used <= trial) {
-                bail!("invalid accepted step {} at t = {}", dt_used, t);
-            }
-            if dt_used != trial {
-                check_clock(t, dt_used)?;
-            }
-            t += dt_used;
-            t_vec.push(t);
-            y_vec.push(y.clone());
-            dt = dt_next;
-        }
+fn solve_steps(
+    mut step: impl FnMut(f64, &mut [f64], f64) -> Result<(f64, f64)>,
+    t_span: (f64, f64),
+    dt: f64,
+    initial_conditions: &[f64],
+) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
+    let (mut t, end) = t_span;
+    if !t.is_finite() || !end.is_finite() || end < t {
+        bail!("BasicODESolver requires a finite forward interval");
+    }
+    let mut dt = dt;
+    let mut y = initial_conditions.to_vec();
+    let mut t_vec = vec![t];
+    let mut y_vec = vec![y.clone()];
 
-        Ok((t_vec, y_vec))
+    while t < end {
+        if !dt.is_finite() || dt <= 0. {
+            bail!("ODE step size must be positive and finite");
+        }
+        let mut trial = dt.min(end - t);
+        // Subtraction across zero can round the remaining distance up.
+        // Reduce the positive trial by one ULP before evaluating the RHS.
+        if t + trial > end {
+            trial = f64::from_bits(trial.to_bits() - 1);
+        }
+        check_clock(t, trial)?;
+        let (dt_used, dt_next) = step(t, &mut y, trial)?;
+        if !(dt_used > 0. && dt_used <= trial) {
+            bail!("invalid accepted step {} at t = {}", dt_used, t);
+        }
+        if dt_used != trial {
+            check_clock(t, dt_used)?;
+        }
+        t += dt_used;
+        t_vec.push(t);
+        y_vec.push(y.clone());
+        dt = dt_next;
+    }
+
+    Ok((t_vec, y_vec))
+}
+
+impl<B: ButcherTableau> BasicODESolver<B> {
+    /// Solve with first-same-as-last (FSAL) derivative reuse. Only use this
+    /// for a deterministic RHS without side effects: retries reuse the first
+    /// derivative and each accepted step seeds the next one. Regular `solve`
+    /// preserves the original number and order of calls.
+    ///
+    /// Returns an error for a non-FSAL tableau. Built-in RK5, BS23, DP45 and
+    /// TSIT45 support FSAL.
+    pub fn solve_with_fsal<P: ODEProblem>(
+        &self,
+        problem: &P,
+        t_span: (f64, f64),
+        dt: f64,
+        initial_conditions: &[f64],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
+        let n = B::C.len();
+        if n < 2
+            || B::C[0] != 0.
+            || B::C[n - 1] != 1.
+            || B::BU.len() != n
+            || B::BU[n - 1] != 0.
+            || B::A.len() != n
+            || B::A[n - 1] != &B::BU[..n - 1]
+        {
+            bail!("this Runge-Kutta tableau does not support FSAL");
+        }
+        let mut work = RkBuffer::default();
+        solve_steps(
+            |t, y, h| work.advance(&self.integrator, problem, t, y, h, true),
+            t_span,
+            dt,
+            initial_conditions,
+        )
     }
 }
 
@@ -364,52 +424,116 @@ impl<BU: ButcherTableau> ODEIntegrator for BU {
         y: &mut [f64],
         dt: f64,
     ) -> Result<(f64, f64)> {
+        RkBuffer::default().advance(self, problem, t, y, dt, false)
+    }
+
+    fn stepper<'a, P: ODEProblem + 'a>(
+        &'a self,
+        problem: &'a P,
+    ) -> impl FnMut(f64, &mut [f64], f64) -> Result<(f64, f64)> + 'a {
+        let mut work = RkBuffer::default();
+        move |t, y, dt| work.advance(self, problem, t, y, dt, false)
+    }
+}
+
+#[derive(Default)]
+struct RkBuffer {
+    data: Vec<f64>,
+    first_ready: bool,
+}
+
+// Accumulate contiguous stages in tableau order for each component.
+fn weighted_sum(out: &mut [f64], stages: &[f64], weights: &[f64]) {
+    // Tiny systems fit in registers. Avoid repeated passes over short slices.
+    if out.len() <= 4 {
+        let n = out.len();
+        for (i, sum) in out.iter_mut().enumerate() {
+            *sum = 0.;
+            for j in 0..stages.len() / n {
+                *sum += weights[j] * stages[j * n + i];
+            }
+        }
+        return;
+    }
+    out.fill(0.);
+    for (j, stage) in stages.chunks_exact(out.len().max(1)).enumerate() {
+        let w = weights[j];
+        for (sum, &k) in out.iter_mut().zip(stage) {
+            *sum += w * k;
+        }
+    }
+}
+
+impl RkBuffer {
+    fn advance<B: ButcherTableau, P: ODEProblem>(
+        &mut self,
+        method: &B,
+        problem: &P,
+        t: f64,
+        y: &mut [f64],
+        mut dt: f64,
+        fsal: bool,
+    ) -> Result<(f64, f64)> {
         let n = y.len();
-        let mut iter_count = 0usize;
-        let mut dt = dt;
-        let n_k = Self::C.len();
-        if !Self::BE.is_empty() {
-            if !(self.tol().is_finite()
-                && self.tol() > 0.
-                && self.safety_factor().is_finite()
-                && self.safety_factor() > 0.
-                && self.min_step_size() >= 0.
-                && self.max_step_size() > 0.
-                && self.min_step_size() <= self.max_step_size()
-                && self.max_step_size().is_finite()
+        let count = B::C.len();
+        let adaptive = !B::BE.is_empty();
+        if adaptive {
+            if !(method.tol().is_finite()
+                && method.tol() > 0.
+                && method.safety_factor().is_finite()
+                && method.safety_factor() > 0.
+                && method.min_step_size() >= 0.
+                && method.max_step_size() > 0.
+                && method.min_step_size() <= method.max_step_size()
+                && method.max_step_size().is_finite()
                 && dt.is_finite()
                 && dt > 0.)
             {
                 bail!("invalid adaptive step size or controller settings");
             }
-            dt = dt.min(self.max_step_size());
+            dt = dt.min(method.max_step_size());
         }
 
+        self.data.resize(
+            (count + 1).checked_mul(n).expect("RK workspace too large"),
+            0.,
+        );
+        let (temp, stages) = self.data.split_at_mut(n);
+        let mut retries = 0;
         loop {
-            let mut k_vec = vec![vec![0.0; n]; n_k];
-            let mut y_temp = y.to_vec();
-
-            for stage in 0..n_k {
-                for i in 0..n {
-                    let mut s = 0.0;
-                    for (j, kj) in k_vec.iter().enumerate().take(stage) {
-                        s += Self::A[stage][j] * kj[i];
+            let first = usize::from(fsal && self.first_ready);
+            for stage in first..count {
+                let (previous, rest) = stages.split_at_mut(stage * n);
+                // Single-stage tableaus can omit the empty first row of A.
+                let weights = if previous.is_empty() {
+                    &[][..]
+                } else {
+                    B::A[stage]
+                };
+                let dest = &mut rest[..n];
+                if n == 1 {
+                    let mut sum = 0.;
+                    for (j, &k) in previous.iter().enumerate() {
+                        sum += weights[j] * k;
                     }
-                    y_temp[i] = y[i] + dt * s;
+                    temp[0] = y[0] + dt * sum;
+                    dest[0] = 0.;
+                } else {
+                    weighted_sum(temp, previous, weights);
+                    for (v, &yi) in temp.iter_mut().zip(y.iter()) {
+                        *v = yi + dt * *v;
+                    }
+                    dest.fill(0.);
                 }
-                problem.rhs(t + dt * Self::C[stage], &y_temp, &mut k_vec[stage])?;
+                problem.rhs(t + dt * B::C[stage], temp, dest)?;
             }
-
-            if !Self::BE.is_empty() {
+            let mut next = dt;
+            if adaptive {
                 let mut error = 0f64;
-                // Iterating over `i` directly mirrors the Butcher-tableau
-                // structure; rewriting it as an iterator over `k_vec`
-                // would obscure the per-component error accumulation.
-                #[allow(clippy::needless_range_loop)]
                 for i in 0..n {
-                    let mut s = 0.0;
-                    for (j, kj) in k_vec.iter().enumerate().take(n_k) {
-                        s += (Self::BU[j] - Self::BE[j]) * kj[i];
+                    let mut s = 0.;
+                    for j in 0..count {
+                        s += (B::BU[j] - B::BE[j]) * stages[j * n + i];
                     }
                     let estimate = dt * s.abs();
                     if !estimate.is_finite() {
@@ -417,49 +541,42 @@ impl<BU: ButcherTableau> ODEIntegrator for BU {
                     }
                     error = error.max(estimate);
                 }
-
-                let new_dt = if error == 0. {
-                    self.max_step_size()
+                next = if error == 0. {
+                    method.max_step_size()
                 } else {
-                    let factor = (self.tol() / error).powf(1.0 / (self.order() as f64 + 1.0));
-                    (self.safety_factor() * dt * factor)
-                        .clamp(self.min_step_size(), self.max_step_size())
+                    let factor = (method.tol() / error).powf(1. / (method.order() as f64 + 1.));
+                    (method.safety_factor() * dt * factor)
+                        .clamp(method.min_step_size(), method.max_step_size())
                 };
-
-                if !new_dt.is_finite() || new_dt <= 0. {
+                if !next.is_finite() || next <= 0. {
                     bail!("adaptive controller produced an invalid next step");
                 }
-                if error < self.tol() {
-                    for i in 0..n {
-                        let mut s = 0.0;
-                        for (j, kj) in k_vec.iter().enumerate().take(n_k) {
-                            s += Self::BU[j] * kj[i];
-                        }
-                        y[i] += dt * s;
-                    }
-                    return Ok((dt, new_dt));
-                } else {
-                    iter_count += 1;
-                    // A final trial can already be shorter than min_step_size.
-                    // Never enlarge a rejected trial beyond the remaining span.
-                    if iter_count >= self.max_step_iter() {
+                if error >= method.tol() {
+                    retries += 1;
+                    if retries >= method.max_step_iter() {
                         bail!(ODEError::ReachedMaxStepIter);
                     }
-                    if new_dt >= dt {
+                    if next >= dt {
                         bail!("rejected ODE step cannot be reduced further");
                     }
-                    dt = new_dt;
+                    dt = next;
+                    self.first_ready = fsal;
+                    continue;
                 }
-            } else {
-                for i in 0..n {
-                    let mut s = 0.0;
-                    for (j, kj) in k_vec.iter().enumerate().take(n_k) {
-                        s += Self::BU[j] * kj[i];
-                    }
-                    y[i] += dt * s;
-                }
-                return Ok((dt, dt));
             }
+            if fsal {
+                // The last stage already evaluated the accepted state. Store
+                // that exact point, not a second sum with an extra zero term.
+                y.copy_from_slice(temp);
+                stages.copy_within((count - 1) * n.., 0);
+                self.first_ready = true;
+            } else {
+                weighted_sum(temp, stages, B::BU);
+                for (yi, &s) in y.iter_mut().zip(temp.iter()) {
+                    *yi += dt * s;
+                }
+            }
+            return Ok((dt, next));
         }
     }
 }
