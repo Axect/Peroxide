@@ -838,7 +838,7 @@ impl PdfKernel {
                 PdfKernel::Normal {
                     mu: (*m).into(),
                     sigma,
-                    norm: 1f64 / ((2f64 * std::f64::consts::PI).sqrt() * sigma),
+                    norm: gaussian_norm(sigma),
                 }
             }
             Beta(a, b) => {
@@ -924,9 +924,7 @@ impl PdfKernel {
                 };
                 (ln_c + succ + fail).exp()
             }
-            PdfKernel::Normal { mu, sigma, norm } => {
-                norm * (-0.5 * ((x - mu) / sigma).powi(2)).exp()
-            }
+            PdfKernel::Normal { mu, sigma, norm } => gaussian_density(x,mu,sigma,norm),
             PdfKernel::Beta { am1, bm1, ln_beta } => {
                 // x_ln_y ignores x when a = 1 or b = 1
                 if x.is_nan() {
@@ -1029,7 +1027,7 @@ fn student_t_cdf(nu: f64, x: f64) -> f64 {
         return f64::NAN;
     }
     if nu == f64::INFINITY {
-        return std_normal_cdf(x);
+        return phi(x);
     }
     if x == 0f64 {
         return 0.5;
@@ -1048,7 +1046,7 @@ fn student_t_cdf(nu: f64, x: f64) -> f64 {
     let t2 = x.abs().max(1f64).powi(2);
     if nu * nu * nu >= 2e13 * t2 * t2 {
         let w2 = (nu - 0.5) * ln_1p_sq(x.abs() / nu.sqrt());
-        return std_normal_cdf(w2.sqrt().copysign(x));
+        return phi(w2.sqrt().copysign(x));
     }
     if x.abs() < 1f64 && x.abs() <= nu.sqrt() {
         let r = x.abs() / nu.sqrt();
@@ -1139,12 +1137,6 @@ fn ln_1p_sq(r: f64) -> f64 {
     } else {
         2f64 * r.ln() + (r * r).recip().ln_1p()
     }
-}
-
-/// Standard normal cdf, through `erfc` so that the lower tail keeps its relative precision
-#[inline]
-fn std_normal_cdf(z: f64) -> f64 {
-    0.5 * erfc(-z * std::f64::consts::FRAC_1_SQRT_2)
 }
 
 /// `x * ln(y)`, and 0 for `x = 0` even if `y = 0`
@@ -1295,7 +1287,7 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
                     inc_beta(n as f64 - k, k + 1f64, q)
                 }
             }
-            Normal(m, s) => std_normal_cdf((x - (*m).into()) / (*s).into()),
+            Normal(m, s) => phi(standardize(x, (*m).into(), (*s).into())),
             Beta(a, b) => {
                 let a: f64 = (*a).into();
                 let b: f64 = (*b).into();
@@ -1322,7 +1314,7 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
                 if x <= 0f64 {
                     0f64
                 } else {
-                    std_normal_cdf((x.ln() - (*mu).into()) / (*sigma).into())
+                    phi(standardize(x.ln(), (*mu).into(), (*sigma).into()))
                 }
             }
         }

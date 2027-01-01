@@ -5,7 +5,36 @@ use std::f64::consts::PI;
 ///
 /// `N(x|μ,σ) = 1/√(2πσ^2) exp(-(x-μ)^2/(2σ^2))`
 pub fn gaussian(x: f64, mu: f64, sigma: f64) -> f64 {
-    1f64 / ((2f64 * PI).sqrt() * sigma) * (-0.5 * ((x - mu) / sigma).powi(2)).exp()
+    gaussian_density(x, mu, sigma, gaussian_norm(sigma))
+}
+
+#[inline]
+pub(crate) fn gaussian_norm(sigma: f64) -> f64 {
+    // Dividing last avoids overflow of sqrt(2 pi) * sigma.
+    (2. * PI).sqrt().recip() / sigma
+}
+
+#[inline]
+pub(crate) fn standardize(x: f64, mu: f64, sigma: f64) -> f64 {
+    let diff = x - mu;
+    if diff.is_infinite() && x.is_finite() && mu.is_finite() {
+        x / sigma - mu / sigma
+    } else {
+        diff / sigma
+    }
+}
+
+#[inline]
+pub(crate) fn gaussian_density(x: f64, mu: f64, sigma: f64, norm: f64) -> f64 {
+    let z = standardize(x, mu, sigma);
+    let exponent = -0.5 * z * z;
+    // The exponential can underflow before multiplication by a large
+    // normalizer, or the normalizer alone can overflow.
+    if sigma > 0. && (!norm.is_finite() || (norm > 1. && exponent < -708.)) {
+        (exponent - sigma.ln() - 0.5 * (2. * PI).ln()).exp()
+    } else {
+        norm * exponent.exp()
+    }
 }
 
 /// Gamma function
@@ -146,8 +175,10 @@ pub fn inv_inc_beta(p: f64, a: f64, b: f64) -> f64 {
 /// Phi (CDF for Normal Dist)
 ///
 /// $$\Phi(x) = \frac{1}{2}\left[1 + \text{erf}\left(\frac{x}{\sqrt{2}}\right) \right]$$
+#[inline]
 pub fn phi(x: f64) -> f64 {
-    0.5 * (1f64 + erf(x / 2f64.sqrt()))
+    // Avoid cancellation of 1 + erf in the lower tail.
+    0.5 * erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
 }
 
 /// The principal branch of the Lambert W function, W_0(`z`).
