@@ -510,36 +510,43 @@ fn test_newton_cotes_stays_in_the_interval() {
 
 #[test]
 fn test_gauss_legendre_is_exact_to_rounding() {
-    // The tables for n <= 16 used to have 15 digits, with errors up to 5e-15 for n = 14. Higher
-    // degrees would amplify the rounding of the nodes.
+    // The previous tables contained transcription errors in the 11- and 12-point rules, including a
+    // node error of about 1e-4, as well as rounding errors of up to 5e-15 in other rules
     for n in 2..=30 {
-        for d in 0..4 {
+        for d in 0..2 * n {
             let r: f64 = integrate(|x: f64| x.powi(d as i32), (0.0, 1.0), GaussLegendre(n));
             let error = (r * (d + 1) as f64 - 1.0).abs();
-            assert!(error < 1e-15, "n = {}, degree {}: {:e}", n, d, error);
+            // x^d amplifies the rounding of the nodes
+            let tol = (d + 4) as f64 * f64::EPSILON;
+            assert!(error < tol, "n = {}, degree {}: {:e}", n, d, error);
         }
     }
 }
 
 #[test]
 fn test_zero_span() {
-    let inv = |x: f64| 1.0 / x;
+    let unused = |_: f64| -> f64 { panic!("f must not be evaluated") };
     for method in [
         GaussLegendre(5),
         NewtonCotes(4),
         G7K15(1e-10, 20),
         QAGS(1e-10, 20),
     ] {
-        let r: f64 = integrate(|x: f64| x * x, (1.5, 1.5), method);
+        let r: f64 = integrate(unused, (1.5, 1.5), method);
         assert_eq!(r, 0.0, "{:?}", method);
     }
-    // The ends aren't evaluation points, except for Newton-Cotes
-    let r: f64 = integrate(inv, (0.0, 0.0), GaussLegendre(5));
+    let inv = |x: f64| 1.0 / x;
+    let r: f64 = gauss_legendre_quadrature(inv, 5, (0.0, 0.0));
     assert_eq!(r, 0.0);
     let r: f64 = gauss_kronrod_quadrature(inv, (0.0, 0.0), G7K15(1e-10, 20));
     assert_eq!(r, 0.0);
     let r: f64 = kronrod_quadrature(inv, 15, (0.0, 0.0));
     assert_eq!(r, 0.0);
+    // Newton-Cotes has no zero without evaluating f, and used to panic
+    let r: f64 = newton_cotes_quadrature(|x: f64| x * x, 4, (1.5, 1.5));
+    assert_eq!(r, 0.0);
+    let r: f64 = newton_cotes_quadrature(inv, 4, (0.0, 0.0));
+    assert!(r.is_nan());
 }
 
 #[test]
@@ -552,4 +559,27 @@ fn test_gauss_legendre_huge_bounds() {
     assert!((r / exact - 1.0).abs() < 1e-14, "{:e}", r);
     let r: f64 = kronrod_quadrature(f, 15, (a, b));
     assert!((r / exact - 1.0).abs() < 1e-14, "{:e}", r);
+}
+
+#[test]
+fn test_gauss_kronrod_bisection_with_huge_bounds() {
+    // a + b overflows, so the midpoint used to be infinite
+    let a = 2f64.powi(1023);
+    let (b, mid) = (1.5 * a, 1.25 * a);
+    let f = |x: f64| {
+        assert!(x.is_finite() && a <= x && x <= b, "x = {:e}", x);
+        if x < mid {
+            0.0
+        } else {
+            1.0
+        }
+    };
+    let exact = 2f64.powi(1021);
+    for r in [
+        gauss_kronrod_quadrature(f, (a, b), G7K15(1e-10, 4)),
+        gauss_kronrod_quadrature_optimized(f, (a, b), G7K15(1e-10, 4)),
+    ] {
+        let r: f64 = r;
+        assert!((r / exact - 1.0).abs() < 1e-14, "{:e}", r);
+    }
 }

@@ -331,6 +331,9 @@ where
     F: Fn(f64) -> Y + Copy,
     Y: GKIntegrable + NCIntegrable,
 {
+    if a == b {
+        return Y::ZERO;
+    }
     match method {
         Integral::GaussLegendre(n) => gauss_legendre_quadrature(f, n, (a, b)),
         Integral::NewtonCotes(n) => newton_cotes_quadrature(f, n, (a, b)),
@@ -386,13 +389,16 @@ where
 ///
 /// More nodes don't always help: the interpolation is unstable for large `n`. Prefer `n <= 10`, or
 /// one of the Gauss methods.
+///
+/// For `a == b`, `f(a)` is still evaluated, since `Y` has no zero: the result is 0, or NaN if `f(a)`
+/// isn't finite. [`integrate`] returns 0 there without evaluating `f`.
 pub fn newton_cotes_quadrature<F, Y>(f: F, n: usize, (a, b): (f64, f64)) -> Y
 where
     F: Fn(f64) -> Y,
     Y: NCIntegrable,
 {
     if a == b {
-        // Lagrange interpolation needs distinct nodes. The integral is 0, or not finite like f(a).
+        // Lagrange interpolation needs distinct nodes
         let node_x = [-1f64, 1f64];
         let node_y = Y::compute_node_y(|_| f(a), &node_x);
         let q = Y::integrate_polynomial(&Y::compute_polynomial(&node_x, &node_y));
@@ -492,7 +498,8 @@ where
     while let Some((a, b, tol, max_iter)) = S.pop() {
         let G = gauss_legendre_quadrature(f, g as usize, (a, b));
         let K = kronrod_quadrature(f, k as usize, (a, b));
-        let c = (a + b) / 2f64;
+        // The same midpoint as for the nodes, since a + b can overflow
+        let c = center_and_half_width(a, b).0;
         let tol_curr = if method.is_relative() {
             tol * G.gk_norm()
         } else {
