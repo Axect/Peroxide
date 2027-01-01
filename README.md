@@ -195,6 +195,10 @@ Peroxide can do many things.
   - Numerical integration: Newton-Cotes, Gauss-Legendre (up to 30th order), adaptive Gauss-Kronrod (G7K15 through G30K61, absolute & relative tolerance variants, infinite intervals), QAGS for integrable singularities
   - Root finding (trait-based since `v0.37.0`): Bisection, False Position, Secant, Newton, Broyden
 - Statistics: probability distributions (Bernoulli, Uniform, Binomial, Normal, Gamma, Beta, Student's-t, LogNormal, Weighted Uniform), RNG algorithms (Acceptance-Rejection, Marsaglia Polar, Ziggurat, Piecewise Rejection Sampling), ordered statistics (median, R-compatible quantile), confusion matrix & metrics
+  - Sample means for real vectors and matrix columns use compensated summation. Sample standard deviations can remain finite even when the variance overflows. With `parallel`, large covariance and correlation matrices can use multiple threads.
+  - `OrderedStat::quantile` and `quantiles` support all nine R quantile types. Use `Type7` for R's default. Empty samples or samples containing `NaN` produce `NaN` results. A `NaN` probability produces `NaN` at that position. Probabilities outside `[0, 1]` by more than `100 * f64::EPSILON` panic.
+  - `lm` fits an intercept and one or more targets. For rank-deficient designs it uses a numerical rank cutoff and includes the intercept in the minimum-norm calculation.
+  - Bernoulli sampling never succeeds at probability zero. Piecewise rejection sampling rejects points with zero target density even on a zero draw. Seeded results can differ at exact ties and shared interval boundaries.
 - Special functions: wrapper of the pure-Rust `puruspe` crate
 - Utils: R / MATLAB / NumPy / Julia style macros & functions
 - Plotting: matplotlib-based `Plot2D` via `pyo3` (`plot` feature)
