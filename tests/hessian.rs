@@ -89,6 +89,21 @@ fn overflowing_diagonal_does_not_contaminate_mixed_derivatives() {
 }
 
 #[test]
+fn negative_power_keeps_the_primal_independent_of_the_seed() {
+    let a = 0.625;
+    let seed = 2f64.powi(-600);
+    let unseeded = AD0(a).powi(-3);
+    let seeded = AD1(a, seed).powi(-3);
+    assert_eq!(unseeded.value().to_bits(), seeded.value().to_bits());
+    let h = hessian(
+        |v| ((a + v[0] * seed).powi(-3) - 4.096) * v[1].powi(2) * 2f64.powi(50),
+        &[0., 0.],
+    );
+    assert_eq!(h[(0, 1)], 0.);
+    assert_eq!(h[(1, 0)], 0.);
+}
+
+#[test]
 fn test_hessian_degenerate() {
     let one = hessian(|v: &Vec<AD>| v[0].powi(3), &[2f64]);
     assert_close(&one, &[vec![12f64]], 0f64);

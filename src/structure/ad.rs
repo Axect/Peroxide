@@ -825,23 +825,25 @@ impl<const N: usize> PowOps for Jet<N> {
             return power(1. / *self);
         }
         let result = power(*self);
-        if !result.value.is_normal() || result.deriv.iter().any(|v| !v.is_finite()) {
+        if !result.value.is_normal() {
             return power(1. / *self);
         }
-        // A small positive power can lose a coefficient that becomes
-        // significant after inversion. Lower orders also contribute to
-        // every higher order, even where the input coefficient is zero.
-        if result.value.abs() < 0.5 {
-            if let Some(first) = self.deriv.iter().position(|&v| v != 0.) {
-                if result.deriv[first..].iter().any(|v| !v.is_normal()) {
-                    return power(1. / *self);
-                }
+        // The primal must not depend on the directional seed. If a
+        // Taylor coefficient is lost, retry only that order and higher:
+        // changing lower orders can corrupt mixed Hessian entries.
+        let mut inverse = 1. / result;
+        let mut seeded = false;
+        for i in 0..N {
+            seeded |= self.deriv[i] != 0.;
+            let c = result.deriv[i];
+            if !c.is_finite()
+                || !inverse.deriv[i].is_finite()
+                || (seeded && result.value.abs() < 0.5 && !c.is_normal())
+            {
+                let retry = power(1. / *self);
+                inverse.deriv[i..].copy_from_slice(&retry.deriv[i..]);
+                break;
             }
-        }
-        // The inverse recurrence itself can overflow before cancellation.
-        let inverse = 1. / result;
-        if inverse.deriv.iter().any(|v| !v.is_finite()) {
-            return power(1. / *self);
         }
         inverse
     }
