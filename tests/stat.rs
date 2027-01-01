@@ -206,24 +206,31 @@ fn test_lm_underdetermined_min_norm() {
         }
     }
 
-    // x2 = x1 + 1 with x1 alternating 0 and 2^40: the null-space part of the mean is small
-    // relative to the mean but real. Minimum norm (2/3, -1/3, 1/3), fitted values 1
-    let h = 2f64.powi(39);
-    let data: Vec<f64> = (0..1024)
-        .flat_map(|i| {
-            let x = if i % 2 == 0 { 0.0 } else { 2.0 * h };
-            [x, x + 1.0]
-        })
-        .collect();
-    let x = matrix(data, 1024, 2, Row);
-    for input in [x.clone(), x.change_shape()] {
-        let coef = lm(&input, &matrix(vec![1.0; 1024], 1024, 1, Col));
-        for (i, c) in [2.0 / 3.0, -1.0 / 3.0, 1.0 / 3.0].iter().enumerate() {
-            assert!((coef[(i, 0)] - c).abs() < 1e-9, "{:?}", coef);
-        }
-        for i in 0..2 {
-            let fit = coef[(0, 0)] + coef[(1, 0)] * input[(i, 0)] + coef[(2, 0)] * input[(i, 1)];
-            assert!((fit - 1.0).abs() < 1e-3, "row {} fit {} {:?}", i, fit, coef);
+    // x2 = x1 + 1 with x1 alternating 0 and 2 h: the null-space part of the mean is small
+    // relative to the mean but real. For h = 2^20 the minimum norm (2/3, -1/3, 1/3) keeps
+    // the fitted values; for h = 2^39 applying it in floating point moves them by about
+    // 2^40 eps, so the correction may be dropped, but the fitted values must stay 1
+    for (e, min_norm) in [(20, true), (39, false)] {
+        let h = 2f64.powi(e);
+        let data: Vec<f64> = (0..1024)
+            .flat_map(|i| {
+                let x = if i % 2 == 0 { 0.0 } else { 2.0 * h };
+                [x, x + 1.0]
+            })
+            .collect();
+        let x = matrix(data, 1024, 2, Row);
+        for input in [x.clone(), x.change_shape()] {
+            let coef = lm(&input, &matrix(vec![1.0; 1024], 1024, 1, Col));
+            if min_norm {
+                for (i, c) in [2.0 / 3.0, -1.0 / 3.0, 1.0 / 3.0].iter().enumerate() {
+                    assert!((coef[(i, 0)] - c).abs() < 1e-12, "{:?}", coef);
+                }
+            }
+            for i in 0..2 {
+                let fit =
+                    coef[(0, 0)] + coef[(1, 0)] * input[(i, 0)] + coef[(2, 0)] * input[(i, 1)];
+                assert!((fit - 1.0).abs() < 1e-6, "row {} fit {} {:?}", i, fit, coef);
+            }
         }
     }
 
@@ -247,6 +254,18 @@ fn test_lm_underdetermined_min_norm() {
         for i in 0..4 {
             let fit = coef[(0, 0)] + coef[(1, 0)] * input[(i, 0)] + coef[(2, 0)] * input[(i, 1)];
             assert!((fit - 1.0).abs() < 1e-12, "row {} fit {} {:?}", i, fit, coef);
+        }
+    }
+
+    // Cancelling products: rows (0, 1), (0, 1), (2^50, 2^50), (2^50, 2^50 + 2). The
+    // correction must not move the fitted values of the constant target
+    let h = 2f64.powi(50);
+    let x = matrix(vec![0.0, 1.0, 0.0, 1.0, h, h, h, h + 2.0], 4, 2, Row);
+    for input in [x.clone(), x.change_shape()] {
+        let coef = lm(&input, &matrix(vec![1.0; 4], 4, 1, Col));
+        for i in 0..4 {
+            let fit = coef[(0, 0)] + coef[(1, 0)] * input[(i, 0)] + coef[(2, 0)] * input[(i, 1)];
+            assert!((fit - 1.0).abs() < 1e-6, "row {} fit {} {:?}", i, fit, coef);
         }
     }
 

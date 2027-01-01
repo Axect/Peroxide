@@ -715,7 +715,8 @@ pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
 /// `target`. For a rank deficient or underdetermined design, a null-space correction
 /// minimizes the coefficient norm including the intercept. The correction is omitted when
 /// the projection of the input rows onto that null space is indistinguishable from rounding
-/// error, which can happen when every row of the input is large.
+/// error, which can happen when every row of the input is large, and for a target whose
+/// fitted values it would move by more than `1e-6` of their largest magnitude.
 ///
 /// The fit uses the thin SVD of the input shifted by its first row and then centered, with
 /// singular values at or below `$\max(m, n)\, \epsilon\, \sigma_{\max}$` treated as zero,
@@ -834,15 +835,41 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         // 1 / sigma and d
         let inv_sigma = if large { 1f64 / h / g_max } else { 1f64 };
         let d = inv_sigma * inv_sigma + dot_f64_unrolled(&u, &u);
+        // Fitted values of the rows for the coefficients `beta` (intercept first)
+        let predict = |beta: &[f64]| {
+            let mut fit = vec![beta[0]; m];
+            for (col, b_j) in x.chunks_exact(m).zip(&beta[1..]) {
+                for (f, x_ij) in fit.iter_mut().zip(col) {
+                    *f += x_ij * b_j;
+                }
+            }
+            fit
+        };
         for c in 0..k {
+            let before: Vec<f64> = (0..=n).map(|i| coef[(i, c)]).collect();
             let scaled = if large {
-                coef[(0, c)] / h / g_max / d
+                before[0] / h / g_max / d
             } else {
-                coef[(0, c)] / d
+                before[0] / d
             };
-            coef[(0, c)] = if large { scaled / h / g_max } else { scaled };
+            let mut after = before.clone();
+            after[0] = if large { scaled / h / g_max } else { scaled };
             for j in 0..n {
-                coef[(j + 1, c)] += scaled * u[j];
+                after[j + 1] += scaled * u[j];
+            }
+            // A small residual in the direction check does not bound the change of the
+            // fitted values under cancellation, so the fitted values are compared directly
+            // and the correction is dropped for this target if it changes them
+            let (fit_before, fit_after) = (predict(&before), predict(&after));
+            let scale = fit_before.iter().fold(0f64, |a, &b| a.max(b.abs()));
+            let kept = fit_before
+                .iter()
+                .zip(&fit_after)
+                .all(|(b, a)| (a - b).abs() <= 1e-6 * scale);
+            if kept {
+                for (i, a) in after.iter().enumerate() {
+                    coef[(i, c)] = *a;
+                }
             }
         }
     }
