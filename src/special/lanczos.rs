@@ -306,7 +306,7 @@ fn sin_pi(x: f64) -> f64 {
 /// ln Gamma(2 + e) for |e| <= 1/2.
 ///
 /// The even and odd coefficients run as two independent Horner chains in `e^2`,
-/// which halves the dependent latency of the 28-term sum.
+/// reducing the dependency depth of the 28-term sum.
 #[inline]
 fn ln_gamma_2(e: f64) -> f64 {
     let c = &LN_GAMMA_2_SERIES;
@@ -345,11 +345,11 @@ fn ln_gamma_pos(x: f64) -> f64 {
         let l = if x < 1e15 {
             (horner(&LANCZOS_P, x) / horner(&LANCZOS_Q, x)).ln()
         } else {
-            // ln(P/Q) = ln sqrt(2 pi) + 36/x + O(x^-2); for x >= 1e15 the dropped
-            // 3.6e-14 is below one ulp of the result (> 3e16).
+            // The leading correction to ln(P/Q) is approximately 36.0833/x.
+            // For x >= 1e15 it is negligible compared with one ulp of ln Gamma(x).
             LN_SQRT_2PI
         };
-        // y ln t - t with t = y + g and y = x - 1/2 exact.
+        // Rearrange y ln t - t with t = y + g and y = x - 1/2.
         (x - 0.5) * (t.ln() - 1.0) + (l - LANCZOS_G)
     }
 }
