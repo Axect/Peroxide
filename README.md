@@ -196,13 +196,15 @@ Peroxide can do many things.
     - `BasicODESolver::solve` advances by the accepted step and clips the final trial to the endpoint. For manual integration, `step_with_size` returns `(accepted_dt, next_dt)` and `stepper` reuses scratch space across calls.
     - With a deterministic, side-effect-free RHS, `solve_with_fsal` reuses derivatives in RK5, BS23, DP45 and TSIT45. Ordinary `solve` keeps every RHS call, including retries.
   - Numerical integration: Newton-Cotes, Gauss-Legendre (up to 30th order), adaptive Gauss-Kronrod (G7K15 through G30K61, absolute & relative tolerance variants, infinite intervals), QAGS for integrable singularities
+    - `integrate` skips the integrand on zero-width intervals. On finite, nonempty intervals, `NewtonCotes(1)` through `NewtonCotes(10)` use precomputed weights for `f64` and `C64`. `gauss_kronrod_quadrature` evaluates shared Gauss and Kronrod nodes once per panel.
   - Root finding (trait-based since `v0.37.0`): Bisection, False Position, Secant, Newton, Broyden
+    - Newton and secant check the final iterate. Broyden's `tol` controls the residual. Its `rtol` is an absolute step threshold: a small step without convergence returns `NotConverge`, not a root.
 - Statistics: probability distributions (Bernoulli, Uniform, Binomial, Normal, Gamma, Beta, Student's-t, LogNormal, Weighted Uniform), RNG algorithms (Acceptance-Rejection, Marsaglia Polar, Ziggurat, Piecewise Rejection Sampling), ordered statistics (median, R-compatible quantile), confusion matrix & metrics
   - Sample means for real vectors and matrix columns use compensated summation. Sample standard deviations can remain finite even when the variance overflows. With `parallel`, large covariance and correlation matrices can use multiple threads.
   - `OrderedStat::quantile` and `quantiles` support all nine R quantile types. Use `Type7` for R's default. Empty samples or samples containing `NaN` produce `NaN` results. A `NaN` probability produces `NaN` at that position. Probabilities outside `[0, 1]` by more than `100 * f64::EPSILON` panic.
   - `lm` fits an intercept and one or more targets. For rank-deficient designs it uses a numerical rank cutoff and includes the intercept in the minimum-norm calculation.
   - Bernoulli sampling never succeeds at probability zero. Piecewise rejection sampling rejects points with zero target density even on a zero draw. Seeded results can differ at exact ties and shared interval boundaries.
-- Special functions: wrapper of the pure-Rust `puruspe` crate
+- Special functions: native Gamma, log-Gamma and Beta functions, plus functions from the pure-Rust `puruspe` crate. `ln_gamma(x)` returns the logarithm of the absolute value of Gamma. `phi(x)` uses the complementary error function to preserve small lower-tail probabilities.
 - Utils: R / MATLAB / NumPy / Julia style macros & functions
 - Plotting: matplotlib-based `Plot2D` via `pyo3` (`plot` feature)
 - DataFrame: mixed-type columns; CSV / NetCDF / Parquet I/O (`csv` / `nc` / `parquet` features); shape & info, row / column operations, series & frame statistics (`describe`, `mean`, ...)
