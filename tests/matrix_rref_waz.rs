@@ -1,11 +1,17 @@
- use peroxide::fuga::*;
- use peroxide::traits::matrix::{Form, SolveKind};
+use peroxide::fuga::*;
+use peroxide::traits::matrix::{Form, SolveKind};
 
 fn assert_matrix_close(out: &Matrix, expected: &[f64]) {
     assert_eq!(out.nrow() * out.ncol(), expected.len());
     for (i, &want) in expected.iter().enumerate() {
         let got = out[(i / out.ncol(), i % out.ncol())];
-        assert!((got - want).abs() <= 1e-12, "entry {}: {} != {}", i, got, want);
+        assert!(
+            (got - want).abs() <= 1e-12,
+            "entry {}: {} != {}",
+            i,
+            got,
+            want
+        );
     }
 }
 
@@ -22,7 +28,10 @@ fn rref_swaps_rows_skips_empty_leads_and_preserves_rectangular_layout() {
         ),
     ] {
         let expected_col = expected.change_shape();
-        for (input, expected) in [(input.clone(), expected), (input.change_shape(), expected_col)] {
+        for (input, expected) in [
+            (input.clone(), expected),
+            (input.change_shape(), expected_col),
+        ] {
             let out = input.rref();
             assert_eq!(out.shape(), expected.shape());
             assert_eq!(out.as_slice(), expected.as_slice());
@@ -123,7 +132,9 @@ fn waz_preserves_rectangular_truncation_and_singular_results() {
     let no_first_pivot = matrix(vec![-0., 1., 1., 0.], 2, 2, Row);
     for form in [Form::Diagonal, Form::Identity] {
         for a in [wide.clone(), wide.change_shape()] {
-            let factor = a.waz(form).expect("wide input uses the leading square block");
+            let factor = a
+                .waz(form)
+                .expect("wide input uses the leading square block");
             let verified = &(&factor.w.t() * &prefix) * &factor.z;
             let expected = match form {
                 Form::Diagonal => [4., 0., 0., 2.5],
