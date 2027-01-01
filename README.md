@@ -182,13 +182,16 @@ Peroxide can do many things.
 - Linear Algebra: effective `Matrix` structure, LU / QR / SVD / Cholesky decompositions (`O3` feature for the last one), determinant, inverse, block partitioning, reduced row echelon form, eigenvalue & eigenvector, matrix exponential
 - Functional Programming: easier functional programming with `Vec<f64>`; matrix maps (`fmap`, `col_map`, `row_map`)
 - Automatic Differentiation: const-generic `Jet<N>` for arbitrary-order forward AD (`Dual`, `HyperDual` aliases), `#[ad_function]` proc macro, exact Jacobian via `jacobian()`, Hessian via `hessian()`, `Real` trait over `f64` and `Jet<N>`
+  - For nonempty inputs, `jacobian` evaluates the function once per input coordinate. An empty input needs one call to determine the output dimension. The output length must be fixed.
 - Numerical Analysis
   - Signal processing: `conv` and `conv2` compute real linear convolution. `ConvMode::Full` keeps all samples, `Same` centers the result on the first input (left center for even kernels), and `Valid` keeps only complete overlaps.
   - With `complex`, `fft` accepts real or complex samples and `fft2` accepts a `ComplexMatrix`. The forward transform uses a negative exponent; `ifft` and `ifft2` divide by the number of samples. The native backend supports arbitrary lengths via radix-2 FFT and Bluestein's algorithm.
   - Large dense 1D and 2D real convolutions and polynomial products can use FFTs even without optional features. The two real inputs share a forward transform. Expect floating-point roundoff, especially near cancellation. Small kernels, narrow output windows and numerically sensitive inputs may use direct summation.
   - Repeated transforms on the same thread reuse the two most recent eligible FFT plans (axis length up to 16,384). This retains plan and scratch memory, not transform results.
   - Interpolation & splines: Lagrange interpolation, Cubic / Cubic Hermite (Akima, quadratic slope estimation) / B-Spline
+    - Cubic and cubic Hermite splines require at least three finite, strictly increasing node coordinates with matching values. Reversing the integration limits reverses the sign. B-splines use the left limit at the final parameter.
   - Non-linear regression: Gradient Descent, Levenberg-Marquardt
+    - If the model returns `None` for a trial, gradient descent stops at the last accepted parameters. Levenberg-Marquardt retains those parameters and increases damping for another trial when the iteration and damping limits permit.
   - ODE (trait-based since `v0.36.0`): explicit (Ralston 3rd & 4th, Runge-Kutta 4th & 5th), embedded (Bogacki-Shampine 3(2), Runge-Kutta-Fehlberg 5(4) & 8(7), Dormand-Prince 5(4), Tsitouras 5(4)), implicit (Gauss-Legendre 4th)
     - `BasicODESolver::solve` advances by the accepted step and clips the final trial to the endpoint. For manual integration, `step_with_size` returns `(accepted_dt, next_dt)` and `stepper` reuses scratch space across calls.
     - With a deterministic, side-effect-free RHS, `solve_with_fsal` reuses derivatives in RK5, BS23, DP45 and TSIT45. Ordinary `solve` keeps every RHS call, including retries.
