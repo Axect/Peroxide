@@ -23,7 +23,7 @@
 use rand::prelude::*;
 use rand_distr::uniform::SampleUniform;
 
-use crate::statistics::dist::{WeightedUniform, RNG};
+use crate::statistics::dist::WeightedUniform;
 #[allow(unused_imports)]
 use crate::structure::matrix::*;
 
@@ -466,41 +466,7 @@ pub fn prs<F>(f: F, n: usize, (a, b): (f64, f64), m: usize, eps: f64) -> anyhow:
 where
     F: Fn(f64) -> f64 + Copy,
 {
-    let mut rng = rand::rng();
-
-    let mut result = vec![0f64; n];
-
-    let w = WeightedUniform::from_max_pool_1d(f, (a, b), m, eps)?;
-    if n == 0 {
-        return Ok(result);
-    }
-
-    let mut initial_x = w.sample(n);
-    let mut left_num = n;
-
-    while left_num > 0 {
-        for &x in initial_x.iter() {
-            let weight = w.weight_at(x);
-            if weight <= 0f64 {
-                continue;
-            } else {
-                let y = rng.random_range(0f64..=weight);
-
-                // Accept with probability f(x) / weight: `y < fx` rejects zero
-                // density on a draw of exactly 0, and fx >= weight always accepts.
-                let fx = f(x);
-                if fx >= weight || y < fx {
-                    result[n - left_num] = x;
-                    left_num -= 1;
-                    if left_num == 0 {
-                        return Ok(result);
-                    }
-                }
-            }
-        }
-        initial_x = w.sample(left_num);
-    }
-    panic!("Error: failed to generate {} samples", n);
+    prs_with_rng(f, n, (a, b), m, eps, &mut rand::rng())
 }
 
 /// Piecewise Rejection Sampling with specific Rng
@@ -543,37 +509,35 @@ pub fn prs_with_rng<F, R: Rng + Clone>(
 where
     F: Fn(f64) -> f64 + Copy,
 {
-    let mut result = vec![0f64; n];
-
     let w = WeightedUniform::from_max_pool_1d(f, (a, b), m, eps)?;
+    let mut result = Vec::with_capacity(n);
     if n == 0 {
         return Ok(result);
     }
 
-    let mut initial_x = w.sample_with_rng(rng, n);
-    let mut left_num = n;
+    // One alias table serves every proposal round; buffers are reused.
+    let alias = w.interval_alias();
+    let weights = w.weights();
+    let mut idx = Vec::with_capacity(n);
+    let mut xs = Vec::with_capacity(n);
 
-    while left_num > 0 {
-        for &x in initial_x.iter() {
-            let weight = w.weight_at(x);
-            if weight <= 0f64 {
-                continue;
-            } else {
-                let y = rng.random_range(0f64..=weight);
+    loop {
+        w.sample_indexed(&alias, rng, n - result.len(), &mut idx, &mut xs);
+        // The envelope of a proposal is the weight of the interval it was drawn
+        // from; the alias table never draws an interval of zero probability.
+        for (&i, &x) in idx.iter().zip(xs.iter()) {
+            let weight = weights[i];
+            let y = rng.random_range(0f64..=weight);
 
-                // Accept with probability f(x) / weight: `y < fx` rejects zero
-                // density on a draw of exactly 0, and fx >= weight always accepts.
-                let fx = f(x);
-                if fx >= weight || y < fx {
-                    result[n - left_num] = x;
-                    left_num -= 1;
-                    if left_num == 0 {
-                        return Ok(result);
-                    }
+            // Accept with probability f(x) / weight: `y < fx` rejects zero
+            // density on a draw of exactly 0, and fx >= weight always accepts.
+            let fx = f(x);
+            if fx >= weight || y < fx {
+                result.push(x);
+                if result.len() == n {
+                    return Ok(result);
                 }
             }
         }
-        initial_x = w.sample_with_rng(rng, left_num);
     }
-    panic!("Error: failed to generate {} samples", n);
 }

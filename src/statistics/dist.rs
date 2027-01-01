@@ -1026,26 +1026,52 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
     }
 }
 
-impl RNG for WeightedUniform<f64> {
-    fn sample_with_rng<R: Rng + Clone>(&self, rng: &mut R, n: usize) -> Vec<f64> {
-        // The weights are densities, so an interval has probability weight * width
+impl WeightedUniform<f64> {
+    /// Alias table over the intervals. The weights are densities, so an
+    /// interval has probability weight * width.
+    pub(crate) fn interval_alias(&self) -> WeightedAliasIndex<f64> {
         let probs: Vec<f64> = self
             .weights
             .iter()
             .zip(self.intervals.iter())
             .map(|(w, (a, b))| w * (b - a))
             .collect();
-        let w = WeightedAliasIndex::new(probs).unwrap();
-        let mut rng_clip = rng.clone();
-        let ics: Vec<usize> = w.sample_iter(&mut rng_clip).take(n).collect();
-        *rng = rng_clip;
+        WeightedAliasIndex::new(probs).unwrap()
+    }
 
-        ics.into_iter()
-            .map(|idx| {
-                let (l, r) = self.intervals[idx];
+    /// Replaces `idx` with `n` interval indices, then `x` with one point per
+    /// index. All indices are drawn before any point, which is the stream
+    /// order of `sample_with_rng`.
+    pub(crate) fn sample_indexed<R: Rng>(
+        &self,
+        alias: &WeightedAliasIndex<f64>,
+        rng: &mut R,
+        n: usize,
+        idx: &mut Vec<usize>,
+        x: &mut Vec<f64>,
+    ) {
+        idx.clear();
+        idx.extend((0..n).map(|_| alias.sample(rng)));
+        x.clear();
+        x.extend(idx.iter().map(|&i| {
+            let (l, r) = self.intervals[i];
+            rng.random_range(l..=r)
+        }));
+    }
+}
+
+impl RNG for WeightedUniform<f64> {
+    fn sample_with_rng<R: Rng + Clone>(&self, rng: &mut R, n: usize) -> Vec<f64> {
+        // Same stream as `sample_indexed`: all indices, then all points. The
+        // second collect reuses the index allocation in place.
+        let alias = self.interval_alias();
+        let idx: Vec<usize> = (0..n).map(|_| alias.sample(rng)).collect();
+        idx.into_iter()
+            .map(|i| {
+                let (l, r) = self.intervals[i];
                 rng.random_range(l..=r)
             })
-            .collect::<Vec<f64>>()
+            .collect()
     }
 
     fn pdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64 {
@@ -1314,22 +1340,25 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> MVRNG for MVDist<T> {
     fn sample_with_rng<R: Rng + Clone>(&self, rng: &mut R, n: usize) -> Matrix {
         match self {
             MVDist::Dirichlet(alpha_t) => {
-                let alpha: Vec<f64> = alpha_t.iter().map(|&a| a.into()).collect();
-                let k = alpha.len();
+                let k = alpha_t.len();
                 let mut sample_data = vec![0f64; n * k];
+                if n == 0 || k == 0 {
+                    return matrix(sample_data, n, k, Row);
+                }
 
-                for i in 0..n {
+                let gammas: Vec<rand_distr::Gamma<f64>> = alpha_t
+                    .iter()
+                    .map(|&a| rand_distr::Gamma::new(a.into(), 1.0).unwrap())
+                    .collect();
+
+                for row in sample_data.chunks_exact_mut(k) {
                     let mut sum = 0f64;
-                    let mut y = vec![0f64; k];
-
-                    for j in 0..k {
-                        let gamma_dist = rand_distr::Gamma::new(alpha[j], 1.0).unwrap();
-                        y[j] = gamma_dist.sample(rng);
-                        sum += y[j];
+                    for (y, gamma_dist) in row.iter_mut().zip(gammas.iter()) {
+                        *y = gamma_dist.sample(rng);
+                        sum += *y;
                     }
-
-                    for j in 0..k {
-                        sample_data[i * k + j] = y[j] / sum;
+                    for y in row.iter_mut() {
+                        *y /= sum;
                     }
                 }
 
@@ -1485,7 +1514,13 @@ impl MatRNG for MatDist {
                     // Bartlett Decomposition Requires Cholesky on the Scale Matrix
                     let l_mat = scale.cholesky(UPLO::Lower);
                     let mut samples = Vec::with_capacity(n);
+                    if n == 0 {
+                        return samples;
+                    }
                     let normal = rand_distr::StandardNormal;
+                    let chis: Vec<rand_distr::ChiSquared<f64>> = (0..p)
+                        .map(|i| rand_distr::ChiSquared::new(*df - i as f64).unwrap())
+                        .collect();
 
                     for _ in 0..n {
                         let mut a_mat = matrix(vec![0f64; p * p], p, p, Row);
@@ -1494,8 +1529,7 @@ impl MatRNG for MatDist {
                         for i in 0..p {
                             for j in 0..=i {
                                 if i == j {
-                                    let chi = rand_distr::ChiSquared::new(*df - i as f64).unwrap();
-                                    a_mat[(i, i)] = chi.sample(rng).sqrt();
+                                    a_mat[(i, i)] = chis[i].sample(rng).sqrt();
                                 } else {
                                     a_mat[(i, j)] = rng.sample(normal);
                                 }
