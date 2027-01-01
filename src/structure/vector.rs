@@ -401,12 +401,7 @@ impl FPVector for Vec<f64> {
     /// }
     /// ```
     fn skip(&self, n: usize) -> Vec<f64> {
-        let l = self.len();
-        let mut v = vec![0f64; l - n];
-        for (i, j) in (n..l).enumerate() {
-            v[i] = self[j];
-        }
-        v
+        self[n..].to_vec()
     }
 
     fn sum(&self) -> f64 {
@@ -614,7 +609,13 @@ impl ParallelMutFP for Vec<f64> {
 impl Algorithm for Vec<f64> {
     type Scalar = f64;
 
-    /// Assign rank
+    /// Assign zero-based descending ranks, with ties in input order.
+    ///
+    /// An empty vector has no ranks. A singleton has rank zero, even for NaN.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a vector with two or more elements contains a NaN.
     ///
     /// # Examples
     /// ```
@@ -628,22 +629,32 @@ impl Algorithm for Vec<f64> {
     /// }
     /// ```
     fn rank(&self) -> Vec<usize> {
-        let l = self.len();
-        let idx = (1..(l + 1)).collect::<Vec<usize>>();
+        let len = self.len();
+        if len < 2 {
+            return vec![0; len];
+        }
+        assert!(
+            self.iter().all(|x| !x.is_nan()),
+            "cannot rank a vector containing NaN"
+        );
 
-        let mut vec_tup = self
-            .clone()
-            .into_iter()
-            .zip(idx.clone())
-            .collect::<Vec<(f64, usize)>>();
-        vec_tup.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap().reverse());
-        let indices = vec_tup.into_iter().map(|(_, y)| y).collect::<Vec<usize>>();
-        idx.into_iter()
-            .map(|x| indices.clone().into_iter().position(|t| t == x).unwrap())
-            .collect::<Vec<usize>>()
+        let mut ranks = vec![0; len];
+        let mut indices: Vec<_> = (0..len).collect();
+        indices.sort_unstable_by(|&a, &b| {
+            self[b]
+                .partial_cmp(&self[a])
+                .unwrap()
+                .then_with(|| a.cmp(&b))
+        });
+        for (rank, index) in indices.into_iter().enumerate() {
+            ranks[index] = rank;
+        }
+        ranks
     }
 
-    /// Sign of Permutation
+    /// Sign of the stable ascending permutation within each NaN-separated run.
+    ///
+    /// The empty vector has sign `+1`.
     ///
     /// # Examples
     /// ```
@@ -660,21 +671,43 @@ impl Algorithm for Vec<f64> {
     /// }
     /// ```
     fn sign(&self) -> f64 {
-        let l = self.len();
-        let mut v = self.clone();
-        let mut sgn = 1f64;
+        let mut indices = Vec::new();
+        let mut odd = false;
+        for run in self.split(|x| x.is_nan()) {
+            if run.is_sorted() {
+                continue;
+            }
+            // Count directly for short runs rather than allocating and sorting.
+            if run.len() <= 32 {
+                for (i, &right) in run.iter().enumerate() {
+                    for &left in &run[..i] {
+                        odd ^= left > right;
+                    }
+                }
+                continue;
+            }
 
-        for i in 0..(l - 1) {
-            for j in 0..(l - 1 - i) {
-                if v[j] > v[j + 1] {
-                    sgn *= -1f64;
-                    let (a, b) = (v[j], v[j + 1]);
-                    v[j] = b;
-                    v[j + 1] = a;
+            indices.clear();
+            indices.extend(0..run.len());
+            indices.sort_unstable_by(|&a, &b| {
+                run[a].partial_cmp(&run[b]).unwrap().then_with(|| a.cmp(&b))
+            });
+
+            // Restore the identity, fixing one index with each swap. The
+            // input-order tie-break keeps equal values out of the parity.
+            for i in 0..indices.len() {
+                while indices[i] != i {
+                    let j = indices[i];
+                    indices.swap(i, j);
+                    odd = !odd;
                 }
             }
         }
-        sgn
+        if odd {
+            -1f64
+        } else {
+            1f64
+        }
     }
 
     /// arg max
