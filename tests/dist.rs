@@ -374,6 +374,73 @@ fn student_t_lower_tail() {
 }
 
 #[test]
+fn student_t_centre_and_far_tail() {
+    // Reference: mpmath at 50 digits
+    let rel = |p: f64, e: f64| (p / e - 1f64).abs();
+    // nu / (x^2 + nu) rounded to 1 near the centre: cdf(1e-10) was exactly 0.5
+    let t3 = StudentT(3f64);
+    assert!(t3.cdf(1e-10) > 0.5);
+    assert!(rel(t3.cdf(1e-10) - 0.5, 3.675525969478613e-11) < 1e-6);
+    // was 0.4996010622983, a relative error of 9e-9
+    assert!(rel(StudentT(1e6).cdf(-1e-3), 0.49960105788582454) < 1e-9);
+    // The centre branch must not swallow a small lower tail at large nu
+    assert!(rel(StudentT(1e4).cdf(-10.0), 9.8164037143319145e-24) < 1e-9);
+    // x^2 overflowed: the heavy tails were 0
+    assert!(rel(StudentT(0.5).pdf(-1e200), 1.6035048770711146e-301) < 1e-9);
+    assert!(rel(StudentT(0.5).cdf(-1e200), 3.2070097541422291e-101) < 1e-9);
+    assert!(rel(StudentT(0.01).cdf(-1e200), 0.0048526328575587) < 1e-9);
+    assert_eq!(t3.cdf(f64::INFINITY), 1f64);
+    assert_eq!(t3.cdf(f64::NEG_INFINITY), 0f64);
+    assert_eq!(t3.pdf(f64::INFINITY), 0f64);
+}
+
+#[test]
+fn normal_lognormal_lower_tail() {
+    // Reference: mpmath at 50 digits. 0.5 (1 + erf) rounded these to 0
+    let rel = |p: f64, e: f64| (p / e - 1f64).abs();
+    assert!(rel(Normal(0.0, 1.0).cdf(-10.0), 7.619853024160527e-24) < 1e-12);
+    assert!(rel(Normal(3.0, 2.0).cdf(-40.0), 7.7843970771826338e-103) < 1e-12);
+    assert!(rel(LogNormal(0.0, 1.0).cdf(1e-10), 1.2841756306435297e-117) < 1e-12);
+    assert_eq!(Normal(0.0, 1.0).cdf(40.0), 1f64);
+}
+
+#[test]
+fn lognormal_gamma_pdf_extreme_arguments() {
+    // 1 / x overflowed to inf and gave inf * 0 = NaN
+    assert_eq!(LogNormal(0.0, 1.0).pdf(5e-324), 0f64);
+    // exp(-ln x) overflowed before the division by sigma
+    let x = f64::from_bits(1);
+    let p = LogNormal(x.ln(), 1e30).pdf(x);
+    let expected = (-x.ln() - 1e30f64.ln() - 0.5 * (2f64 * std::f64::consts::PI).ln()).exp();
+    assert!(p.is_finite() && (p / expected - 1f64).abs() < 1e-12, "{p}");
+    assert!(nearly_eq(LogNormal(0.0, 1.0).pdf(1.0), 0.3989422804014327));
+    // x = inf gave inf - inf
+    assert_eq!(Gamma(3.0, 2.0).pdf(f64::INFINITY), 0f64);
+    assert_eq!(Gamma(0.5, 2.0).pdf(f64::INFINITY), 0f64);
+}
+
+#[test]
+fn one_dim_dist_nan_propagates() {
+    // Binomial, Beta and Gamma cdf panicked in inc_beta / inc_gamma;
+    // Uniform and Bernoulli returned 0 or 1
+    for d in [
+        Uniform(0.0, 2.0),
+        Binomial(10, 0.3),
+        Normal(0.0, 1.0),
+        Beta(2.0, 3.0),
+        Gamma(2.0, 1.0),
+        LogNormal(0.0, 1.0),
+    ] {
+        assert!(d.pdf(f64::NAN).is_nan(), "{d:?}");
+        assert!(d.cdf(f64::NAN).is_nan(), "{d:?}");
+    }
+    for d in [Bernoulli(0.3), StudentT(3.0)] {
+        assert!(d.pdf(f64::NAN).is_nan(), "{d:?}");
+        assert!(d.cdf(f64::NAN).is_nan(), "{d:?}");
+    }
+}
+
+#[test]
 fn student_t_undefined_moments() {
     // The mean needs nu > 1, and the variance is infinite for 1 < nu <= 2
     assert!(StudentT(1f64).mean().is_nan());
