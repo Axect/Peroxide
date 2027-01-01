@@ -138,9 +138,43 @@ fn test_early_exit_on_low_degree_polynomials() {
 }
 
 #[test]
+fn shared_evaluations_match_the_independent_gauss_rule() {
+    for method in gk_methods(1e-10) {
+        let (g, k) = method.get_gauss_kronrod_order();
+        let count = Cell::new(0);
+        let f = |x: f64| (2. * x).sin() * (-x).exp();
+        let r = gauss_kronrod_quadrature(
+            |x| {
+                count.set(count.get() + 1);
+                f(x)
+            },
+            (-0.25, 2.),
+            method.change_max_iter(0),
+        );
+        let separate = gauss_legendre_quadrature(f, g as usize, (-0.25, 2.));
+        assert_eq!(count.get(), k as usize);
+        assert!((r - separate).abs() < 2e-15);
+    }
+}
+
+#[test]
+fn legacy_gk_stops_when_midpoint_rounds_to_endpoint() {
+    let calls = Cell::new(0);
+    let r = gauss_kronrod_quadrature(
+        |_: f64| {
+            calls.set(calls.get() + 1);
+            1.
+        },
+        (1., 1f64.next_up()),
+        G7K15(0., 8),
+    );
+    assert_eq!(calls.get(), 15);
+    assert!((r / f64::EPSILON - 1.).abs() < 1e-14);
+}
+
+#[test]
 fn test_optimized_matches_reference_gauss_kronrod() {
-    // The evaluation-reusing path must agree with the straightforward
-    // independent-evaluation path on a generic smooth integrand.
+    // Compare adaptive subdivision strategies sharing a panel evaluator.
     let f = |x: f64| (2.0 * x).sin() * (-x).exp();
     for m in gk_methods(1e-10) {
         let opt: f64 = gauss_kronrod_quadrature_optimized(f, (0.0, 2.0), m);

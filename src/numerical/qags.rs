@@ -41,8 +41,18 @@ where
     let half = midpoint(-a, b);
 
     let nodes = <&[f64; 21]>::try_from(nodes).unwrap();
+    // Keep the 21 samples on the stack for scalar and complex values,
+    // but do not require a large stack frame for user-defined types.
+    if std::mem::size_of::<Y>() > 256 {
+        let mut ys: Vec<Y> = nodes.iter().map(|&x| f(center + half * x)).collect();
+        return estimate_scaled(&mut ys, half);
+    }
     let mut ys: [Y; 21] = std::array::from_fn(|i| f(center + half * nodes[i]));
-    let result = estimate_from_values(&ys, half);
+    estimate_scaled(&mut ys, half)
+}
+
+fn estimate_scaled<Y: GKIntegrable>(ys: &mut [Y], half: f64) -> Estimate<Y> {
+    let result = estimate_from_values(ys, half);
     let is_finite = result.value.is_finite()
         && [result.error, result.abs, result.asc]
             .iter()
@@ -54,7 +64,7 @@ where
     for y in ys.iter_mut() {
         *y = y.clone() * 0.0625;
     }
-    let result = estimate_from_values(&ys, half);
+    let result = estimate_from_values(ys, half);
     Estimate {
         value: result.value * 16f64,
         error: result.error * 16f64,
