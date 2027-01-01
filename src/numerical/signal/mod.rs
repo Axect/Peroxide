@@ -47,18 +47,30 @@ pub fn conv(a: &[f64], b: &[f64], mode: ConvMode) -> Vec<f64> {
         return result;
     }
     let mut out = vec![0.; len];
-    accumulate(a, b, start, &mut out);
+    if a.len() > b.len() {
+        // Descending b indices keep each sum in ascending a order.
+        for (j, &y) in b.iter().enumerate().rev() {
+            add_shifted(a, y, j, start, &mut out);
+        }
+    } else {
+        accumulate(a, b, start, &mut out);
+    }
     out
 }
 
 // Only form products whose output index is in the requested window.
 fn accumulate(a: &[f64], b: &[f64], start: usize, out: &mut [f64]) {
     for (i, &x) in a.iter().take(start + out.len()).enumerate() {
-        let first = start.saturating_sub(i);
-        let offset = i.saturating_sub(start);
-        for (sum, &y) in out[offset..].iter_mut().zip(b.iter().skip(first)) {
-            *sum += x * y;
-        }
+        add_shifted(b, x, i, start, out);
+    }
+}
+
+#[inline]
+fn add_shifted(b: &[f64], x: f64, i: usize, start: usize, out: &mut [f64]) {
+    let first = start.saturating_sub(i);
+    let offset = i.saturating_sub(start);
+    for (sum, &y) in out[offset..].iter_mut().zip(b.iter().skip(first)) {
+        *sum += x * y;
     }
 }
 
@@ -79,7 +91,9 @@ pub fn conv2(a: &Matrix, b: &Matrix, mode: ConvMode) -> Matrix {
         );
     }
     let size = rows.checked_mul(cols).expect("convolution size overflow");
-    let row_major = |m: &Matrix| (m.layout() == Shape::Col).then(|| m.change_shape());
+    let row_major = |m: &Matrix| {
+        (m.layout() == Shape::Col && m.nrow() > 1 && m.ncol() > 1).then(|| m.change_shape())
+    };
     let ar = row_major(a);
     let br = row_major(b);
     let a = ar.as_ref().unwrap_or(a);
@@ -98,17 +112,16 @@ pub fn conv2(a: &Matrix, b: &Matrix, mode: ConvMode) -> Matrix {
     // fixed relative to the original first input, including for Same.
     let (a, b) = if a.ncol() > b.ncol() { (b, a) } else { (a, b) };
     let mut data = vec![0.; size];
+    // Walk overlapping rows in opposite directions, preserving the order
+    // of contributions while avoiding two row-offset products per pair.
     for (r, out) in data.chunks_exact_mut(cols).enumerate() {
         let k = top + r;
-        for i in k.saturating_sub(b.nrow() - 1)..=k.min(a.nrow() - 1) {
-            let x = i * a.ncol();
-            let y = (k - i) * b.ncol();
-            accumulate(
-                &a.as_slice()[x..x + a.ncol()],
-                &b.as_slice()[y..y + b.ncol()],
-                left,
-                out,
-            );
+        let first = k.saturating_sub(b.nrow() - 1);
+        let last = k.min(a.nrow() - 1);
+        let xs = &a.as_slice()[first * a.ncol()..(last + 1) * a.ncol()];
+        let ys = &b.as_slice()[(k - last) * b.ncol()..(k - first + 1) * b.ncol()];
+        for (x, y) in xs.chunks_exact(a.ncol()).zip(ys.rchunks_exact(b.ncol())) {
+            accumulate(x, y, left, out);
         }
     }
     matrix(data, rows, cols, Shape::Row)
