@@ -776,6 +776,11 @@ enum PdfKernel {
         bm1: f64,
         ln_beta: f64,
     },
+    ConcentratedBeta {
+        a: f64,
+        b: f64,
+        log_scale: f64,
+    },
     Gamma {
         am1: f64,
         b: f64,
@@ -844,11 +849,22 @@ impl PdfKernel {
             Beta(a, b) => {
                 let a: f64 = (*a).into();
                 let b: f64 = (*b).into();
+                if a >= 8. && b >= 8. && a.max(b) >= 1e5 {
+                    let small = a.min(b);
+                    let ratio = small / a.max(b);
+                    // log sqrt(ab / (2 pi (a+b))) minus Stirling corrections.
+                    let log_scale = 0.5
+                        * (small.ln() - ratio.ln_1p() - (2. * std::f64::consts::PI).ln())
+                        - stirling_tail(a)
+                        - stirling_tail(b)
+                        + stirling_tail(a + b);
+                    return PdfKernel::ConcentratedBeta { a, b, log_scale };
+                }
                 PdfKernel::Beta {
                     am1: a - 1f64,
                     bm1: b - 1f64,
                     // log-space: 1 / B(a, b) overflows for large a and b
-                    ln_beta: ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b),
+                    ln_beta: log_beta(a, b),
                 }
             }
             Gamma(a, b) => {
@@ -924,7 +940,35 @@ impl PdfKernel {
                 };
                 (ln_c + succ + fail).exp()
             }
-            PdfKernel::Normal { mu, sigma, norm } => gaussian_density(x,mu,sigma,norm),
+            PdfKernel::Normal { mu, sigma, norm } => gaussian_density(x, mu, sigma, norm),
+            PdfKernel::ConcentratedBeta { a, b, log_scale } => {
+                if x <= 0. || x >= 1. {
+                    return 0.;
+                }
+                // Work on the smaller side so that 1-x is exact when
+                // swapping. Form delta=(a+b)x-a without rounding a+b.
+                let (x, a, b) = if x > 0.5 { (1. - x, b, a) } else { (x, a, b) };
+                let bx = b * x;
+                // Compensate both the product and the subtraction: close
+                // to the mean even one lost bit can dominate the density.
+                let diff = bx - a;
+                let remainder = if a >= bx {
+                    bx - (diff + a)
+                } else {
+                    (bx - diff) - a
+                };
+                let delta = x.mul_add(a, diff) + (x.mul_add(b, -bx) + remainder);
+                let log_x = x.ln();
+                let log_y = (-x).ln_1p();
+                let deviation = if delta.abs() <= 0.5 * a.min(b) {
+                    // Relative displacements about the mean have cancelling
+                    // linear terms. Remove those before multiplying by shape.
+                    a * log1pmx(delta / a) + b * log1pmx(-delta / b)
+                } else {
+                    a * (log_x + (b / a).ln_1p()) + b * (log_y + (a / b).ln_1p())
+                };
+                (log_scale - log_x - log_y + deviation).exp()
+            }
             PdfKernel::Beta { am1, bm1, ln_beta } => {
                 // x_ln_y ignores x when a = 1 or b = 1
                 if x.is_nan() {
@@ -933,7 +977,8 @@ impl PdfKernel {
                 if x < 0f64 || x > 1f64 {
                     return 0f64;
                 }
-                (x_ln_y(am1, x) + x_ln_y(bm1, 1f64 - x) - ln_beta).exp()
+                let right = if bm1 == 0. { 0. } else { bm1 * (-x).ln_1p() };
+                (x_ln_y(am1, x) + right - ln_beta).exp()
             }
             PdfKernel::Gamma { am1, b, ln_norm } => {
                 // x = inf would give inf - inf below
@@ -958,6 +1003,18 @@ impl PdfKernel {
     fn eval_vec(&self, x: &[f64]) -> Vec<f64> {
         x.iter().map(|&t| self.eval(t)).collect()
     }
+}
+
+// log(1+x)-x, with the linear term removed before rounding near zero.
+fn log1pmx(x: f64) -> f64 {
+    if x.abs() >= 0.01 {
+        return x.ln_1p() - x;
+    }
+    let mut p = 1. / 9.;
+    for k in (2..=8).rev() {
+        p = x * p + if k % 2 == 0 { -1. } else { 1. } / k as f64;
+    }
+    x * (x * p)
 }
 
 /// RNG for OPDist
