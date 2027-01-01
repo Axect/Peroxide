@@ -39,7 +39,6 @@ peroxide-ad = "0.3"
 peroxide-num = "0.1"
 anyhow = "1.0"
 paste = "1.0"
-netcdf = { version = "0.7", optional = true, default-features = false }
 pyo3 = { version = "0.29", optional = true, features = [
   "auto-initialize",
 ] }
@@ -118,7 +117,10 @@ O3-accelerate = ["O3", "blas-src/accelerate", "lapack-src/accelerate"]
 O3-mkl        = ["O3", "blas-src/intel-mkl-dynamic-parallel", "lapack-src/intel-mkl-dynamic-parallel"]
 O3-netlib     = ["O3", "blas-src/netlib",     "lapack-src/netlib"]
 plot = ["pyo3"]
-nc = ["netcdf"]
+# Pure Rust classic files, or opt in to system libnetcdf for NetCDF-4.
+nc-native = []
+nc = []
+netcdf = ["nc"]
 parquet = ["dep:parquet", "arrow", "indexmap"]
 num-complex = ["num-complex/std"]
 rustfft = ["dep:rustfft", "complex"]
