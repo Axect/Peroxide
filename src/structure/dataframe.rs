@@ -1269,17 +1269,45 @@ impl Series {
             DTypeArray::Char(v) => extract_by_indices!(v, char),
         }
     }
+}
 
+// Dispatch once per column. Cast before summing, including for large integers.
+macro_rules! numeric_f64 {
+    ($series:expr, $op:ident) => {{
+        match &$series.values {
+            DTypeArray::USIZE(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::U8(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::U16(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::U32(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::U64(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::ISIZE(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::I8(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::I16(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::I32(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::I64(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::F32(v) => v.iter().map(|&x| x as f64).$op(),
+            DTypeArray::F64(v) => v.iter().copied().$op(),
+            DTypeArray::Bool(_) | DTypeArray::Char(_) | DTypeArray::Str(_) => {
+                anyhow::bail!("Cannot convert {} Series to f64", $series.dtype)
+            }
+        }
+    }};
+}
+
+impl Series {
     /// Convert numeric Series to `Vec<f64>`
     ///
     /// Supports all integer and float types. Non-numeric types (Bool, Char, Str) return an error.
     pub fn to_f64_vec(&self) -> anyhow::Result<Vec<f64>> {
-        match self.dtype {
-            Bool | Char | Str => anyhow::bail!("Cannot convert {} Series to f64", self.dtype),
-            _ => {
-                let converted = self.to_type(F64);
-                Ok(TypedVector::<f64>::to_vec(&converted))
-            }
+        Ok(numeric_f64!(self, collect))
+    }
+
+    // Statistics is implemented for Vec<f64>, not slices.
+    fn stats_values(&self) -> anyhow::Result<std::borrow::Cow<'_, Vec<f64>>> {
+        use std::borrow::Cow;
+        match &self.values {
+            DTypeArray::F64(v) => Ok(Cow::Borrowed(v)),
+            _ => self.to_f64_vec().map(Cow::Owned),
         }
     }
 
@@ -1289,14 +1317,13 @@ impl Series {
 
     /// Sum of all elements (numeric types only)
     pub fn sum(&self) -> anyhow::Result<f64> {
-        let v = self.to_f64_vec()?;
-        Ok(v.iter().sum())
+        Ok(numeric_f64!(self, sum))
     }
 
-    /// Mean of all elements (numeric types only, Welford's algorithm)
+    /// Mean of all elements (numeric types only, compensated summation)
     pub fn mean(&self) -> anyhow::Result<f64> {
         use crate::statistics::stat::Statistics;
-        let v = self.to_f64_vec()?;
+        let v = self.stats_values()?;
         anyhow::ensure!(!v.is_empty(), "Cannot compute mean of empty Series");
         Ok(v.mean())
     }
@@ -1304,7 +1331,7 @@ impl Series {
     /// Variance of all elements (numeric types only, sample variance)
     pub fn var(&self) -> anyhow::Result<f64> {
         use crate::statistics::stat::Statistics;
-        let v = self.to_f64_vec()?;
+        let v = self.stats_values()?;
         anyhow::ensure!(
             v.len() > 1,
             "Cannot compute variance of Series with fewer than 2 elements"
@@ -1315,7 +1342,7 @@ impl Series {
     /// Standard deviation of all elements (numeric types only)
     pub fn sd(&self) -> anyhow::Result<f64> {
         use crate::statistics::stat::Statistics;
-        let v = self.to_f64_vec()?;
+        let v = self.stats_values()?;
         anyhow::ensure!(
             v.len() > 1,
             "Cannot compute sd of Series with fewer than 2 elements"
@@ -1325,19 +1352,15 @@ impl Series {
 
     /// Minimum value, preserving original type
     pub fn min(&self) -> anyhow::Result<Scalar> {
-        anyhow::ensure!(!self.is_empty(), "Cannot compute min of empty Series");
-
         macro_rules! typed_min {
             ($v:expr, $dtype:ident) => {{
-                let min_val = $v
-                    .iter()
-                    .cloned()
+                $v.iter()
+                    .copied()
                     .reduce(|a, b| if a <= b { a } else { b })
-                    .unwrap();
-                Ok(Scalar {
-                    value: DTypeValue::$dtype(min_val),
-                    dtype: DType::$dtype,
-                })
+                    .map(|x| Scalar {
+                        value: DTypeValue::$dtype(x),
+                        dtype: DType::$dtype,
+                    })
             }};
         }
 
@@ -1356,25 +1379,22 @@ impl Series {
             DTypeArray::F64(v) => typed_min!(v, F64),
             DTypeArray::Bool(v) => typed_min!(v, Bool),
             DTypeArray::Char(v) => typed_min!(v, Char),
-            DTypeArray::Str(v) => typed_min!(v, Str),
+            DTypeArray::Str(v) => v.iter().min().cloned().map(Scalar::new),
         }
+        .ok_or_else(|| anyhow::anyhow!("Cannot compute min of empty Series"))
     }
 
     /// Maximum value, preserving original type
     pub fn max(&self) -> anyhow::Result<Scalar> {
-        anyhow::ensure!(!self.is_empty(), "Cannot compute max of empty Series");
-
         macro_rules! typed_max {
             ($v:expr, $dtype:ident) => {{
-                let max_val = $v
-                    .iter()
-                    .cloned()
+                $v.iter()
+                    .copied()
                     .reduce(|a, b| if a >= b { a } else { b })
-                    .unwrap();
-                Ok(Scalar {
-                    value: DTypeValue::$dtype(max_val),
-                    dtype: DType::$dtype,
-                })
+                    .map(|x| Scalar {
+                        value: DTypeValue::$dtype(x),
+                        dtype: DType::$dtype,
+                    })
             }};
         }
 
@@ -1393,8 +1413,9 @@ impl Series {
             DTypeArray::F64(v) => typed_max!(v, F64),
             DTypeArray::Bool(v) => typed_max!(v, Bool),
             DTypeArray::Char(v) => typed_max!(v, Char),
-            DTypeArray::Str(v) => typed_max!(v, Str),
+            DTypeArray::Str(v) => v.iter().max().cloned().map(Scalar::new),
         }
+        .ok_or_else(|| anyhow::anyhow!("Cannot compute max of empty Series"))
     }
 }
 
@@ -2027,15 +2048,17 @@ impl DataFrame {
         );
 
         for (i, series) in self.data.iter().enumerate() {
-            if let Ok(v) = series.to_f64_vec() {
+            if let Ok(v) = series.stats_values() {
                 if v.is_empty() {
                     continue;
                 }
                 let count = v.len() as f64;
                 let mean = v.mean();
                 let sd = if v.len() > 1 { v.sd() } else { 0.0 };
-                let min_val = v.iter().cloned().fold(f64::INFINITY, f64::min);
-                let max_val = v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let (min_val, max_val) = v.iter().fold(
+                    (f64::INFINITY, f64::NEG_INFINITY),
+                    |(lo, hi), &x| (lo.min(x), hi.max(x)),
+                );
                 result.push(
                     &self.ics[i],
                     Series::new(vec![count, mean, sd, min_val, max_val]),
@@ -2050,8 +2073,7 @@ impl DataFrame {
     pub fn sum(&self) -> DataFrame {
         let mut result = DataFrame::new(vec![]);
         for (i, series) in self.data.iter().enumerate() {
-            if let Ok(v) = series.to_f64_vec() {
-                let s: f64 = v.iter().sum();
+            if let Ok(s) = series.sum() {
                 result.push(&self.ics[i], Series::new(vec![s]));
             }
         }
@@ -2060,15 +2082,9 @@ impl DataFrame {
 
     /// Mean of each numeric column as a single-row DataFrame
     pub fn mean(&self) -> DataFrame {
-        use crate::statistics::stat::Statistics;
-
         let mut result = DataFrame::new(vec![]);
         for (i, series) in self.data.iter().enumerate() {
-            if let Ok(v) = series.to_f64_vec() {
-                if v.is_empty() {
-                    continue;
-                }
-                let m = v.mean();
+            if let Ok(m) = series.mean() {
                 result.push(&self.ics[i], Series::new(vec![m]));
             }
         }
