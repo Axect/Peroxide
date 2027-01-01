@@ -327,34 +327,24 @@ use crate::traits::math::Vector;
 #[cfg(feature = "npy")]
 mod numpy;
 use crate::util::{print::LowerExpWithPlus, useful::tab};
-#[cfg(feature = "parquet")]
-use arrow::datatypes::{
-    Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type,
-    UInt64Type, UInt8Type,
-};
-#[cfg(feature = "parquet")]
-use indexmap::IndexMap;
+#[cfg(any(feature = "parquet-lite", feature = "arrow-ipc"))]
+mod arrow_io;
+#[cfg(feature = "parquet-lite")]
+use arrow_io::{arrow_column, arrow_schema_for, read_batches};
 use std::cmp::{max, min};
-#[cfg(any(feature = "csv", feature = "nc", feature = "parquet"))]
+#[cfg(any(feature = "csv", feature = "nc", feature = "parquet-lite"))]
 use std::error::Error;
 use std::fmt;
 use std::ops::{Index, IndexMut};
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 use std::sync::Arc;
 use DType::{Bool, Char, Str, F32, F64, I16, I32, I64, I8, ISIZE, U16, U32, U64, U8, USIZE};
 
-#[cfg(feature = "parquet")]
-use arrow::{
-    array::{
-        Array, ArrayBuilder, ArrayRef, BooleanArray, PrimitiveArray, StringArray, StringBuilder,
-    },
-    datatypes::{DataType, Field, Schema},
-};
 #[cfg(feature = "csv")]
 use csv::{ReaderBuilder, WriterBuilder};
 #[cfg(feature = "nc")]
 use netcdf::{types::VariableType, variable::Variable, Numeric};
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 use parquet::{
     arrow::arrow_reader::ParquetRecordBatchReaderBuilder,
     arrow::arrow_writer::compute_leaves,
@@ -2712,8 +2702,10 @@ impl WithNetCDF for DataFrame {
     }
 }
 
-/// To handle parquet format
-#[cfg(feature = "parquet")]
+/// Flat Parquet I/O. `parquet-lite` supports uncompressed and Snappy files;
+/// `parquet` enables the remaining codecs. Ragged columns use trailing nulls.
+/// Interior nulls and all-null final rows cannot be represented and return errors.
+#[cfg(feature = "parquet-lite")]
 pub trait WithParquet {
     fn write_parquet(
         &self,
@@ -2723,7 +2715,6 @@ pub trait WithParquet {
     fn read_parquet(file_path: &str) -> Result<Self, Box<dyn Error>>
     where
         Self: Sized;
-    // fn read_parquet_by_header(file_path: &str, header: Vec<&str>) -> Result<Self, Box<dyn Error>> where Self: Sized;
 }
 
 #[cfg(feature = "parquet")]
@@ -2783,15 +2774,7 @@ impl WithParquet for DataFrame {
         file_path: &str,
         compression: Compression,
     ) -> Result<(), Box<dyn Error>> {
-        let rows = self.nrow();
-        let columns: Vec<_> = self.header().iter().map(|h| &self[h.as_str()]).collect();
-        let fields = self
-            .header()
-            .iter()
-            .zip(&columns)
-            .map(|(h, v)| Field::new(h, dtype_to_arrow(v.dtype), false))
-            .collect::<Vec<_>>();
-        let schema = Arc::new(Schema::new(fields));
+        let (schema, rows) = arrow_schema_for(self)?;
         let parquet_schema = ArrowSchemaConverter::new()
             .convert(&schema)
             .map_err(|e| format!("Failed to convert schema: {}", e))?;
@@ -2811,7 +2794,7 @@ impl WithParquet for DataFrame {
         let mut jobs = col_writers
             .into_iter()
             .zip(&schema.fields)
-            .zip(columns)
+            .zip(&self.data)
             .map(|((mut writer, field), series)| {
                 move || {
                     let array = arrow_column(series, rows);
@@ -2851,16 +2834,7 @@ impl WithParquet for DataFrame {
     {
         let file = std::fs::File::open(file_path)?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
-        let fields = builder.schema().fields.clone();
         let reader = builder.with_batch_size(16_384).build()?;
-        let mut columns = IndexMap::with_capacity(fields.len());
-        for batch in reader {
-            let batch = batch?;
-            for (field, array) in fields.iter().zip(batch.columns()) {
-                append_arrow_column(&mut columns, field.name(), array);
-            }
-        }
-        let (ics, data) = columns.into_iter().unzip();
-        Ok(DataFrame { data, ics })
+        read_batches(reader).map_err(Into::into)
     }
 }

@@ -54,9 +54,10 @@ openblas-src = { version = "0.10", optional = true, default-features = false }
 serde = { version = "1.0", features = ["derive"], optional = true }
 rkyv = { version = "0.8", optional = true }
 json = { version = "0.12", optional = true }
-parquet = { version = "55", features = ["arrow", "snap"], optional = true }
-arrow = { version = "55", optional = true }
-indexmap = { version = "1", optional = true }
+parquet = { version = "55", default-features = false, features = ["arrow", "snap"], optional = true }
+arrow-array = { version = "55", optional = true }
+arrow-schema = { version = "55", optional = true }
+arrow-ipc = { version = "55", optional = true, default-features = false }
 # Already used by puruspe. The deterministic core uses it for real convolution.
 num-complex = { version = "0.4", default-features = false }
 rustfft = { version = "6.4", optional = true }
@@ -66,11 +67,10 @@ rayon = { version = "1.10", optional = true }
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "katex-header.html"]
 features = [
-  "arrow",
+  "arrow-ipc",
   "blas",
   "complex",
   "csv",
-  "indexmap",
   "json",
   "lapack",
   "num-complex",
@@ -120,7 +120,13 @@ O3-mkl        = ["O3", "blas-src/intel-mkl-dynamic-parallel", "lapack-src/intel-
 O3-netlib     = ["O3", "blas-src/netlib",     "lapack-src/netlib"]
 plot = ["pyo3"]
 nc = ["netcdf"]
-parquet = ["dep:parquet", "arrow", "indexmap"]
+arrow = ["dep:arrow-array", "dep:arrow-schema"]
+arrow-ipc = ["arrow", "dep:arrow-ipc"]
+# Uncompressed and Snappy only; the full feature restores all upstream codecs.
+parquet-lite = ["dep:parquet", "arrow"]
+parquet = ["parquet-lite", "parquet/default"]
+# Compatibility with the former optional dependency feature.
+indexmap = ["parquet-lite"]
 num-complex = ["num-complex/std"]
 rustfft = ["dep:rustfft", "complex"]
 complex = ["num-complex", "num-traits", "matrixmultiply/cgemm"]
