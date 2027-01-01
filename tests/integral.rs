@@ -507,3 +507,49 @@ fn test_newton_cotes_stays_in_the_interval() {
         }
     }
 }
+
+#[test]
+fn test_gauss_legendre_is_exact_to_rounding() {
+    // The tables for n <= 16 used to have 15 digits, with errors up to 5e-15 for n = 14. Higher
+    // degrees would amplify the rounding of the nodes.
+    for n in 2..=30 {
+        for d in 0..4 {
+            let r: f64 = integrate(|x: f64| x.powi(d as i32), (0.0, 1.0), GaussLegendre(n));
+            let error = (r * (d + 1) as f64 - 1.0).abs();
+            assert!(error < 1e-15, "n = {}, degree {}: {:e}", n, d, error);
+        }
+    }
+}
+
+#[test]
+fn test_zero_span() {
+    let inv = |x: f64| 1.0 / x;
+    for method in [
+        GaussLegendre(5),
+        NewtonCotes(4),
+        G7K15(1e-10, 20),
+        QAGS(1e-10, 20),
+    ] {
+        let r: f64 = integrate(|x: f64| x * x, (1.5, 1.5), method);
+        assert_eq!(r, 0.0, "{:?}", method);
+    }
+    // The ends aren't evaluation points, except for Newton-Cotes
+    let r: f64 = integrate(inv, (0.0, 0.0), GaussLegendre(5));
+    assert_eq!(r, 0.0);
+    let r: f64 = gauss_kronrod_quadrature(inv, (0.0, 0.0), G7K15(1e-10, 20));
+    assert_eq!(r, 0.0);
+    let r: f64 = kronrod_quadrature(inv, 15, (0.0, 0.0));
+    assert_eq!(r, 0.0);
+}
+
+#[test]
+fn test_gauss_legendre_huge_bounds() {
+    // b - a overflows, but the integral doesn't
+    let (a, b) = (-1.5e308, 1.5e308);
+    let f = |x: f64| if x.abs() <= 1.5e308 { 1e-10 } else { f64::NAN };
+    let exact = 1e-10 * 1.5e308 * 2.0;
+    let r: f64 = integrate(f, (a, b), GaussLegendre(5));
+    assert!((r / exact - 1.0).abs() < 1e-14, "{:e}", r);
+    let r: f64 = kronrod_quadrature(f, 15, (a, b));
+    assert!((r / exact - 1.0).abs() < 1e-14, "{:e}", r);
+}
