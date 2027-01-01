@@ -395,6 +395,76 @@ fn student_t_centre_and_far_tail() {
 }
 
 #[test]
+fn student_t_small_nu_and_branch_boundaries() {
+    // For tiny nu, x^2 / (x^2 + nu) rounds to 1 even with |x| < 1, and the
+    // centre branch collapsed the cdf to 0 or 1. |F(0.5) - 0.5| <= sqrt(nu) / 4
+    let d = StudentT(2f64.powi(-60));
+    for x in [-0.5, 0.5] {
+        assert!((d.cdf(x) - 0.5).abs() < 1e-9, "x={x}: {}", d.cdf(x));
+    }
+    // Far tail with tiny nu, where beta(nu / 2, 1/2) overflows
+    let d = StudentT(1e-310);
+    for x in [-1e10, 1e10] {
+        assert!((d.cdf(x) - 0.5).abs() < 1e-9, "x={x}: {}", d.cdf(x));
+    }
+    // inc_beta(a, 1/2, z) returned 0 for a below about 1e-17 and lost digits
+    // for small a; pdf was inf * 0 = NaN. Reference: mpmath at 60 digits
+    let rel = |p: f64, e: f64| (p / e - 1f64).abs();
+    for (nu, x, cdf, pdf) in [
+        (2f64.powi(-60), -2f64.powi(-29), 0.5, 2.08250058582033e-10),
+        (
+            2f64.powi(-60),
+            -0.5,
+            0.49999999999999999,
+            8.6736173798840353e-19,
+        ),
+        (
+            2f64.powi(-60),
+            -1e100,
+            0.49999999999999989,
+            4.3368086899420167e-119,
+        ),
+        (1e-4, -0.5, 0.49976979155941638, 9.9933972516420009e-5),
+        (1e-4, -3.0, 0.49968025771309742, 1.6655916053200248e-5),
+        (1e-4, -1e30, 0.49629500373592288, 4.962950037359229e-35),
+        (1e-3, -10.0, 0.49678577499236648, 4.9678328984079104e-5),
+        (2e-3, -10.0, 0.49393486600394671, 9.8785984359014496e-5),
+    ] {
+        let d = StudentT(nu);
+        assert!(rel(d.cdf(x), cdf) < 1e-10, "nu={nu}, x={x}: {}", d.cdf(x));
+        assert!(rel(d.cdf(-x), 1f64 - cdf) < 1e-10, "nu={nu}, x={}", -x);
+        assert!(rel(d.pdf(x), pdf) < 1e-9, "nu={nu}, x={x}: {}", d.pdf(x));
+    }
+    // The cdf stays continuous and increasing across the branch switches at
+    // |x| = 1 and x^2 = nu, to the 1e-9 accuracy floor of inc_beta (which
+    // itself jumps by 7e-12 at its own switch, nu = 1 and x = -1)
+    for nu in [0.25, 1f64, 3.0, 1e4, 1e6] {
+        let d = StudentT(nu);
+        let mut points = vec![];
+        for c in [1f64, nu.sqrt()] {
+            for s in [-1f64, 1f64] {
+                let x = s * c;
+                points.extend([x.next_down(), x, x.next_up()]);
+            }
+        }
+        points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let cdfs: Vec<f64> = points.iter().map(|&x| d.cdf(x)).collect();
+        for (i, w) in cdfs.windows(2).enumerate() {
+            assert!(w[0] <= w[1] * (1f64 + 1e-9), "nu={nu}, x={}", points[i]);
+            if w[0] > 0f64
+                && points[i + 1] - points[i] <= 4f64 * f64::EPSILON * points[i].abs().max(1f64)
+            {
+                assert!(
+                    (w[1] / w[0] - 1f64).abs() < 1e-9,
+                    "nu={nu}, x={}",
+                    points[i]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn normal_lognormal_lower_tail() {
     // Reference: mpmath at 50 digits. 0.5 (1 + erf) rounded these to 0
     let rel = |p: f64, e: f64| (p / e - 1f64).abs();
@@ -428,7 +498,11 @@ fn one_dim_dist_nan_propagates() {
         Binomial(10, 0.3),
         Normal(0.0, 1.0),
         Beta(2.0, 3.0),
+        // x_ln_y ignores x for a = 1 or b = 1
+        Beta(1.0, 1.0),
+        Beta(1.0, 3.0),
         Gamma(2.0, 1.0),
+        Gamma(1.0, 2.0),
         LogNormal(0.0, 1.0),
     ] {
         assert!(d.pdf(f64::NAN).is_nan(), "{d:?}");

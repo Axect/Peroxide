@@ -745,8 +745,11 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
             StudentT(nu) => {
                 let dof = (*nu).into();
                 let t = x.into();
-                1f64 / (dof.sqrt() * beta(0.5f64, dof / 2f64))
-                    * (-(dof + 1f64) / 2f64 * ln_1p_sq_ratio(t, dof)).exp()
+                // log-space: beta(1/2, nu / 2) overflows for tiny nu
+                (-0.5 * dof.ln()
+                    - ln_beta_half(dof / 2f64)
+                    - (dof + 1f64) / 2f64 * ln_1p_sq_ratio(t, dof))
+                .exp()
             }
         }
     }
@@ -776,12 +779,14 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
                 if x == 0f64 {
                     return 0.5;
                 }
-                if x.abs() < 1f64 {
+                if x.abs() < 1f64 && x.abs() <= nu.sqrt() {
                     let r = x.abs() / nu.sqrt();
                     let r2 = r * r;
                     // Near the centre nu / (x^2 + nu) rounds to 1, so use the
                     // complementary argument x^2 / (x^2 + nu) instead. |x| < 1 keeps
-                    // cdf(x) away from 0, so 0.5 - half does not cancel.
+                    // cdf(x) away from 0, so 0.5 - half does not cancel, and
+                    // x^2 <= nu keeps the argument at most 1/2: for small nu it
+                    // would round to 1 even when |x| < 1.
                     let half = 0.5 * inc_beta(0.5, even_nu, 1f64 / (1f64 + r2.recip()));
                     if x > 0f64 {
                         0.5 + half
@@ -791,10 +796,16 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
                 } else {
                     // ln(nu / x^2)
                     let ln_s2 = nu.ln() - 2f64 * x.abs().ln();
-                    let tail = if ln_s2 < -230f64 {
-                        // nu / (x^2 + nu) < 1e-100 may underflow, but then
-                        // I_z(a, 1/2) = z^a / (a B(a, 1/2)) to within a factor 1 + O(z)
-                        0.5 * (even_nu * ln_s2 - even_nu.ln() - beta(even_nu, 0.5).ln()).exp()
+                    let tail = if ln_s2 < f64::EPSILON.ln() {
+                        // z = nu / (x^2 + nu) may underflow; ln z = ln(nu / x^2) - O(z)
+                        0.5 * inc_beta_half_series(even_nu, ln_s2.exp(), ln_s2)
+                    } else if even_nu < 1e-3 {
+                        // inc_beta loses accuracy for tiny a and returns 0 below about 1e-17.
+                        // Here x^2 >= nu, so z <= 1/2
+                        let s = nu.sqrt() / x.abs();
+                        let s2 = s * s;
+                        let z = s2 / (1f64 + s2);
+                        0.5 * inc_beta_half_series(even_nu, z, z.ln())
                     } else {
                         // nu / x^2, formed without squaring x so that it cannot overflow
                         let s = nu.sqrt() / x.abs();
@@ -811,6 +822,33 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
             }
         }
     }
+}
+
+/// `ln B(a, 1/2)`, exact `ln Γ(1/2)`; `beta` itself overflows for tiny `a`
+fn ln_beta_half(a: f64) -> f64 {
+    // ln Γ(1/2) = ln √π
+    const LN_SQRT_PI: f64 = 0.572_364_942_924_700_1;
+    ln_gamma(a) + LN_SQRT_PI - ln_gamma(a + 0.5)
+}
+
+/// Regularized `I_z(a, 1/2)` for `0 <= z <= 1/2` from the series
+/// `B_z(a, b) = z^a Σ_n (1 - b)_n z^n / (n! (a + n))`, with `ln z` given separately
+/// so that an underflowing `z` keeps the leading term
+fn inc_beta_half_series(a: f64, z: f64, ln_z: f64) -> f64 {
+    // a Σ_n ... = 1 + a Σ_{n >= 1} t_n / (a + n), t_n = (1/2)_n z^n / n!
+    let mut t = 1f64;
+    let mut sum = 0f64;
+    let mut n = 1f64;
+    loop {
+        t *= (n - 0.5) / n * z;
+        let d = t / (a + n);
+        sum += d;
+        if d <= f64::EPSILON * 1e-2 * sum || t == 0f64 {
+            break;
+        }
+        n += 1f64;
+    }
+    (a * ln_z - a.ln() - ln_beta_half(a)).exp() * (1f64 + a * sum)
 }
 
 /// `ln(1 + t^2 / nu)` without overflow of `t^2` and without cancellation near `t = 0`
@@ -982,6 +1020,10 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
                 let a_f64 = (*a).into();
                 let b_f64 = (*b).into();
                 let x: f64 = x.into();
+                // x_ln_y ignores x when a = 1 or b = 1
+                if x.is_nan() {
+                    return x;
+                }
                 if x < 0f64 || x > 1f64 {
                     return 0f64;
                 }
