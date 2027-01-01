@@ -149,7 +149,9 @@ use std::fmt;
 use self::QType::*;
 //use crate::structure::dataframe::*;
 use crate::structure::matrix::*;
-use crate::traits::matrix::{LinearAlgebra, MatrixTrait};
+use crate::structure::vector::dot_f64_unrolled;
+use crate::traits::matrix::MatrixTrait;
+use crate::util::non_macro::zeros;
 use order_stat::kth_by;
 
 /// Statistics Trait
@@ -745,6 +747,23 @@ pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
 
 /// R like linear regression
 ///
+/// # Description
+/// Least-squares coefficients `$X^+ Y$` of `target` on the design matrix `$X$`, a column of
+/// ones followed by the columns of `input`, one column of coefficients per column of
+/// `target`. For a rank deficient or underdetermined design, a null-space correction
+/// minimizes the coefficient norm including the intercept. The correction is omitted when
+/// the projection of the input rows onto that null space is indistinguishable from rounding
+/// error, which can happen when every row of the input is large, and for a target whose
+/// fitted values it would move by more than `1e-6` of their largest magnitude.
+///
+/// The fit uses the thin SVD of the input shifted by its first row and then centered, with
+/// singular values at or below `$\max(m, n)\, \epsilon\, \sigma_{\max}$` treated as zero,
+/// so the rank is judged on the centered input. The shift and centering reduce the
+/// rounding error from a large common offset in the input.
+///
+/// # Panics
+/// If `input` and `target` have different numbers of rows.
+///
 /// # Examples
 /// ```
 /// #[macro_use]
@@ -765,13 +784,273 @@ pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
 /// }
 /// ```
 pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
-    // Design matrix: a column of ones, then the columns of the input
-    let mut data = vec![1f64; input.row];
-    for i in 0..input.col {
-        data.extend(input.col(i));
+    assert_eq!(
+        input.row, target.row,
+        "lm: input and target must have the same number of rows"
+    );
+    let (m, n, k) = (input.row, input.col, target.col);
+    let mut coef = zeros(n + 1, k);
+    if m == 0 {
+        return coef;
     }
-    let x = matrix(data, input.row, input.col + 1, Col);
-    &x.pseudo_inv() * target
+    // Each column is shifted by an origin and then centered: x = origin + mean + centered
+    let x_cols: Vec<(f64, f64, Vec<f64>)> = (0..n).map(|j| lm_center(input.col(j))).collect();
+    // Extreme targets are scaled by 2^-e to at most 2^1001 before centering, since
+    // subtracting a finite mean or projecting can overflow even when the coefficients are
+    // representable. Each coefficient column is computed in scaled units and multiplied back
+    // by 2^e at the end. Smaller targets are not scaled, so tiny coefficients do not underflow.
+    let y_exp: Vec<i32> = (0..k)
+        .map(|c| {
+            let y_max = target.col(c).iter().fold(0f64, |a, &b| a.max(b.abs()));
+            if y_max.is_finite() && y_max > 2f64.powi(1000) {
+                (y_max.log2().floor() as i32).min(1023) - 1000
+            } else {
+                0
+            }
+        })
+        .collect();
+    let y_cols: Vec<(f64, f64, Vec<f64>)> = (0..k)
+        .map(|c| lm_center(target.col(c).iter().map(|y| lm_scale2(*y, -y_exp[c])).collect()))
+        .collect();
+    let x_origin: Vec<f64> = x_cols.iter().map(|x| x.0).collect();
+    let x_mean: Vec<f64> = x_cols.iter().map(|x| x.1).collect();
+    // Kept right singular vectors of the centered input
+    let mut v_kept: Vec<Vec<f64>> = vec![];
+    if n > 0 {
+        let mut data = Vec::with_capacity(m * n);
+        for x in &x_cols {
+            data.extend_from_slice(&x.2);
+        }
+        let svd = matrix(data, m, n, Col).thin_svd();
+        let s_max = svd.s.iter().fold(0f64, |a, &b| a.max(b));
+        let tol = m.max(n) as f64 * f64::EPSILON * s_max;
+        // NaN singular values are kept so that they propagate
+        let kept: Vec<usize> = (0..svd.s.len()).filter(|&i| !(svd.s[i] <= tol)).collect();
+        for (c, (_, _, y_c)) in y_cols.iter().enumerate() {
+            for &i in &kept {
+                let w = dot_f64_unrolled(&svd.u.col(i), y_c) / svd.s[i];
+                let v_i = svd.vt.row(i);
+                for j in 0..n {
+                    coef[(j + 1, c)] += w * v_i[j];
+                }
+            }
+        }
+        v_kept = kept.iter().map(|&i| svd.vt.row(i)).collect();
+    }
+    // Intercept of the centered fit, a = mean(y) - mean(x)^T beta
+    for c in 0..k {
+        let slope = |j: usize| coef[(j + 1, c)];
+        let (y_origin, y_mean, _) = &y_cols[c];
+        coef[(0, c)] = (y_origin - (0..n).map(|j| x_origin[j] * slope(j)).sum::<f64>())
+            + (y_mean - (0..n).map(|j| x_mean[j] * slope(j)).sum::<f64>());
+    }
+    if v_kept.len() < n {
+        // Rank deficient: the slopes above are minimal only among the slopes. The full
+        // minimum-norm solution adds t w to the slopes and sets the intercept to t, where
+        // w is mean(x) projected onto the null space of the centered input and
+        // t = a / (1 + |w|^2). On the exact null space every row x_i has the projection of
+        // mean(x), so the row of smallest magnitude is tried first to limit cancellation.
+        // After truncating nonzero singular values the identity need not hold, so each
+        // candidate is used only when the correction keeps the fitted values
+        // (x_i^T w = |w|^2 for every row), the mean is the fallback, and no correction is
+        // applied when both fail.
+        let x = lm_col_major(input);
+        let mut row_max = vec![0f64; m];
+        for col in x.chunks_exact(m) {
+            for (r, v) in row_max.iter_mut().zip(col) {
+                *r = r.max(v.abs());
+            }
+        }
+        let smallest = (1..m).fold(0, |best, i| if row_max[i] < row_max[best] { i } else { best });
+        let row: Vec<f64> = (0..n).map(|j| x[smallest + j * m]).collect();
+        let mean: Vec<f64> = (0..n).map(|j| x_origin[j] + x_mean[j]).collect();
+        let Some(dir) = lm_null_direction(&x, m, &v_kept, row)
+            .or_else(|| lm_null_direction(&x, m, &v_kept, mean))
+        else {
+            return lm_unscale(coef, &y_exp);
+        };
+        let LmNullDirection { u, h, g_max, large } = dir;
+        // 1 / sigma and d
+        let inv_sigma = if large { 1f64 / h / g_max } else { 1f64 };
+        let d = inv_sigma * inv_sigma + dot_f64_unrolled(&u, &u);
+        // Test in the original target units: a finite sum in scaled
+        // coordinates may overflow after restoring the coefficients.
+        let predict = |beta: &[f64], fit: &mut [f64]| {
+            fit.fill(beta[0]);
+            for (col, b_j) in x.chunks_exact(m).zip(&beta[1..]) {
+                for (f, x_ij) in fit.iter_mut().zip(col) {
+                    *f += x_ij * b_j;
+                }
+            }
+        };
+        let mut fit_before = row_max;
+        let mut fit_after = vec![0.; m];
+        let mut before = vec![0.; n + 1];
+        let mut after = vec![0.; n + 1];
+        for (c, &e) in y_exp.iter().enumerate() {
+            for i in 0..=n {
+                before[i] = coef[(i, c)];
+            }
+            let scaled = if large {
+                before[0] / h / g_max / d
+            } else {
+                before[0] / d
+            };
+            after[0] = if large { scaled / h / g_max } else { scaled };
+            for j in 0..n {
+                after[j + 1] = before[j + 1] + scaled * u[j];
+            }
+            if e != 0 {
+                for v in before.iter_mut().chain(&mut after) {
+                    *v = lm_scale2(*v, e);
+                }
+            }
+            predict(&before, &mut fit_before);
+            predict(&after, &mut fit_after);
+            let scale = fit_before.iter().fold(0f64, |a, &b| a.max(b.abs()));
+            let kept = after.iter().all(|v| v.is_finite())
+                && fit_before.iter().zip(&fit_after).all(|(b, a)| {
+                    b.is_finite() && a.is_finite() && (a - b).abs() <= 1e-6 * scale
+                });
+            let selected = if kept { &after } else { &before };
+            for (i, &v) in selected.iter().enumerate() {
+                coef[(i, c)] = v;
+            }
+        }
+        return coef;
+    }
+    lm_unscale(coef, &y_exp)
+}
+
+/// Multiplies each coefficient column by `2^e` of its target scaling
+fn lm_unscale(mut coef: Matrix, y_exp: &[i32]) -> Matrix {
+    for (c, &e) in y_exp.iter().enumerate() {
+        if e != 0 {
+            for i in 0..coef.row {
+                coef[(i, c)] = lm_scale2(coef[(i, c)], e);
+            }
+        }
+    }
+    coef
+}
+
+/// Column-major data of `a`, borrowed when `a` is already column-major
+fn lm_col_major(a: &Matrix) -> std::borrow::Cow<'_, [f64]> {
+    match a.shape {
+        Col => std::borrow::Cow::Borrowed(&a.data),
+        Row => {
+            let mut data = Vec::with_capacity(a.row * a.col);
+            for j in 0..a.col {
+                data.extend(a.data.iter().skip(j).step_by(a.col));
+            }
+            std::borrow::Cow::Owned(data)
+        }
+    }
+}
+
+/// Null-space direction `w = h g_max u` (`large`) or `w = u` (not `large`) of the
+/// minimum-norm correction in `lm`, with `h = max(1, max |x_0|)` and `sigma = max(1, max |w|)`
+struct LmNullDirection {
+    u: Vec<f64>,
+    h: f64,
+    g_max: f64,
+    large: bool,
+}
+
+/// Projects `x_0` onto the orthogonal complement of `v_kept`, or `None` when the result
+/// does not keep the fitted values of the rows of the column-major `m x n` input `x`
+fn lm_null_direction(x: &[f64], m: usize, v_kept: &[Vec<f64>], mut g: Vec<f64>) -> Option<LmNullDirection> {
+    let n = g.len();
+    let h = g.iter().fold(1f64, |a, &b| a.max(b.abs()));
+    for g_j in g.iter_mut() {
+        *g_j /= h;
+    }
+    // Componentwise magnitude of the projection, |g_j| + sum_i |v_ij| (|v_i^T g| +
+    // |v_i|^T |g|), which bounds the rounding error of each projected component
+    let mut bound: Vec<f64> = g.iter().map(|g_j| g_j.abs()).collect();
+    for v in v_kept {
+        let proj = dot_f64_unrolled(v, &g).abs()
+            + v.iter().zip(&g).map(|(v_j, g_j)| (v_j * g_j).abs()).sum::<f64>();
+        for (b_j, v_j) in bound.iter_mut().zip(v) {
+            *b_j += v_j.abs() * proj;
+        }
+    }
+    // Project twice, since a large vector leaves a small remainder after one pass
+    for _ in 0..2 {
+        for v in v_kept {
+            let proj = dot_f64_unrolled(v, &g);
+            for (g_j, v_j) in g.iter_mut().zip(v) {
+                *g_j -= proj * v_j;
+            }
+        }
+    }
+    // If every component is within the rounding level of its projection, the vector lies
+    // in the kept subspace and needs no correction. Otherwise the whole projected vector
+    // is kept: zeroing only some components would leave the null space.
+    let eps_level = 16f64 * n as f64 * f64::EPSILON;
+    if g.iter().zip(&bound).all(|(g_j, b_j)| g_j.abs() <= eps_level * b_j) {
+        g.iter_mut().for_each(|g_j| *g_j = 0f64);
+    }
+    let g_max = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
+    // max |w| = h g_max, compared without forming the product
+    let large = g_max > 1f64 / h;
+    // u = w / sigma
+    let u_scale = if large { 1f64 / g_max } else { h };
+    let u: Vec<f64> = g.iter().map(|g_j| g_j * u_scale).collect();
+    let u_norm2 = dot_f64_unrolled(&u, &u);
+    // A projected row is only a candidate after numerical rank truncation. The correction
+    // keeps the fitted values when x_i^T u / sigma = |u|^2 for every row; this is checked
+    // against the rounding level of the products actually formed in that row, independent
+    // of the estimated uncertainty of the projection
+    let mut residual = vec![-u_norm2; m];
+    let mut level = vec![u_norm2; m];
+    for (col, u_j) in x.chunks_exact(m).zip(&u) {
+        for ((r, l), &x_ij) in residual.iter_mut().zip(level.iter_mut()).zip(col) {
+            let xs = if large { x_ij / h / g_max } else { x_ij };
+            *r += xs * u_j;
+            *l += (xs * u_j).abs();
+        }
+    }
+    residual
+        .iter()
+        .zip(&level)
+        .all(|(r, l)| r.is_finite() && l.is_finite() && r.abs() <= eps_level * l)
+        .then_some(LmNullDirection { u, h, g_max, large })
+}
+
+/// `x * 2^e` for `|e| <= 1023`, applied in two steps to keep both factors finite and normal.
+/// The result remains subject to the floating-point range.
+fn lm_scale2(x: f64, e: i32) -> f64 {
+    let half = e / 2;
+    x * 2f64.powi(half) * 2f64.powi(e - half)
+}
+
+/// `(origin, mean, centered)` with `x = origin + mean + centered` for the entries of `x`.
+///
+/// The origin is the first entry, so that nearby large values subtract exactly, unless a
+/// finite difference from it overflows. If the shifted sum overflows, the mean is retried by
+/// dividing each value by the count before the summation; one correction pass follows.
+fn lm_center(mut x: Vec<f64>) -> (f64, f64, Vec<f64>) {
+    let mut origin = x[0];
+    if x.iter().any(|&v| v.is_finite() && !(v - origin).is_finite()) {
+        origin = 0f64;
+    }
+    for v in x.iter_mut() {
+        *v -= origin;
+    }
+    let m = x.len() as f64;
+    let mut mean = x.iter().sum::<f64>() / m;
+    if !mean.is_finite() {
+        mean = x.iter().map(|v| v / m).sum::<f64>();
+    }
+    let correction = x.iter().map(|v| (v - mean) / m).sum::<f64>();
+    if correction.is_finite() {
+        mean += correction;
+    }
+    for v in x.iter_mut() {
+        *v -= mean;
+    }
+    (origin, mean, x)
 }
 
 // =============================================================================
