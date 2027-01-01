@@ -112,10 +112,9 @@
 
 pub use self::OptMethod::{GaussNewton, GradientDescent, LevenbergMarquardt};
 use self::OptOption::{InitParam, MaxIter};
-use crate::fuga::ConvToMat;
 use crate::numerical::utils::jacobian;
 use crate::structure::ad::{ADVec, JetVec, AD};
-use crate::structure::matrix::Matrix;
+use crate::structure::matrix::{gevm, Matrix};
 use crate::traits::matrix::{LinearAlgebra, MatrixTrait};
 use crate::util::useful::max;
 use std::collections::HashMap;
@@ -247,43 +246,55 @@ where
     /// and retries from the same accepted parameters. After a rejected
     /// undamped trial it starts with unit damping, capped by `lambda_max`.
     pub fn optimize(&mut self) -> Vec<f64> {
-        // Receive initial data
-        let (x_vec, y_vec) = (self.domain.clone(), self.observed.clone());
-        let (p_init, max_iter) = (self.param.clone(), self.max_iter);
-        let safe_f = |p: &Vec<AD>| (self.func)(&x_vec, p.clone()).unwrap();
-        let unsafe_f = |p: Vec<AD>| (self.func)(&x_vec, p);
-
-        // Take various form of initial data
-        let p_init_vec = p_init.to_f64_vec();
-        let y = y_vec.to_col();
-
-        // Declare mutable values
-        let mut p: Matrix = p_init_vec.clone().into();
-        let mut j = jacobian(safe_f, &p_init_vec);
-        let mut y_hat: Matrix = safe_f(&p_init).to_f64_vec().into();
-        let mut jtj = &j.t() * &j;
-
+        let evaluate = |p: Vec<AD>| (self.func)(&self.domain, p);
+        let differentiate = |p: &[f64]| jacobian(|v| evaluate(v.clone()).unwrap(), p);
+        let residual = |values: Vec<AD>| {
+            assert_eq!(
+                values.len(),
+                self.observed.len(),
+                "model output length changed"
+            );
+            values
+                .into_iter()
+                .zip(&self.observed)
+                .map(|(v, y)| y - v.x())
+                .collect::<Vec<_>>()
+        };
+        let norm2 = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>();
+        let mut p = self.param.to_f64_vec();
+        let mut r = residual(evaluate(self.param.clone()).unwrap());
+        let mut chi2 = norm2(&r);
+        let mut gradient = vec![0.; p.len()];
         match self.method {
             GradientDescent => {
                 let alpha = *self.hyperparams.get("lr").unwrap_or(&1e-3);
-                for _ in 0..max_iter {
-                    let h = alpha * j.t() * (&y - &y_hat);
-                    let p_cand = &p + &h;
-                    match unsafe_f(p_cand.data.to_ad_vec()) {
-                        Some(value) => {
-                            p = p_cand;
-                            j = jacobian(safe_f, &p.data);
-                            y_hat = value.to_f64_vec().into();
-                        }
-                        None => break,
+                let mut trial = vec![0.; p.len()];
+                for _ in 0..self.max_iter {
+                    let mut j = differentiate(&p);
+                    // Scale before contracting, as in (alpha J^T) r. An
+                    // unscaled inner product can overflow even for a finite step.
+                    for v in &mut j.data {
+                        *v *= alpha;
                     }
+                    gevm(1., &r, &j, 0., &mut gradient);
+                    for i in 0..p.len() {
+                        trial[i] = p[i] + gradient[i];
+                    }
+                    let Some(value) = evaluate(trial.to_ad_vec()) else {
+                        break;
+                    };
+                    std::mem::swap(&mut p, &mut trial);
+                    r = residual(value);
                 }
+                chi2 = norm2(&r);
             }
 
             GaussNewton => unimplemented!(),
 
             LevenbergMarquardt => {
-                let mut chi2 = ((&y - &y_hat).t() * (&y - &y_hat))[(0, 0)];
+                let j = differentiate(&p);
+                let mut jtj = &j.t() * &j;
+                gevm(1., &r, &j, 0., &mut gradient);
                 let mut nu = 2f64;
                 let lambda_0 = *self.hyperparams.get("lambda_init").unwrap_or(&1e-3);
                 let lambda_max = *self
@@ -293,7 +304,8 @@ where
 
                 let mut lambda = lambda_0 * max(jtj.diag());
 
-                for i in 0..max_iter {
+                let mut trial = vec![0.; p.len()];
+                for i in 0..self.max_iter {
                     if lambda > lambda_max {
                         println!(
                             "Caution: At {}-th iter, lambda exceeds max value: {}",
@@ -303,29 +315,45 @@ where
                         break;
                     }
 
-                    let b_lu = (jtj.clone() + lambda * jtj.to_diag()).lu();
-                    if b_lu.det() == 0f64 {
+                    let mut system = jtj.clone();
+                    for j in 0..p.len() {
+                        system[(j, j)] += lambda * jtj[(j, j)];
+                    }
+                    // Solve with the same complete-pivoting LU, without an
+                    // inverse or a parameter-by-observation intermediate.
+                    let lu = system.lu();
+                    if (0..p.len()).any(|j| lu.u[(j, j)] == 0.) {
                         break;
                     }
-                    let b = b_lu.inv();
-                    let h: Matrix = b * j.t() * (&y - &y_hat);
-
-                    let p_temp = &p + &h;
-                    if let Some(value) = unsafe_f(p_temp.data.to_ad_vec()) {
-                        let y_hat_temp: Matrix = value.to_f64_vec().into();
-                        let chi2_temp = ((&y - &y_hat_temp).t() * (&y - &y_hat_temp))[(0, 0)];
-                        let rho = (chi2 - chi2_temp)
-                            / (h.t()
-                                * (lambda * jtj.to_diag() * h.clone() + j.t() * (&y - &y_hat)))
-                                [(0, 0)];
-                        if rho > 0f64 {
-                            p = p_temp;
-                            j = jacobian(safe_f, &p.data);
+                    trial.copy_from_slice(&gradient);
+                    for (j, &pivot) in lu.p.iter().enumerate() {
+                        trial.swap(j, pivot);
+                    }
+                    let mut h = lu.u.back_subs(&lu.l.forward_subs(&trial));
+                    for (j, &pivot) in lu.q.iter().enumerate().rev() {
+                        h.swap(j, pivot);
+                    }
+                    for j in 0..p.len() {
+                        trial[j] = p[j] + h[j];
+                    }
+                    if let Some(value) = evaluate(trial.to_ad_vec()) {
+                        let candidate = residual(value);
+                        let cost = norm2(&candidate);
+                        let predicted: f64 = (0..p.len())
+                            .map(|j| h[j] * (lambda * jtj[(j, j)] * h[j] + gradient[j]))
+                            .sum();
+                        let rho = (chi2 - cost) / predicted;
+                        if rho > 0. && cost < chi2 {
+                            std::mem::swap(&mut p, &mut trial);
+                            chi2 = cost;
+                            if i + 1 == self.max_iter || cost == 0. {
+                                break;
+                            }
+                            let j = differentiate(&p);
                             jtj = &j.t() * &j;
-                            y_hat = y_hat_temp;
-                            chi2 = chi2_temp;
-                            lambda *= max(vec![1f64 / 3f64, 1f64 - (2f64 * rho - 1f64).powi(3)]);
-                            nu = 2f64;
+                            gevm(1., &candidate, &j, 0., &mut gradient);
+                            lambda *= (1. / 3f64).max(1. - (2. * rho - 1.).powi(3));
+                            nu = 2.;
                             continue;
                         }
                     }
@@ -341,8 +369,7 @@ where
                 }
             }
         }
-        let error_temp = &y - &y_hat;
-        self.error = ((error_temp.t() * error_temp)[(0, 0)] / y.row as f64).sqrt();
-        p.data
+        self.error = (chi2 / self.observed.len() as f64).sqrt();
+        p
     }
 }
