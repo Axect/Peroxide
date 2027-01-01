@@ -11,13 +11,11 @@ pub fn gaussian(x: f64, mu: f64, sigma: f64) -> f64 {
 /// Gamma function
 ///
 /// # Description
-/// Lanczos approximation ($g=8.5, n=12$) in rational form for $x > 0$, an exact
-/// table for integer $x \le 171$, and reflection with an exactly reduced
-/// $\sin(\pi x)$ for $x < 0$.
-///
-/// Against 40-digit mpmath references on about 47,000 points in $(-200, 171.6)$,
-/// including neighbors of every pole down to one ulp, the worst relative error
-/// measured where the result is a normal f64 was $1.6 \times 10^{-15}$.
+/// Uses a rational Lanczos approximation ($g=8.5, n=12$) for positive arguments
+/// and reflection with reduced sine arguments for negative nonintegers. A
+/// precomputed table of factorials rounded to `f64` is used for positive integer
+/// arguments from 1 through 171. Accuracy depends on floating-point rounding and
+/// the underlying elementary functions.
 ///
 /// Special values: $\Gamma(+0) = +\infty$, $\Gamma(-0) = -\infty$, `NaN` at the
 /// negative integers and $-\infty$, $+\infty$ for $x > 171.62\ldots$, and a signed
@@ -33,15 +31,11 @@ pub fn gamma(x: f64) -> f64 {
 /// Logarithm Gamma function
 ///
 /// # Description
-/// $\ln|\Gamma(x)|$. Uses a series for $\ln\Gamma(2+\epsilon)$ on $[-1/2, 7/2)$,
-/// so the zeros at 1 and 2 keep full relative accuracy, the Lanczos approximation
-/// ($g=8.5, n=12$) above, and reflection for $x \le -1/2$.
-///
-/// Against 40-digit mpmath references, the worst relative error measured for
-/// $10^{-3} \le x \le 10^{300}$ was $6.1 \times 10^{-16}$. For $-200 < x < 0$ the
-/// measured absolute error stayed below 3 ulps of $\max(1, |\ln|\Gamma(x)||,
-/// \ln\Gamma(-x))$, so relative accuracy drops next to the zeros of
-/// $\ln|\Gamma(x)|$, for example near $x = -2.457$.
+/// $\ln|\Gamma(x)|$. A local series for $\ln\Gamma(2+\epsilon)$, $|\epsilon| \le 1/2$,
+/// combined with exact unit shifts for $-1/2 < x < 8$, reduces cancellation near
+/// the zeros at 1 and 2. The rational Lanczos approximation ($g=8.5, n=12$) is
+/// used for larger arguments and reflection for $x \le -1/2$. Relative accuracy
+/// can deteriorate near the negative zeros of $\ln|\Gamma(x)|$.
 ///
 /// Returns $+\infty$ at the poles ($0$ and the negative integers) and at $\pm\infty$.
 ///

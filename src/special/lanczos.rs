@@ -15,9 +15,8 @@ const LANCZOS_G_MINUS_HALF: f64 = 8.0;
 // Gamma(x) = P(x) / Q(x) * t^(x - 1/2) * e^(-t) with t = x + g - 1/2, g = 8.5, n = 12.
 // Godfrey's coefficients for (g, n) were computed in 80-digit arithmetic and
 // converted to this rational form, whose coefficients are all positive, so the
-// sums do not cancel for x > 0. Q(x) = x (x + 1) ... (x + 10). In 80-digit
-// arithmetic the approximation error measured at most 1.6e-18 relative on a grid
-// of x from 1e-11 to 1e14; f64 rounding dominates. Coefficients in ascending order.
+// sums do not cancel for x > 0. Q(x) = x (x + 1) ... (x + 10). Coefficients in
+// ascending order.
 const LANCZOS_P: [f64; 12] = [
     30595945707.73385,
     40839806335.932495,
@@ -38,9 +37,8 @@ const LANCZOS_Q: [f64; 12] = [
 ];
 
 // ln Gamma(2 + e) = sum_{k >= 1} c_k e^k with c_1 = 1 - euler and
-// c_k = (-1)^k (zeta(k) - 1) / k. The tail decays like 2^-k |e|^k / k; at |e| = 1/2
-// the truncated series is 1.3e-18 (e = -1/2) and 3.4e-19 (e = 1/2) relative from
-// ln Gamma in 50-digit arithmetic.
+// c_k = (-1)^k (zeta(k) - 1) / k, truncated after k = 28. Since zeta(k) - 1 is
+// about 2^-k, the terms decay like (|e| / 2)^k / k, so |e| <= 1/2 is used.
 const LN_GAMMA_2_SERIES: [f64; 28] = [
     0.42278433509846713,
     0.3224670334241132,
@@ -347,7 +345,8 @@ fn ln_gamma_pos(x: f64) -> f64 {
         let l = if x < 1e15 {
             (horner(&LANCZOS_P, x) / horner(&LANCZOS_Q, x)).ln()
         } else {
-            // P/Q = sqrt(2 pi) (1 + 36/x + ...): the correction is far below an ulp.
+            // ln(P/Q) = ln sqrt(2 pi) + 36/x + O(x^-2); for x >= 1e15 the dropped
+            // 3.6e-14 is below one ulp of the result (> 3e16).
             LN_SQRT_2PI
         };
         // y ln t - t with t = y + g and y = x - 1/2 exact.
