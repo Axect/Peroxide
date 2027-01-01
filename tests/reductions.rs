@@ -50,7 +50,7 @@ fn moments_preserve_small_spreads_and_cancellation() {
 
 #[test]
 fn matrix_stats_match_column_vectors_bitwise() {
-    for &(r, c) in &[(2, 3), (5, 1), (9, 4), (17, 3)] {
+    for &(r, c) in &[(2, 3), (5, 1), (9, 4), (17, 3), (32, 4), (101, 17)] {
         for m in both_layouts(r, c) {
             let cols: Vec<Vec<f64>> = (0..c).map(|j| m.col(j)).collect();
             let mean: Vec<f64> = cols.iter().map(|v| v.mean()).collect();
@@ -61,6 +61,27 @@ fn matrix_stats_match_column_vectors_bitwise() {
             assert_eq!(bits(&m.sd()), bits(&sd));
         }
     }
+}
+
+#[test]
+fn rowwise_extreme_columns_are_independent() {
+    let mut data = Vec::new();
+    for i in 0..64 {
+        let sign = if i % 2 == 0 { 1. } else { -1. };
+        data.extend([
+            f64::MAX,
+            sign * 1e-200,
+            sign * 1e308,
+            i as f64,
+            1.,
+            f64::NAN,
+        ]);
+    }
+    let a = matrix(data, 64, 6, Row);
+    let b = a.change_shape();
+    assert_eq!(bits(&a.mean()), bits(&b.mean()));
+    assert_eq!(bits(&a.var()), bits(&b.var()));
+    assert_eq!(bits(&a.sd()), bits(&b.sd()));
 }
 
 #[test]
