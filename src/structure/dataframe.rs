@@ -2542,3 +2542,6 @@ impl WithParquet for DataFrame {
         read_batches(reader).map_err(Into::into)
     }
 }
+
+mod keys;
+pub use self::keys::RankMethod;
