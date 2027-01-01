@@ -1,6 +1,7 @@
 #![cfg(feature = "rand")]
 
 use peroxide::fuga::*;
+use rand::rngs::SmallRng;
 use rand::RngCore;
 
 /// Rng whose every output word is zero, so closed-range float draws return
@@ -64,6 +65,46 @@ fn bump(x: f64) -> f64 {
     } else {
         0f64
     }
+}
+
+/// Rng that returns `zeros` all-zero words before handing over to a seeded rng.
+#[derive(Clone)]
+struct ZeroThen {
+    zeros: usize,
+    rest: SmallRng,
+}
+
+impl RngCore for ZeroThen {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        if self.zeros > 0 {
+            self.zeros -= 1;
+            0
+        } else {
+            self.rest.next_u64()
+        }
+    }
+    fn fill_bytes(&mut self, dst: &mut [u8]) {
+        for b in dst.iter_mut() {
+            *b = self.next_u64() as u8;
+        }
+    }
+}
+
+#[test]
+fn prs_rejects_zero_density_on_zero_draw() -> anyhow::Result<()> {
+    // Density x on [0, 1]: the all-zero words propose x = 0 with y = 0, which
+    // must be rejected since f(0) = 0.
+    let ramp = |x: f64| if (0f64..=1f64).contains(&x) { x } else { 0f64 };
+    let mut rng = ZeroThen {
+        zeros: 16,
+        rest: smallrng_from_seed(3),
+    };
+    let s = prs_with_rng(ramp, 1, (0f64, 1f64), 1, 0.1, &mut rng)?;
+    assert!(s[0] > 0f64 && s[0] <= 1f64, "accepted zero density at {}", s[0]);
+    Ok(())
 }
 
 #[test]
