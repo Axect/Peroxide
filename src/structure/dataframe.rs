@@ -467,7 +467,13 @@ pub struct DataFrame {
     pub ics: Vec<String>,
 }
 
-/// Generic Series
+/// A typed column. Use constructors rather than struct literals. `values` is
+/// physical storage only: slots marked null have unspecified contents. Never
+/// resize it directly. Use `get` or `to_options` to read nullable data.
+///
+/// Maps and casts preserve nulls. Zip and arithmetic propagate either null
+/// and stop at the shorter input. Folds, filters and statistics skip nulls;
+/// a null ends a `take_while` or `skip_while` prefix. NaN is a present value.
 ///
 /// # Example
 ///
@@ -487,10 +493,90 @@ pub struct DataFrame {
 ///     // ...
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Series {
     pub values: DTypeArray,
     pub dtype: DType,
+    validity: Option<Validity>,
+}
+
+// Allocate only on the first null. One bit per row, set for missing.
+// Track the logical length separately to detect direct changes to `values`.
+#[derive(Clone)]
+struct Validity {
+    missing: Vec<u64>,
+    len: usize,
+    count: usize,
+}
+
+impl Validity {
+    fn mark(mask: &mut Option<Self>, len: usize, i: usize) {
+        let bits = mask.get_or_insert_with(|| Self {
+            missing: vec![0; len.div_ceil(64)],
+            len,
+            count: 0,
+        });
+        let word = &mut bits.missing[i / 64];
+        let flag = 1 << (i % 64);
+        if *word & flag == 0 {
+            bits.count += 1;
+            *word |= flag;
+        }
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        self.missing[i / 64] & (1 << (i % 64)) != 0
+    }
+
+    fn extend(&mut self, len: usize) {
+        self.missing.resize(len.div_ceil(64), 0);
+        self.len = len;
+    }
+}
+
+impl PartialEq for Series {
+    fn eq(&self, other: &Self) -> bool {
+        if self.dtype != other.dtype {
+            return false;
+        }
+        match (&self.validity, &other.validity) {
+            (None, None) => self.values == other.values,
+            (Some(a), Some(b)) if a.len == b.len && a.missing == b.missing => {
+                dtype_match!(self.dtype, self.values.raw(), |v: &[_]| {
+                    fn equal<T: PartialEq>(v: &[T], w: &[T], mask: &Validity) -> bool {
+                        v.len() == w.len() && v.iter().zip(w).enumerate()
+                            .all(|(i, (x, y))| mask.contains(i) || x == y)
+                    }
+                    equal(v, other.values.raw(), a)
+                }; Slice)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Series {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.validity.is_none() {
+            return self.values.fmt(f);
+        }
+        write!(f, "array: [")?;
+        dtype_match!(self.dtype, self.values.raw(), |v: &[_]| {
+            for (i, value) in v.iter().enumerate() {
+                if i > 0 { write!(f, ", ")?; }
+                if self.is_null(i) { write!(f, "null")?; }
+                else { write!(f, "{:?}", value)?; }
+            }
+            Ok(())
+        }; Slice)?;
+        write!(f, "]\ndtype: {}", self.dtype)
+    }
+}
+
+impl fmt::Debug for Series {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 /// Generic Scalar
@@ -510,6 +596,13 @@ pub trait TypedScalar<T> {
     fn unwrap(self) -> T;
 }
 
+trait Raw<T> {
+    fn raw(&self) -> &[T];
+}
+
+/// Typed access panics on a mismatched dtype. `to_vec`, `as_slice` and
+/// `as_slice_mut` also panic if any value is null; use `Series::to_options`
+/// instead. `at_raw` panics for a null or out-of-range element.
 pub trait TypedVector<T> {
     fn new(v: Vec<T>) -> Self;
     fn to_vec(&self) -> Vec<T>;
@@ -553,11 +646,21 @@ macro_rules! impl_typed_scalar {
 
 macro_rules! impl_typed_vector {
     ($type:ty, $dtype:ident) => {
+        impl Raw<$type> for DTypeArray {
+            fn raw(&self) -> &[$type] {
+                match self {
+                    DTypeArray::$dtype(v) => v,
+                    _ => panic!("Can't convert to {:?} vector", $dtype),
+                }
+            }
+        }
+
         impl TypedVector<$type> for Series {
             fn new(v: Vec<$type>) -> Self {
                 Self {
                     values: DTypeArray::$dtype(v),
                     dtype: DType::$dtype,
+                    validity: None,
                 }
             }
 
@@ -566,13 +669,12 @@ macro_rules! impl_typed_vector {
             }
 
             fn as_slice(&self) -> &[$type] {
-                match &self.values {
-                    DTypeArray::$dtype(v) => v,
-                    _ => panic!("Can't convert to {:?} vector", $dtype),
-                }
+                assert!(self.validity.is_none(), "Nullable Series: use to_options");
+                self.values.raw()
             }
 
             fn as_slice_mut(&mut self) -> &mut [$type] {
+                assert!(self.validity.is_none(), "Nullable Series: use mut_map");
                 match &mut self.values {
                     DTypeArray::$dtype(v) => v,
                     _ => panic!("Can't convert to {:?} vector", $dtype),
@@ -580,7 +682,8 @@ macro_rules! impl_typed_vector {
             }
 
             fn at_raw(&self, i: usize) -> $type {
-                let v: &[$type] = self.as_slice();
+                assert!(!self.is_null(i), "Null Series element at {}", i);
+                let v: &[$type] = self.values.raw();
                 v[i].clone()
             }
 
@@ -590,24 +693,62 @@ macro_rules! impl_typed_vector {
                     _ => panic!("Can't convert to {:?} vector", $dtype),
                 };
                 v.push(elem);
+                if let Some(bits) = &mut self.validity {
+                    bits.extend(v.len());
+                }
             }
 
             fn map<F: Fn($type) -> $type>(&self, f: F) -> Self {
-                let v: &[$type] = self.as_slice();
+                let v: &[$type] = self.values.raw();
+                if let Some(bits) = &self.validity {
+                    return Series::from_optional_iter(
+                        v.iter()
+                            .enumerate()
+                            .map(|(i, x)| (!bits.contains(i)).then(|| f(x.clone()))),
+                    );
+                }
                 Series::new(v.iter().cloned().map(f).collect::<Vec<$type>>())
             }
 
             fn mut_map<F: Fn(&mut $type)>(&mut self, f: F) {
-                let v = self.as_slice_mut();
-                v.iter_mut().for_each(f);
+                let DTypeArray::$dtype(v) = &mut self.values else {
+                    panic!("Can't convert to {:?} vector", $dtype);
+                };
+                if let Some(bits) = &self.validity {
+                    for (i, value) in v.iter_mut().enumerate() {
+                        if !bits.contains(i) {
+                            f(value);
+                        }
+                    }
+                } else {
+                    v.iter_mut().for_each(f);
+                }
             }
 
             fn fold<F: Fn($type, $type) -> $type>(&self, init: $type, f: F) -> $type {
-                let v: &[$type] = self.as_slice();
+                let v: &[$type] = self.values.raw();
+                if let Some(bits) = &self.validity {
+                    return v
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !bits.contains(*i))
+                        .map(|(_, x)| x.clone())
+                        .fold(init, f);
+                }
                 v.iter().cloned().fold(init, f)
             }
 
             fn filter<F: Fn(&$type) -> bool>(&self, f: F) -> Self {
+                if let Some(bits) = &self.validity {
+                    let v: &[$type] = self.values.raw();
+                    return Series::new(
+                        v.iter()
+                            .enumerate()
+                            .filter(|(i, x)| !bits.contains(*i) && f(x))
+                            .map(|(_, x)| x.clone())
+                            .collect::<Vec<$type>>(),
+                    );
+                }
                 // Compact Copy values in place; only clone retained strings.
                 if $dtype == Str {
                     let v: &[$type] = self.as_slice();
@@ -619,30 +760,45 @@ macro_rules! impl_typed_vector {
             }
 
             fn take(&self, n: usize) -> Self {
-                let v: &[$type] = self.as_slice();
-                Series::new(v[..n.min(v.len())].to_vec())
+                let v: &[$type] = self.values.raw();
+                self.copy_range(v, 0, n.min(v.len()))
             }
 
             fn skip(&self, n: usize) -> Self {
-                let v: &[$type] = self.as_slice();
-                Series::new(v[n.min(v.len())..].to_vec())
+                let v: &[$type] = self.values.raw();
+                self.copy_range(v, n.min(v.len()), v.len())
             }
 
             fn take_while<F: Fn(&$type) -> bool>(&self, f: F) -> Self {
-                let v: &[$type] = self.as_slice();
-                let end = v.iter().position(|x| !f(x)).unwrap_or(v.len());
-                Series::new(v[..end].to_vec())
+                let v: &[$type] = self.values.raw();
+                let end = v
+                    .iter()
+                    .enumerate()
+                    .position(|(i, x)| self.is_null(i) || !f(x))
+                    .unwrap_or(v.len());
+                self.copy_range(v, 0, end)
             }
 
             fn skip_while<F: Fn(&$type) -> bool>(&self, f: F) -> Self {
-                let v: &[$type] = self.as_slice();
-                let start = v.iter().position(|x| !f(x)).unwrap_or(v.len());
-                Series::new(v[start..].to_vec())
+                let v: &[$type] = self.values.raw();
+                let start = v
+                    .iter()
+                    .enumerate()
+                    .position(|(i, x)| self.is_null(i) || !f(x))
+                    .unwrap_or(v.len());
+                self.copy_range(v, start, v.len())
             }
 
             fn zip_with<F: Fn($type, $type) -> $type>(&self, f: F, other: &Self) -> Self {
-                let v: &[$type] = self.as_slice();
-                let w: &[$type] = other.as_slice();
+                let v: &[$type] = self.values.raw();
+                let w: &[$type] = other.values.raw();
+                if self.validity.is_some() || other.validity.is_some() {
+                    return Series::from_optional_iter(v.iter().zip(w).enumerate().map(
+                        |(i, (x, y))| {
+                            (!self.is_null(i) && !other.is_null(i)).then(|| f(x.clone(), y.clone()))
+                        },
+                    ));
+                }
                 Series::new(
                     v.iter()
                         .zip(w)
@@ -702,19 +858,21 @@ macro_rules! dtype_match {
         }
     }};
 
-    (N; $dtype:expr, $value:expr, $wrapper:expr) => {{
+    (N; $dtype:expr, $op:ident) => {{
         match $dtype {
-            U8 => dtype_case!(u8, $value, $wrapper),
-            U16 => dtype_case!(u16, $value, $wrapper),
-            U32 => dtype_case!(u32, $value, $wrapper),
-            U64 => dtype_case!(u64, $value, $wrapper),
-            I8 => dtype_case!(i8, $value, $wrapper),
-            I16 => dtype_case!(i16, $value, $wrapper),
-            I32 => dtype_case!(i32, $value, $wrapper),
-            I64 => dtype_case!(i64, $value, $wrapper),
-            F32 => dtype_case!(f32, $value, $wrapper),
-            F64 => dtype_case!(f64, $value, $wrapper),
-            _ => panic!("Can't use {} to numeric", $dtype);
+            USIZE => $op!(usize),
+            U8 => $op!(u8),
+            U16 => $op!(u16),
+            U32 => $op!(u32),
+            U64 => $op!(u64),
+            ISIZE => $op!(isize),
+            I8 => $op!(i8),
+            I16 => $op!(i16),
+            I32 => $op!(i32),
+            I64 => $op!(i64),
+            F32 => $op!(f32),
+            F64 => $op!(f64),
+            _ => panic!("Can't use {} to numeric", $dtype),
         }
     }};
 
@@ -734,6 +892,10 @@ macro_rules! dtype_match {
         }
     }};
 }
+
+// Also make dispatch available to the formatting and equality impls above.
+use dtype_case;
+use dtype_match;
 
 macro_rules! set_space {
     ($elem:expr) => {{
@@ -824,9 +986,22 @@ macro_rules! string_cast_vec {
 }
 
 macro_rules! type_parse_vec {
-    ($ty2:ty, $to_vec:expr, $wrapper:expr) => {{
-        let y: &[String] = $to_vec;
-        let x: Vec<$ty2> = y.iter().map(|x| x.parse().unwrap()).collect();
+    ($ty2:ty, $series:expr, $wrapper:expr) => {{
+        let y: &[String] = $series.values.raw();
+        let x: Vec<$ty2> = if let Some(bits) = &$series.validity {
+            y.iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    if bits.contains(i) {
+                        <$ty2>::default()
+                    } else {
+                        x.parse().unwrap()
+                    }
+                })
+                .collect()
+        } else {
+            y.iter().map(|x| x.parse().unwrap()).collect()
+        };
         $wrapper(x)
     }};
 }
@@ -875,7 +1050,7 @@ macro_rules! dtype_cast_vec_part {
 }
 
 macro_rules! dtype_cast_vec {
-    ($dt1:expr, $dt2:expr, $to_vec:expr, $wrapper:expr) => {{
+    ($dt1:expr, $dt2:expr, $to_vec:expr, $wrapper:expr, $series:expr) => {{
         match $dt1 {
             USIZE => dtype_cast_vec_part!(usize, $dt2, $to_vec, $wrapper),
             U8 => match $dt2 {
@@ -897,7 +1072,7 @@ macro_rules! dtype_cast_vec {
             I64 => dtype_cast_vec_part!(i64, $dt2, $to_vec, $wrapper),
             F32 => dtype_cast_vec_part!(f32, $dt2, $to_vec, $wrapper),
             F64 => dtype_cast_vec_part!(f64, $dt2, $to_vec, $wrapper),
-            Str => dtype_parse_vec_part!($dt2, $to_vec, $wrapper),
+            Str => dtype_parse_vec_part!($dt2, $series, $wrapper),
             Char => match $dt2 {
                 Str => string_cast_vec!(char, $to_vec, $wrapper),
                 U8 => type_cast_vec!(char, u8, $to_vec, $wrapper),
@@ -1066,26 +1241,54 @@ fn arrow_column(series: &Series, rows: usize) -> ArrayRef {
     }
 }
 
-fn add_vec<T: std::ops::Add<T, Output = T> + Clone>(v: Vec<T>, w: Vec<T>) -> Series
-where
-    Series: TypedVector<T>,
-{
-    Series::new(v.into_iter().zip(w).map(|(x, y)| x + y).collect::<Vec<T>>())
+// Dispatch on the actual variant, not the publicly mutable dtype tag.
+macro_rules! column_types {
+    ($($kind:ident),+) => {
+        impl DTypeArray {
+            fn metadata(&self) -> (DType, usize) {
+                match self { $(Self::$kind(v) => ($kind, v.len()),)+ }
+            }
+
+            fn resize(&mut self, len: usize) {
+                match self { $(Self::$kind(v) => v.resize(len, Default::default()),)+ }
+            }
+        }
+
+        impl Series {
+            /// Build an explicitly typed column, even if empty or entirely null.
+            /// Both the scalar tag and payload must match; no implicit casts.
+            ///
+            /// ```
+            /// use peroxide::fuga::*;
+            /// let s = Series::from_scalars(I32, vec![None, Some(Scalar::new(4))]).unwrap();
+            /// assert_eq!(s.to_options::<i32>(), [None, Some(4)]);
+            /// ```
+            pub fn from_scalars(dtype: DType, values: Vec<Option<Scalar>>) -> anyhow::Result<Self> {
+                let mut validity = None;
+                let len = values.len();
+                let values = match dtype {
+                    $($kind => {
+                        let mut data = Vec::with_capacity(len);
+                        for (i, cell) in values.into_iter().enumerate() {
+                            match cell {
+                                Some(Scalar { dtype: $kind, value: DTypeValue::$kind(x) }) => data.push(x),
+                                None => {
+                                    Validity::mark(&mut validity, len, i);
+                                    data.push(Default::default());
+                                }
+                                _ => anyhow::bail!("Expected {} scalar at row {}", dtype, i),
+                            }
+                        }
+                        DTypeArray::$kind(data)
+                    },)+
+                };
+                Ok(Self { values, dtype, validity })
+            }
+        }
+    };
 }
 
-fn sub_vec<T: std::ops::Sub<T, Output = T> + Clone>(v: Vec<T>, w: Vec<T>) -> Series
-where
-    Series: TypedVector<T>,
-{
-    Series::new(v.into_iter().zip(w).map(|(x, y)| x - y).collect::<Vec<T>>())
-}
-
-fn mul_scalar<T: std::ops::Mul<T, Output = T> + Clone + Copy>(v: Vec<T>, s: T) -> Series
-where
-    Series: TypedVector<T>,
-{
-    Series::new(v.into_iter().map(|x| x * s).collect::<Vec<T>>())
-}
+column_types!(USIZE, U8, U16, U32, U64, ISIZE, I8, I16, I32, I64, F32, F64, Bool, Char, Str);
 
 // =============================================================================
 // Implementations of DType variables
@@ -1168,7 +1371,99 @@ impl Scalar {
 }
 
 impl Series {
-    /// Getter for Series
+    /// Construct a nullable column. All-present data needs no bitmap.
+    ///
+    /// ```
+    /// use peroxide::fuga::*;
+    /// let mut s = Series::from_options(vec![Some(5), None, Some(8)]);
+    /// s.set_null(0);
+    /// assert_eq!(s.null_count(), 2);
+    /// assert_eq!(s.get(1), None);
+    /// assert_eq!(s.to_options::<i32>(), [None, None, Some(8)]);
+    /// ```
+    pub fn from_options<T: Default>(values: Vec<Option<T>>) -> Self
+    where
+        Self: TypedVector<T>,
+    {
+        Self::from_optional_iter(values.into_iter())
+    }
+
+    fn from_optional_iter<T: Default>(values: impl ExactSizeIterator<Item = Option<T>>) -> Self
+    where
+        Self: TypedVector<T>,
+    {
+        let len = values.len();
+        let mut validity = None;
+        let data = values
+            .enumerate()
+            .map(|(i, value)| {
+                value.unwrap_or_else(|| {
+                    Validity::mark(&mut validity, len, i);
+                    T::default()
+                })
+            })
+            .collect();
+        let mut result = Self::new(data);
+        result.validity = validity;
+        result
+    }
+
+    /// Clone present values in row order. Panics on a mismatched type.
+    pub fn to_options<T: Clone>(&self) -> Vec<Option<T>>
+    where
+        Self: TypedVector<T>,
+    {
+        if self.validity.is_none() {
+            return self.as_slice().iter().cloned().map(Some).collect();
+        }
+        let expected = <Self as TypedVector<T>>::new(Vec::new()).dtype;
+        assert_eq!(expected, self.dtype, "Invalid Series type");
+        (0..self.len())
+            .map(|i| (!self.is_null(i)).then(|| self.at_raw(i)))
+            .collect()
+    }
+
+    /// Return None for a missing or out-of-range value.
+    pub fn get(&self, i: usize) -> Option<Scalar> {
+        (i < self.len() && !self.is_null(i)).then(|| self.at(i))
+    }
+
+    /// True only for a marked row. Out-of-range positions return false.
+    pub fn is_null(&self, i: usize) -> bool {
+        self.validity
+            .as_ref()
+            .is_some_and(|bits| i < bits.len && bits.contains(i))
+    }
+
+    /// Number of missing rows, excluding present NaNs.
+    pub fn null_count(&self) -> usize {
+        self.validity.as_ref().map_or(0, |bits| bits.count)
+    }
+
+    /// Mark an existing row missing. Panics if out of bounds.
+    pub fn set_null(&mut self, i: usize) {
+        let len = self.len();
+        assert!(i < len, "Series index out of bounds");
+        Validity::mark(&mut self.validity, len, i);
+    }
+
+    fn copy_range<T: Clone>(&self, values: &[T], start: usize, end: usize) -> Self
+    where
+        Self: TypedVector<T>,
+    {
+        let mut result = Self::new(values[start..end].to_vec());
+        if let Some(bits) = &self.validity {
+            for i in start..end {
+                if bits.contains(i) {
+                    Validity::mark(&mut result.validity, end - start, i - start);
+                }
+            }
+        }
+        result
+    }
+
+    /// Getter for Series. Panics on null or out of bounds; use `get` instead
+    /// when either is possible.
     ///
     /// # Examples
     ///
@@ -1189,7 +1484,9 @@ impl Series {
 
     /// Length for Series
     pub fn len(&self) -> usize {
-        dtype_match!(self.dtype, self.as_slice(), <[_]>::len; Slice)
+        let (dtype, len) = self.values.metadata();
+        assert_eq!(self.dtype, dtype, "Mismatched Series dtype");
+        len
     }
 
     /// True if the Series has no elements.
@@ -1199,7 +1496,9 @@ impl Series {
 
     /// Explicit type casting for Series
     pub fn to_type(&self, dtype: DType) -> Series {
-        dtype_cast_vec!(self.dtype, dtype, self.as_slice(), Series::new)
+        let mut result = dtype_cast_vec!(self.dtype, dtype, self.values.raw(), Series::new, self);
+        result.validity = self.validity.clone();
+        result
     }
 
     /// Type casting for Series
@@ -1243,6 +1542,12 @@ impl Series {
     pub fn select_indices(&self, indices: &[usize]) -> Series {
         macro_rules! extract_by_indices {
             ($array:expr, $type:ty) => {{
+                if let Some(bits) = &self.validity {
+                    return Self::from_optional_iter(indices.iter().map(|&i| {
+                        let value = &$array[i];
+                        (!bits.contains(i)).then(|| value.clone())
+                    }));
+                }
                 let values: Vec<$type> = indices.iter().map(|&i| $array[i].clone()).collect();
                 Series::new(values)
             }};
@@ -1271,19 +1576,32 @@ impl Series {
 // Dispatch once per column. Cast before summing, including for large integers.
 macro_rules! numeric_f64 {
     ($series:expr, $op:ident) => {{
+        macro_rules! convert {
+            ($v:expr) => {{
+                if let Some(bits) = &$series.validity {
+                    $v.iter()
+                        .enumerate()
+                        .filter(|(i, _)| !bits.contains(*i))
+                        .map(|(_, &x)| x as f64)
+                        .$op()
+                } else {
+                    $v.iter().map(|&x| x as f64).$op()
+                }
+            }};
+        }
         match &$series.values {
-            DTypeArray::USIZE(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::U8(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::U16(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::U32(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::U64(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::ISIZE(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::I8(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::I16(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::I32(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::I64(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::F32(v) => v.iter().map(|&x| x as f64).$op(),
-            DTypeArray::F64(v) => v.iter().copied().$op(),
+            DTypeArray::USIZE(v) => convert!(v),
+            DTypeArray::U8(v) => convert!(v),
+            DTypeArray::U16(v) => convert!(v),
+            DTypeArray::U32(v) => convert!(v),
+            DTypeArray::U64(v) => convert!(v),
+            DTypeArray::ISIZE(v) => convert!(v),
+            DTypeArray::I8(v) => convert!(v),
+            DTypeArray::I16(v) => convert!(v),
+            DTypeArray::I32(v) => convert!(v),
+            DTypeArray::I64(v) => convert!(v),
+            DTypeArray::F32(v) => convert!(v),
+            DTypeArray::F64(v) => convert!(v),
             DTypeArray::Bool(_) | DTypeArray::Char(_) | DTypeArray::Str(_) => {
                 anyhow::bail!("Cannot convert {} Series to f64", $series.dtype)
             }
@@ -1292,10 +1610,11 @@ macro_rules! numeric_f64 {
 }
 
 impl Series {
-    /// Convert numeric Series to `Vec<f64>`
+    /// Convert numeric Series to `Vec<f64>`. Returns an error on any null.
     ///
     /// Supports all integer and float types. Non-numeric types (Bool, Char, Str) return an error.
     pub fn to_f64_vec(&self) -> anyhow::Result<Vec<f64>> {
+        anyhow::ensure!(self.validity.is_none(), "Cannot represent null in Vec<f64>");
         Ok(numeric_f64!(self, collect))
     }
 
@@ -1303,8 +1622,8 @@ impl Series {
     fn stats_values(&self) -> anyhow::Result<std::borrow::Cow<'_, Vec<f64>>> {
         use std::borrow::Cow;
         match &self.values {
-            DTypeArray::F64(v) => Ok(Cow::Borrowed(v)),
-            _ => self.to_f64_vec().map(Cow::Owned),
+            DTypeArray::F64(v) if self.validity.is_none() => Ok(Cow::Borrowed(v)),
+            _ => Ok(Cow::Owned(numeric_f64!(self, collect))),
         }
     }
 
@@ -1347,72 +1666,45 @@ impl Series {
         Ok(v.sd())
     }
 
-    /// Minimum value, preserving original type
+    /// Minimum present value, preserving original type. Errors if none.
     pub fn min(&self) -> anyhow::Result<Scalar> {
-        macro_rules! typed_min {
-            ($v:expr, $dtype:ident) => {{
-                $v.iter()
-                    .copied()
-                    .reduce(|a, b| if a <= b { a } else { b })
-                    .map(|x| Scalar {
-                        value: DTypeValue::$dtype(x),
-                        dtype: DType::$dtype,
-                    })
-            }};
-        }
-
-        match &self.values {
-            DTypeArray::USIZE(v) => typed_min!(v, USIZE),
-            DTypeArray::U8(v) => typed_min!(v, U8),
-            DTypeArray::U16(v) => typed_min!(v, U16),
-            DTypeArray::U32(v) => typed_min!(v, U32),
-            DTypeArray::U64(v) => typed_min!(v, U64),
-            DTypeArray::ISIZE(v) => typed_min!(v, ISIZE),
-            DTypeArray::I8(v) => typed_min!(v, I8),
-            DTypeArray::I16(v) => typed_min!(v, I16),
-            DTypeArray::I32(v) => typed_min!(v, I32),
-            DTypeArray::I64(v) => typed_min!(v, I64),
-            DTypeArray::F32(v) => typed_min!(v, F32),
-            DTypeArray::F64(v) => typed_min!(v, F64),
-            DTypeArray::Bool(v) => typed_min!(v, Bool),
-            DTypeArray::Char(v) => typed_min!(v, Char),
-            DTypeArray::Str(v) => v.iter().min().cloned().map(Scalar::new),
-        }
-        .ok_or_else(|| anyhow::anyhow!("Cannot compute min of empty Series"))
+        self.extreme(false)
     }
 
-    /// Maximum value, preserving original type
+    /// Maximum present value, preserving original type. Errors if none.
     pub fn max(&self) -> anyhow::Result<Scalar> {
-        macro_rules! typed_max {
-            ($v:expr, $dtype:ident) => {{
-                $v.iter()
-                    .copied()
-                    .reduce(|a, b| if a >= b { a } else { b })
-                    .map(|x| Scalar {
-                        value: DTypeValue::$dtype(x),
-                        dtype: DType::$dtype,
-                    })
-            }};
-        }
+        self.extreme(true)
+    }
 
-        match &self.values {
-            DTypeArray::USIZE(v) => typed_max!(v, USIZE),
-            DTypeArray::U8(v) => typed_max!(v, U8),
-            DTypeArray::U16(v) => typed_max!(v, U16),
-            DTypeArray::U32(v) => typed_max!(v, U32),
-            DTypeArray::U64(v) => typed_max!(v, U64),
-            DTypeArray::ISIZE(v) => typed_max!(v, ISIZE),
-            DTypeArray::I8(v) => typed_max!(v, I8),
-            DTypeArray::I16(v) => typed_max!(v, I16),
-            DTypeArray::I32(v) => typed_max!(v, I32),
-            DTypeArray::I64(v) => typed_max!(v, I64),
-            DTypeArray::F32(v) => typed_max!(v, F32),
-            DTypeArray::F64(v) => typed_max!(v, F64),
-            DTypeArray::Bool(v) => typed_max!(v, Bool),
-            DTypeArray::Char(v) => typed_max!(v, Char),
-            DTypeArray::Str(v) => v.iter().max().cloned().map(Scalar::new),
+    fn extreme(&self, maximum: bool) -> anyhow::Result<Scalar> {
+        fn reduce<T: PartialOrd + Clone>(
+            v: &[T],
+            mask: Option<&Validity>,
+            maximum: bool,
+        ) -> Option<Scalar>
+        where
+            Scalar: TypedScalar<T>,
+        {
+            let pick = |a, b| {
+                if if maximum { a >= b } else { a <= b } {
+                    a
+                } else {
+                    b
+                }
+            };
+            let value = match mask {
+                Some(bits) => v
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !bits.contains(*i))
+                    .map(|(_, x)| x)
+                    .reduce(pick),
+                None => v.iter().reduce(pick),
+            };
+            value.cloned().map(Scalar::new)
         }
-        .ok_or_else(|| anyhow::anyhow!("Cannot compute max of empty Series"))
+        dtype_match!(self.dtype, self.values.raw(), |v| reduce(v, self.validity.as_ref(), maximum); Slice)
+            .ok_or_else(|| anyhow::anyhow!("No present values in Series"))
     }
 }
 
@@ -1436,13 +1728,12 @@ impl Vector for Series {
     /// ```
     fn add_vec(&self, rhs: &Self) -> Self {
         assert_eq!(self.dtype, rhs.dtype, "DTypes are not same (add_vec)");
-        dtype_match!(
-            N;
-            self.dtype,
-            self.to_vec(),
-            |x| add_vec(x, rhs.to_vec());
-            Vec
-        )
+        macro_rules! add {
+            ($t:ty) => {
+                self.zip_with(|x: $t, y| x + y, rhs)
+            };
+        }
+        dtype_match!(N; self.dtype, add)
     }
 
     /// Sub series
@@ -1461,14 +1752,13 @@ impl Vector for Series {
     /// }
     /// ```
     fn sub_vec(&self, rhs: &Self) -> Self {
-        assert_eq!(self.dtype, rhs.dtype, "DTypes are not same (add_vec)");
-        dtype_match!(
-            N;
-            self.dtype,
-            self.to_vec(),
-            |x| sub_vec(x, rhs.to_vec());
-            Vec
-        )
+        assert_eq!(self.dtype, rhs.dtype, "DTypes are not same (sub_vec)");
+        macro_rules! subtract {
+            ($t:ty) => {
+                self.zip_with(|x: $t, y| x - y, rhs)
+            };
+        }
+        dtype_match!(N; self.dtype, subtract)
     }
 
     /// Mul Scalar
@@ -1489,13 +1779,13 @@ impl Vector for Series {
     fn mul_scalar(&self, rhs: Self::Scalar) -> Self {
         assert_eq!(self.dtype, rhs.dtype, "DTypes are not same (mul_scalar)");
 
-        dtype_match!(
-            N;
-            self.dtype,
-            self.to_vec(),
-            |x| mul_scalar(x, rhs.unwrap());
-            Vec
-        )
+        macro_rules! multiply {
+            ($t:ty) => {{
+                let scalar: $t = rhs.unwrap();
+                self.map(|x: $t| x * scalar)
+            }};
+        }
+        dtype_match!(N; self.dtype, multiply)
     }
 }
 
@@ -1621,6 +1911,71 @@ impl DataFrame {
         Self { data: v, ics }
     }
 
+    /// Check public metadata, unique headers, physical types, bitmap lengths
+    /// and equal column lengths. An empty frame is valid.
+    ///
+    /// ```
+    /// use peroxide::fuga::*;
+    /// let df = DataFrame::new(vec![Series::new(vec![1]), Series::new(vec![2,3])]);
+    /// assert!(!df.is_rectangular());
+    /// assert!(df.validate().is_err());
+    /// assert!(df.pad_nulls().validate().is_ok());
+    /// assert_eq!(df.truncate_to_shortest().shape(), (1, 2));
+    /// ```
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.validate_metadata()?;
+        anyhow::ensure!(self.is_rectangular(), "Unequal column lengths");
+        Ok(())
+    }
+
+    fn validate_metadata(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.ics.len() == self.data.len(),
+            "Header count does not match columns"
+        );
+        let mut names = std::collections::HashSet::with_capacity(self.ncol());
+        for (name, column) in self.ics.iter().zip(&self.data) {
+            anyhow::ensure!(names.insert(name), "Duplicate column {:?}", name);
+            let (dtype, len) = column.values.metadata();
+            anyhow::ensure!(dtype == column.dtype, "Invalid dtype for {:?}", name);
+            if let Some(bits) = &column.validity {
+                anyhow::ensure!(bits.len == len, "Invalid bitmap length for {:?}", name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether all physical column lengths agree, independent of header validity.
+    pub fn is_rectangular(&self) -> bool {
+        self.data
+            .windows(2)
+            .all(|pair| pair[0].values.metadata().1 == pair[1].values.metadata().1)
+    }
+
+    /// Copy the frame, padding each short column to the longest with nulls.
+    pub fn pad_nulls(&self) -> Self {
+        let rows = self.nrow();
+        self.map_columns(|column| {
+            let mut out = column.clone();
+            let len = out.len();
+            if len < rows {
+                out.values.resize(rows);
+                if let Some(bits) = &mut out.validity {
+                    bits.extend(rows);
+                }
+                for i in len..rows {
+                    Validity::mark(&mut out.validity, rows, i);
+                }
+            }
+            out
+        })
+    }
+
+    /// Copy only rows present in every column. Existing nulls remain null.
+    pub fn truncate_to_shortest(&self) -> Self {
+        self.head(self.data.iter().map(Series::len).min().unwrap_or(0))
+    }
+
     pub fn header(&self) -> &Vec<String> {
         &self.ics
     }
@@ -1650,9 +2005,7 @@ impl DataFrame {
 
     /// Extract specific row as DataFrame
     pub fn row(&self, i: usize) -> DataFrame {
-        self.map_columns(
-            |series| dtype_match!(series.dtype, vec![series.at_raw(i)], Series::new; Vec),
-        )
+        self.select_rows(&[i])
     }
 
     pub fn spread(&self) -> String {
@@ -1673,13 +2026,15 @@ impl DataFrame {
                 let v = &self[i];
                 let mut space = 0usize;
                 for j in 0..v.len().min(5) {
-                    let elem = v.at(j);
-                    set_space!(elem, space);
+                    if let Some(elem) = v.get(j) {
+                        set_space!(elem, space);
+                    }
                 }
                 if v.len() >= r - 5 {
                     for j in v.len() - 5..v.len() {
-                        let elem = v.at(j);
-                        set_space!(elem, space);
+                        if let Some(elem) = v.get(j) {
+                            set_space!(elem, space);
+                        }
                     }
                 }
                 space = max(space + 1, 5);
@@ -1698,8 +2053,9 @@ impl DataFrame {
                     let v = &self[j];
                     let space = space_vec[j];
                     if i < v.len() {
-                        let elem = v.at(i);
-                        let st = set_space!(elem);
+                        let st = v
+                            .get(i)
+                            .map_or_else(|| "null".to_owned(), |elem| set_space!(elem));
                         result.push_str(&tab(&st, space));
                     } else {
                         result.push_str(&tab("", space));
@@ -1718,8 +2074,9 @@ impl DataFrame {
                     let v = &self[j];
                     let space = space_vec[j];
                     if i < v.len() {
-                        let elem = v.at(i);
-                        let st = set_space!(elem);
+                        let st = v
+                            .get(i)
+                            .map_or_else(|| "null".to_owned(), |elem| set_space!(elem));
                         result.push_str(&tab(&st, space));
                     } else {
                         result.push_str(&tab("", space));
@@ -1740,8 +2097,9 @@ impl DataFrame {
             let v = &self[i];
             let mut space = 0usize;
             for j in 0..v.len() {
-                let elem = v.at(j);
-                set_space!(elem, space)
+                if let Some(elem) = v.get(j) {
+                    set_space!(elem, space);
+                }
             }
             space = max(space + 1, 5);
             let k = &h[i];
@@ -1759,8 +2117,9 @@ impl DataFrame {
                 let v = &self[j];
                 let space = space_vec[j];
                 if i < v.len() {
-                    let elem = v.at(i);
-                    let st = set_space!(elem);
+                    let st = v
+                        .get(i)
+                        .map_or_else(|| "null".to_owned(), |elem| set_space!(elem));
                     result.push_str(&tab(&st, space));
                 } else {
                     result.push_str(&tab("", space));
@@ -1840,7 +2199,8 @@ impl DataFrame {
         }
     }
 
-    /// Filter DataFrame by specific column
+    /// Filter by present values only. Returns an error if a retained row
+    /// is absent from another column; use `pad_nulls` to align first.
     pub fn filter_by<F>(&self, column: &str, predicate: F) -> anyhow::Result<DataFrame>
     where
         F: Fn(Scalar) -> bool,
@@ -1852,22 +2212,31 @@ impl DataFrame {
 
         let mut indices = Vec::new();
         for i in 0..series.len() {
-            let value = series.at(i);
-            if predicate(value) {
+            if series.get(i).is_some_and(&predicate) {
                 indices.push(i);
             }
         }
 
+        if let Some(&last) = indices.last() {
+            anyhow::ensure!(
+                self.data.iter().all(|s| last < s.len()),
+                "Selected row exceeds short column"
+            );
+        }
         Ok(self.select_rows(&indices))
     }
 
-    /// Mask DataFrame with a boolean Series
+    /// Mask a rectangular frame with a boolean Series. Nulls act as false.
     pub fn mask(&self, mask: &Series) -> anyhow::Result<DataFrame> {
-        if mask.len() != self.data[0].len() {
+        anyhow::ensure!(
+            self.is_rectangular(),
+            "Mask requires a rectangular DataFrame"
+        );
+        if mask.len() != self.nrow() {
             anyhow::bail!(
                 "Mask length ({}) does not match DataFrame row count ({})",
                 mask.len(),
-                self.data[0].len()
+                self.nrow()
             );
         }
 
@@ -1875,11 +2244,11 @@ impl DataFrame {
             anyhow::bail!("Mask Series must be of type Bool, but got {}", mask.dtype);
         }
 
-        let bool_mask: &[bool] = mask.as_slice();
+        let bool_mask: &[bool] = mask.values.raw();
         let ics: Vec<usize> = bool_mask
             .iter()
             .enumerate()
-            .filter_map(|(i, &b)| if b { Some(i) } else { None })
+            .filter_map(|(i, &b)| (b && !mask.is_null(i)).then_some(i))
             .collect();
 
         Ok(self.select_rows(&ics))
@@ -1968,9 +2337,7 @@ impl DataFrame {
             return self.select_rows(&[]);
         }
         self.map_columns(|series| {
-            dtype_match!(series.dtype, series.as_slice(), |v: &[_]| {
-                Series::new(v[start..end].to_vec())
-            }; Slice)
+            dtype_match!(series.dtype, series.values.raw(), |v| series.copy_range(v, start, end); Slice)
         })
     }
 
@@ -2029,7 +2396,8 @@ impl DataFrame {
     /// Compute descriptive statistics for numeric columns
     ///
     /// Returns a DataFrame with rows: count, mean, sd, min, max
-    /// and one column per numeric column from the original DataFrame.
+    /// and one column per nonempty numeric column. Nulls do not count.
+    /// All-null columns have count zero and null summaries.
     pub fn describe(&self) -> DataFrame {
         use crate::statistics::stat::Statistics;
 
@@ -2048,6 +2416,12 @@ impl DataFrame {
         for (i, series) in self.data.iter().enumerate() {
             if let Ok(v) = series.stats_values() {
                 if v.is_empty() {
+                    if series.null_count() > 0 {
+                        result.push(
+                            &self.ics[i],
+                            Series::from_options(vec![Some(0.), None, None, None, None]),
+                        );
+                    }
                     continue;
                 }
                 let count = v.len() as f64;
@@ -2085,6 +2459,10 @@ impl DataFrame {
         for (i, series) in self.data.iter().enumerate() {
             if let Ok(m) = series.mean() {
                 result.push(&self.ics[i], Series::new(vec![m]));
+            } else if series.null_count() > 0
+                && (series.dtype.is_integer() || matches!(series.dtype, F32 | F64))
+            {
+                result.push(&self.ics[i], Series::from_options(vec![None::<f64>]));
             }
         }
         result
@@ -2131,7 +2509,17 @@ impl fmt::Display for DataFrame {
 // IO Implementations
 // =============================================================================
 
-/// To handle CSV file format
+/// CSV with a header and string-valued input. Empty fields (even quoted)
+/// and missing trailing fields become null. Blank physical lines are skipped
+/// by the CSV reader. Nulls and ragged tails write as empty fields, so an
+/// empty string cannot round-trip distinctly from null. Extra fields,
+/// duplicate headers and non-ASCII delimiters are errors.
+///
+/// ```no_run
+/// use peroxide::fuga::*;
+/// let df = DataFrame::read_csv("data.csv", ',').unwrap();
+/// let cells = df[0].to_options::<String>();
+/// ```
 #[cfg(feature = "csv")]
 pub trait WithCSV: Sized {
     fn write_csv(&self, file_path: &str) -> Result<(), Box<dyn Error>>;
@@ -2143,16 +2531,22 @@ impl WithCSV for DataFrame {
     /// Write csv file
     fn write_csv(&self, file_path: &str) -> Result<(), Box<dyn Error>> {
         use std::fmt::Write;
+        self.validate_metadata()?;
         let mut wtr = WriterBuilder::new().from_path(file_path)?;
+        if self.ncol() == 0 {
+            return Ok(());
+        }
         wtr.write_record(self.header())?;
         let mut scratch = String::new();
         for i in 0..self.nrow() {
             for column in &self.data {
-                if let DTypeArray::Str(strings) = &column.values {
+                if column.is_null(i) {
+                    wtr.write_field("")?;
+                } else if let DTypeArray::Str(strings) = &column.values {
                     wtr.write_field(strings.get(i).map_or("", String::as_str))?;
                 } else {
                     scratch.clear();
-                    dtype_match!(column.dtype, column.as_slice(), |values: &[_]| {
+                    dtype_match!(column.dtype, column.values.raw(), |values: &[_]| {
                         if let Some(value) = values.get(i) {
                             write!(scratch, "{}", value).unwrap();
                         }
@@ -2168,21 +2562,34 @@ impl WithCSV for DataFrame {
 
     /// Read csv file with delimiter
     fn read_csv(file_path: &str, delimiter: char) -> Result<Self, Box<dyn Error>> {
+        if !delimiter.is_ascii() {
+            return Err("CSV delimiter must be ASCII".into());
+        }
         let mut rdr = ReaderBuilder::new()
             .has_headers(true)
+            .flexible(true)
             .delimiter(delimiter as u8)
             .from_path(file_path)?;
 
-        let mut result = DataFrame::new(vec![]);
-        for h in rdr.headers()? {
-            result.push(h, Series::new(Vec::<String>::new()));
-        }
+        let headers = rdr.headers()?;
+        let mut result = DataFrame {
+            ics: headers.iter().map(str::to_owned).collect(),
+            data: (0..headers.len())
+                .map(|_| Series::new(Vec::<String>::new()))
+                .collect(),
+        };
+        result.validate()?;
 
         let mut record = csv::StringRecord::new();
         while rdr.read_record(&mut record)? {
-            for (column, value) in result.data.iter_mut().zip(&record) {
-                if !value.is_empty() {
-                    column.push(value.to_owned());
+            if record.len() > result.ncol() {
+                return Err("CSV row has more fields than headers".into());
+            }
+            for (i, column) in result.data.iter_mut().enumerate() {
+                let value = record.get(i).unwrap_or_default();
+                column.push(value.to_owned());
+                if value.is_empty() {
+                    column.set_null(column.len() - 1);
                 }
             }
         }
@@ -2327,6 +2734,7 @@ fn append_arrow_column(columns: &mut IndexMap<String, Series>, name: &str, array
                 None => columns.entry(name.to_owned()).or_insert_with(|| Series {
                     dtype: $variant,
                     values: DTypeArray::$variant(Vec::with_capacity(array.len())),
+                    validity: None,
                 }),
             };
             let DTypeArray::$variant($dst) = &mut column.values else {
