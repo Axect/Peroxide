@@ -52,15 +52,17 @@ fn normalize_divides_by_the_norm_at_extreme_scales() {
 }
 
 #[test]
-#[should_panic(expected = "cannot rank a vector containing NaN")]
-fn rank_rejects_a_single_nan() {
-    let _ = vec![f64::NAN].rank();
+fn rank_accepts_empty_and_singleton_vectors() {
+    assert!(Vec::<f64>::new().rank().is_empty());
+    for x in [1.0, -0.0, f64::INFINITY, f64::NAN] {
+        assert_eq!(vec![x].rank(), vec![0]);
+    }
 }
 
 #[test]
 #[should_panic(expected = "cannot rank a vector containing NaN")]
 fn rank_rejects_a_nan_among_numbers() {
-    let _ = vec![0.0, f64::NAN, f64::INFINITY].rank();
+    let _ = vec![0.0, f64::NAN].rank();
 }
 
 #[test]
@@ -137,6 +139,19 @@ fn sign_matches_strict_inversions_with_nan_barriers() {
             check(&v);
         }
     }
+
+    let nan = f64::NAN;
+    let mut mixed = vec![nan, nan];
+    mixed.extend((0..34).rev().map(f64::from));
+    let short_start = mixed.len() + 1;
+    mixed.extend([nan, 1.0, -0.0, nan, nan]);
+    mixed.extend((0..40).map(f64::from));
+    mixed.push(nan);
+    mixed.extend((0..35).rev().map(f64::from));
+    mixed.push(nan);
+    check(&mixed);
+    mixed.swap(short_start, short_start + 1);
+    check(&mixed);
 }
 
 #[test]

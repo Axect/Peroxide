@@ -611,9 +611,11 @@ impl Algorithm for Vec<f64> {
 
     /// Assign zero-based descending ranks, with ties in input order.
     ///
+    /// An empty vector has no ranks. A singleton has rank zero, even for NaN.
+    ///
     /// # Panics
     ///
-    /// Panics if the vector contains a NaN.
+    /// Panics if a vector with two or more elements contains a NaN.
     ///
     /// # Examples
     /// ```
@@ -627,16 +629,17 @@ impl Algorithm for Vec<f64> {
     /// }
     /// ```
     fn rank(&self) -> Vec<usize> {
+        let len = self.len();
+        if len < 2 {
+            return vec![0; len];
+        }
         assert!(
             self.iter().all(|x| !x.is_nan()),
             "cannot rank a vector containing NaN"
         );
-        let mut ranks = vec![0; self.len()];
-        if self.len() < 2 {
-            return ranks;
-        }
 
-        let mut indices: Vec<_> = (0..self.len()).collect();
+        let mut ranks = vec![0; len];
+        let mut indices: Vec<_> = (0..len).collect();
         indices.sort_unstable_by(|&a, &b| {
             self[b]
                 .partial_cmp(&self[a])
