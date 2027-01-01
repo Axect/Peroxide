@@ -292,6 +292,24 @@ fn test_lm_underdetermined_min_norm() {
 }
 
 #[test]
+fn lm_checks_each_target_in_returned_units() {
+    let h = 2f64.powi(1023);
+    let x = matrix(vec![0., 1., 8., 9.], 2, 2, Row);
+    let y = matrix(vec![h, h, 1., 1.], 2, 2, Col);
+    for input in [&x, &x.change_shape()] {
+        let coef = lm(input, &y);
+        for i in 0..2 {
+            let fit = coef[(0, 0)] + input[(i, 0)] * coef[(1, 0)] + input[(i, 1)] * coef[(2, 0)];
+            assert!(fit.is_finite() && (fit / h - 1.).abs() <= 1e-6);
+        }
+        // The small target can safely use the minimum-norm correction.
+        for (i, v) in [2. / 3., -1. / 3., 1. / 3.].iter().enumerate() {
+            assert!((coef[(i, 1)] - v).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn test_lm_shifted_input() {
     // y = 3 + 0.5 x with x far from the origin
     for shift in [1e6, 1e8] {

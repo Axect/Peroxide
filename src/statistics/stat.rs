@@ -835,43 +835,51 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         // 1 / sigma and d
         let inv_sigma = if large { 1f64 / h / g_max } else { 1f64 };
         let d = inv_sigma * inv_sigma + dot_f64_unrolled(&u, &u);
-        // Fitted values of the rows for the coefficients `beta` (intercept first)
-        let predict = |beta: &[f64]| {
-            let mut fit = vec![beta[0]; m];
+        // Test in the original target units: a finite sum in scaled
+        // coordinates may overflow after restoring the coefficients.
+        let predict = |beta: &[f64], fit: &mut [f64]| {
+            fit.fill(beta[0]);
             for (col, b_j) in x.chunks_exact(m).zip(&beta[1..]) {
                 for (f, x_ij) in fit.iter_mut().zip(col) {
                     *f += x_ij * b_j;
                 }
             }
-            fit
         };
-        for c in 0..k {
-            let before: Vec<f64> = (0..=n).map(|i| coef[(i, c)]).collect();
+        let mut fit_before = row_max;
+        let mut fit_after = vec![0.; m];
+        let mut before = vec![0.; n + 1];
+        let mut after = vec![0.; n + 1];
+        for (c, &e) in y_exp.iter().enumerate() {
+            for i in 0..=n {
+                before[i] = coef[(i, c)];
+            }
             let scaled = if large {
                 before[0] / h / g_max / d
             } else {
                 before[0] / d
             };
-            let mut after = before.clone();
             after[0] = if large { scaled / h / g_max } else { scaled };
             for j in 0..n {
-                after[j + 1] += scaled * u[j];
+                after[j + 1] = before[j + 1] + scaled * u[j];
             }
-            // A small residual in the direction check does not bound the change of the
-            // fitted values under cancellation, so the fitted values are compared directly
-            // and the correction is dropped for this target if it changes them
-            let (fit_before, fit_after) = (predict(&before), predict(&after));
-            let scale = fit_before.iter().fold(0f64, |a, &b| a.max(b.abs()));
-            let kept = fit_before
-                .iter()
-                .zip(&fit_after)
-                .all(|(b, a)| (a - b).abs() <= 1e-6 * scale);
-            if kept {
-                for (i, a) in after.iter().enumerate() {
-                    coef[(i, c)] = *a;
+            if e != 0 {
+                for v in before.iter_mut().chain(&mut after) {
+                    *v = lm_scale2(*v, e);
                 }
             }
+            predict(&before, &mut fit_before);
+            predict(&after, &mut fit_after);
+            let scale = fit_before.iter().fold(0f64, |a, &b| a.max(b.abs()));
+            let kept = after.iter().all(|v| v.is_finite())
+                && fit_before.iter().zip(&fit_after).all(|(b, a)| {
+                    b.is_finite() && a.is_finite() && (a - b).abs() <= 1e-6 * scale
+                });
+            let selected = if kept { &after } else { &before };
+            for (i, &v) in selected.iter().enumerate() {
+                coef[(i, c)] = v;
+            }
         }
+        return coef;
     }
     lm_unscale(coef, &y_exp)
 }
