@@ -271,13 +271,13 @@
 //! - Gary D. Knott, *Interpolating Splines*, Birkhäuser Boston, MA, (2000).
 /// - [Wikipedia - Irwin-Hall distribution](https://en.wikipedia.org/wiki/Irwin%E2%80%93Hall_distribution#Special_cases)
 use self::SplineError::{NotEnoughNodes, NotEqualNodes, NotEqualSlopes, RedundantNodeX};
+use crate::numerical::utils::solve_tridiagonal;
 #[allow(unused_imports)]
 use crate::structure::matrix::*;
 #[allow(unused_imports)]
 use crate::structure::polynomial::*;
 #[allow(unused_imports)]
 use crate::structure::vector::*;
-use crate::traits::matrix::LinearAlgebra;
 #[allow(unused_imports)]
 use crate::util::non_macro::*;
 use crate::util::useful::zip_range;
@@ -312,6 +312,10 @@ impl<P: PolynomialSpline> Spline<f64> for P {
     fn eval(&self, x: f64) -> f64 {
         self.polynomial_at(x).eval(x)
     }
+
+    fn eval_vec(&self, v: &[f64]) -> Vec<f64> {
+        self.eval_polynomials(v)
+    }
 }
 
 pub trait PolynomialSpline {
@@ -341,6 +345,66 @@ pub trait PolynomialSpline {
     }
 
     fn get_ranged_polynomials(&self) -> &Vec<(Range<f64>, Polynomial)>;
+
+    /// Evaluate the spline at every point of `x` (used by `Spline::eval_vec`).
+    ///
+    /// The default evaluates `self.polynomial_at(t).eval(t)` for each point, so it
+    /// respects a custom `polynomial_at`. `CubicSpline` and `CubicHermiteSpline`
+    /// walk their ordered pieces instead, which is faster for sorted queries and
+    /// returns the same values.
+    fn eval_polynomials(&self, x: &[f64]) -> Vec<f64> {
+        x.iter().map(|&t| self.polynomial_at(t).eval(t)).collect()
+    }
+}
+
+/// Batch evaluation selecting the same piece as the default `polynomial_at`.
+///
+/// For ordered, disjoint pieces the default binary search selects
+/// `min(#{i : !(t < end_i)}, len - 1)`; the walk reuses the previous piece while it
+/// still satisfies that rule. Returns `None` when the pieces are not ordered, or
+/// when the batch is too small to pay for the `O(len)` ordering check.
+fn eval_ordered_pieces(polynomials: &[(Range<f64>, Polynomial)], x: &[f64]) -> Option<Vec<f64>> {
+    let len = polynomials.len();
+    let ordered = len > 0
+        && x.len().saturating_mul(8) >= len
+        && polynomials.iter().all(|(r, _)| r.start <= r.end)
+        && polynomials.windows(2).all(|w| w[0].0.end <= w[1].0.start);
+    if !ordered {
+        return None;
+    }
+
+    let locate = |t: f64| {
+        polynomials
+            .partition_point(|(r, _)| !(t < r.end))
+            .min(len - 1)
+    };
+    if !x.windows(2).all(|w| w[0] <= w[1]) {
+        return Some(
+            x.iter()
+                .map(|&t| polynomials[locate(t)].1.eval(t))
+                .collect(),
+        );
+    }
+
+    // Nondecreasing queries: advance the piece index monotonically.
+    let fits = |i: usize, t: f64| {
+        (i == 0 || !(t < polynomials[i - 1].0.end)) && (i + 1 == len || t < polynomials[i].0.end)
+    };
+    let mut idx = 0;
+    Some(
+        x.iter()
+            .map(|&t| {
+                if !fits(idx, t) {
+                    idx = if idx + 1 < len && fits(idx + 1, t) {
+                        idx + 1
+                    } else {
+                        locate(t)
+                    };
+                }
+                polynomials[idx].1.eval(t)
+            })
+            .collect(),
+    )
 }
 
 // =============================================================================
@@ -453,6 +517,11 @@ impl PolynomialSpline for CubicSpline {
     fn get_ranged_polynomials(&self) -> &Vec<(Range<f64>, Polynomial)> {
         &self.polynomials
     }
+
+    fn eval_polynomials(&self, x: &[f64]) -> Vec<f64> {
+        eval_ordered_pieces(&self.polynomials, x)
+            .unwrap_or_else(|| x.iter().map(|&t| self.polynomial_at(t).eval(t)).collect())
+    }
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -552,20 +621,24 @@ impl CubicSpline {
             }
         }
 
-        // Tri-diagonal matrix
-        let mut m = matrix(vec![0f64; (n - 1) * (n - 1)], n - 1, n - 1, Col);
-        for i in 0..n - 2 {
-            m[(i, i)] = v[i + 1];
-            m[(i + 1, i)] = h[i + 1];
-            m[(i, i + 1)] = h[i + 1];
+        // Symmetric, strictly diagonally dominant tridiagonal system for the interior
+        // second derivatives z_1..z_{n-1}; natural boundaries z_0 = z_n = 0.
+        let mut z = vec![0f64; n + 1];
+        z[1..n].copy_from_slice(&u[1..]);
+        // Forward elimination multipliers satisfy |w| < 1/2, so the eliminated RHS stays
+        // below 2 max|u|. Scale large right-hand sides by 2^-3 (exact) before Thomas
+        // elimination to avoid intermediate overflow when the solution is representable,
+        // and restore the original scale after back substitution.
+        let rhs_max = u[1..].iter().fold(0f64, |m, x| m.max(x.abs()));
+        let scaled = rhs_max > f64::MAX / 8f64;
+        if scaled {
+            z[1..n].iter_mut().for_each(|z| *z *= 0.125);
         }
-        m[(n - 2, n - 2)] = v[n - 1];
-
-        // Calculate z
-        let z_inner = m.inv() * Vec::from(&u[1..]);
-        let mut z = vec![0f64];
-        z.extend(&z_inner);
-        z.push(0f64);
+        let off = &h[1..n - 1];
+        solve_tridiagonal(off, &mut v[1..], off, &mut z[1..n]);
+        if scaled {
+            z[1..n].iter_mut().for_each(|z| *z *= 8f64);
+        }
 
         // Declare empty spline
         let mut s: Vec<Polynomial> = Vec::new();
@@ -706,6 +779,11 @@ pub struct CubicHermiteSpline {
 impl PolynomialSpline for CubicHermiteSpline {
     fn get_ranged_polynomials(&self) -> &Vec<(Range<f64>, Polynomial)> {
         &self.polynomials
+    }
+
+    fn eval_polynomials(&self, x: &[f64]) -> Vec<f64> {
+        eval_ordered_pieces(&self.polynomials, x)
+            .unwrap_or_else(|| x.iter().map(|&t| self.polynomial_at(t).eval(t)).collect())
     }
 }
 
@@ -1105,7 +1183,7 @@ impl BSpline {
     /// # Caution
     /// - K = C + degree + 1 (C = K - degree - 1)
     pub fn open(degree: usize, knots: Vec<f64>, control_points: Vec<Vec<f64>>) -> Result<Self> {
-        if knots.len() != control_points.len() + degree + 1 {
+        if knots.len().checked_sub(control_points.len() + 1) != Some(degree) {
             bail!("The number of knots ({}) should be equal to the number of control points ({}) + degree ({}) + 1", knots.len(), control_points.len(), degree);
         }
 
@@ -1126,24 +1204,14 @@ impl BSpline {
     /// # Caution
     /// - K + 2 * degree = C + degree + 1 (C = K + degree - 1)
     pub fn clamped(degree: usize, knots: Vec<f64>, control_points: Vec<Vec<f64>>) -> Result<Self> {
-        let mut knots = knots.clone();
-
-        if knots.len() != control_points.len() + 1 - degree {
+        if knots.is_empty() || (control_points.len() + 1).checked_sub(degree) != Some(knots.len()) {
             bail!("For clamped, the number of knots ({}) should be equal to the number of control points ({}) + 1 - degree ({})", knots.len(), control_points.len(), degree);
         }
-        for _ in 0..degree {
-            knots.insert(0, knots[0]);
-            knots.push(knots[knots.len() - 1]);
-        }
-        if knots.len() != control_points.len() + degree + 1 {
-            bail!("The number of knots ({}) should be equal to the number of control points ({}) + degree ({}) + 1", knots.len(), control_points.len(), degree);
-        }
-
-        Ok(Self {
-            degree,
-            knots,
-            control_points,
-        })
+        let mut padded = Vec::with_capacity(knots.len() + 2 * degree);
+        padded.resize(degree, knots[0]);
+        padded.extend_from_slice(&knots);
+        padded.resize(knots.len() + 2 * degree, knots[knots.len() - 1]);
+        Self::open(degree, padded, control_points)
     }
 
     /// Obtain basis function via Cox-de Boor algorithm
@@ -1153,7 +1221,7 @@ impl BSpline {
     #[allow(non_snake_case)]
     pub fn cox_de_boor(&self, t: f64, i: usize) -> f64 {
         let p = self.degree;
-        let mut B = vec![vec![0f64; p + 1]; p + 1];
+        let mut B = vec![0f64; p + 1];
         let end_span = self.end_span(t);
 
         // Initialize 0th degree basis functions
@@ -1163,30 +1231,36 @@ impl BSpline {
             } else {
                 self.knots[i + j] <= t && t < self.knots[i + j + 1]
             };
-            B_j[0] = if active { 1f64 } else { 0f64 };
+            *B_j = if active { 1f64 } else { 0f64 };
         }
 
         // Compute the basis functions for higher degree
         for k in 1..=p {
             for j in 0..=(p - k) {
-                let a = if self.knots[i + j + k] == self.knots[i + j] {
-                    0f64
-                } else {
-                    (t - self.knots[i + j]) / (self.knots[i + j + k] - self.knots[i + j])
-                };
-
-                let b = if self.knots[i + j + k + 1] == self.knots[i + j + 1] {
-                    0f64
-                } else {
-                    (self.knots[i + j + k + 1] - t)
-                        / (self.knots[i + j + k + 1] - self.knots[i + j + 1])
-                };
-
-                B[j][k] = a * B[j][k - 1] + b * B[j + 1][k - 1];
+                // Ascending j leaves the next entry at the previous degree.
+                B[j] = self.combine_basis(t, i + j, k, B[j], B[j + 1]);
             }
         }
 
-        B[0][p]
+        B[0]
+    }
+
+    #[inline]
+    fn combine_basis(&self, t: f64, i: usize, d: usize, left: f64, right: f64) -> f64 {
+        let u = &self.knots;
+        // A zero basis has zero contribution even when its knot ratio
+        // overflows (e.g. a distant interval of subnormal width).
+        let a = if u[i + d] == u[i] || (left == 0. && t.is_finite()) {
+            0.
+        } else {
+            (t - u[i]) / (u[i + d] - u[i])
+        };
+        let b = if u[i + d + 1] == u[i + 1] || (right == 0. && t.is_finite()) {
+            0.
+        } else {
+            (u[i + d + 1] - t) / (u[i + d + 1] - u[i + 1])
+        };
+        a * left + b * right
     }
 
     /// At `t = t_n` (`n` = number of control points), returns the closed end span: the
@@ -1274,20 +1348,106 @@ impl BSpline {
     }
 }
 
-impl Spline<(f64, f64)> for BSpline {
+impl BSpline {
+    /// Local evaluation needs a consistent, nondecreasing knot vector and finite 2D
+    /// control points; otherwise the zero bases outside the support still matter
+    /// (`0 * inf = NaN`, short points panic) and the all-bases sum is used.
+    fn supports_local_eval(&self) -> bool {
+        let c = self.control_points.len();
+        c > 0
+            && self.knots.len() == c + self.degree + 1
+            && self.knots[0].is_finite()
+            && self.knots[self.knots.len() - 1].is_finite()
+            && self.knots.windows(2).all(|w| w[0] <= w[1])
+            && self
+                .control_points
+                .iter()
+                .all(|p| p.len() >= 2 && p[0].is_finite() && p[1].is_finite())
+    }
+
+    /// Sum over all control points of `cox_de_boor(t, i) * P_i`.
     #[allow(non_snake_case)]
-    fn eval(&self, t: f64) -> (f64, f64) {
-        let n = self.control_points.len();
+    fn eval_all_bases(&self, t: f64) -> (f64, f64) {
+        let mut x = 0f64;
+        let mut y = 0f64;
+        for (i, p) in self.control_points.iter().enumerate() {
+            let B = self.cox_de_boor(t, i);
+            x += B * p[0];
+            y += B * p[1];
+        }
+        (x, y)
+    }
+
+    /// Compute only the `degree + 1` potentially active bases with a shared
+    /// Cox-de Boor table. Inactive spans need no knot-ratio arithmetic.
+    /// Requires `supports_local_eval`; `N` holds at least `degree + 1` entries.
+    #[allow(non_snake_case)]
+    fn eval_local(&self, t: f64, N: &mut [f64]) -> (f64, f64) {
+        let p = self.degree;
+        let c = self.control_points.len();
+        let knots = &self.knots;
+        let k = knots.len();
+        if !t.is_finite() {
+            // keeps the NaN produced by the full table
+            return self.eval_all_bases(t);
+        }
+
+        let s = match self.end_span(t) {
+            Some(Some(s)) => s,
+            Some(None) => return (0f64, 0f64),
+            None => {
+                let q = knots.partition_point(|&u| u <= t);
+                if q == 0 || q == k {
+                    return (0f64, 0f64);
+                }
+                q - 1
+            }
+        };
+
+        // N[r] holds N_{s - p + r, d}; only N_{s - d ..= s, d} can be nonzero.
+        let N = &mut N[..=p];
+        N.fill(0f64);
+        N[p] = 1f64;
+        for d in 1..=p {
+            let m_hi = s.min(k - 2 - d);
+            for m in s.saturating_sub(d)..=m_hi {
+                let r = m + p - s;
+                let right = if m < s { N[r + 1] } else { 0f64 };
+                N[r] = self.combine_basis(t, m, d, N[r], right);
+            }
+        }
 
         let mut x = 0f64;
         let mut y = 0f64;
-        for i in 0..n {
-            let B = self.cox_de_boor(t, i);
-            x += B * self.control_points[i][0];
-            y += B * self.control_points[i][1];
+        for i in s.saturating_sub(p)..=s.min(c - 1) {
+            let B = N[i + p - s];
+            let cp = &self.control_points[i];
+            x += B * cp[0];
+            y += B * cp[1];
         }
-
         (x, y)
+    }
+}
+
+impl Spline<(f64, f64)> for BSpline {
+    fn eval(&self, t: f64) -> (f64, f64) {
+        if !self.supports_local_eval() {
+            return self.eval_all_bases(t);
+        }
+        let mut stack = [0f64; 16];
+        if self.degree < stack.len() {
+            self.eval_local(t, &mut stack)
+        } else {
+            self.eval_local(t, &mut vec![0f64; self.degree + 1])
+        }
+    }
+
+    fn eval_vec(&self, v: &[f64]) -> Vec<(f64, f64)> {
+        if !self.supports_local_eval() {
+            return v.iter().map(|&t| self.eval_all_bases(t)).collect();
+        }
+        let mut buf = vec![0f64; self.degree + 1];
+        v.iter().map(|&t| self.eval_local(t, &mut buf)).collect()
     }
 }
 

@@ -209,3 +209,238 @@ fn bspline_derivative_and_integral_match_numerics() {
     }
     assert_close(ig.eval(4.0).1, acc * hh / 3.0, 1e-9);
 }
+
+// =============================================================================
+// Batch and local evaluation parity
+// =============================================================================
+fn query_grid(lo: f64, hi: f64, extra: &[f64]) -> Vec<f64> {
+    let mut q: Vec<f64> = (0..=97)
+        .map(|i| lo - 0.7 + (hi - lo + 1.4) * i as f64 / 97.0)
+        .collect();
+    q.extend_from_slice(extra);
+    q.push(f64::NAN);
+    q.push(f64::INFINITY);
+    q.push(f64::NEG_INFINITY);
+    q
+}
+
+fn bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn assert_batch_matches_pointwise<S: PolynomialSpline>(s: &S, q: &[f64]) {
+    let point: Vec<f64> = q.iter().map(|&t| s.polynomial_at(t).eval(t)).collect();
+    assert_eq!(bits(&s.eval_vec(q)), bits(&point));
+    let mut sorted = q.to_vec();
+    sorted.retain(|t| !t.is_nan());
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let point: Vec<f64> = sorted.iter().map(|&t| s.polynomial_at(t).eval(t)).collect();
+    assert_eq!(bits(&s.eval_vec(&sorted)), bits(&point));
+    let rev: Vec<f64> = sorted.iter().rev().copied().collect();
+    let point: Vec<f64> = rev.iter().map(|&t| s.polynomial_at(t).eval(t)).collect();
+    assert_eq!(bits(&s.eval_vec(&rev)), bits(&point));
+    let cond = |y: f64| y.max(0.0);
+    let point: Vec<f64> = rev.iter().map(|&t| cond(s.eval(t))).collect();
+    assert_eq!(bits(&s.eval_vec_with_cond(&rev, cond)), bits(&point));
+}
+
+#[test]
+fn polynomial_spline_batch_matches_pointwise() {
+    let x = [-1.0, -0.2, 0.5, 0.55, 2.0, 3.5, 4.0];
+    let y = [0.3, -1.0, 2.0, 2.2, 0.0, 1.5, -0.5];
+    let mut extra = x.to_vec();
+    extra.extend([0.5, 0.5, 4.0, -1.0]);
+    let q = query_grid(-1.0, 4.0, &extra);
+
+    let mut cs = cubic_spline(&x, &y).unwrap();
+    assert_batch_matches_pointwise(&cs, &q);
+    assert_batch_matches_pointwise(&cubic_hermite_spline(&x, &y, Akima).unwrap(), &q);
+    assert_batch_matches_pointwise(&cubic_hermite_spline(&x, &y, Quadratic).unwrap(), &q);
+    assert_batch_matches_pointwise(&cs.derivative(), &q);
+    assert_batch_matches_pointwise(&cs.integral(), &q);
+
+    cs.extend_with_nodes(vec![5.0, 6.5, 7.0], vec![1.0, 0.0, 2.0])
+        .unwrap();
+    assert_batch_matches_pointwise(&cs, &query_grid(-1.0, 7.0, &[4.0, 5.0, 7.0]));
+
+    // hand-built pieces: gap, empty piece, and unordered pieces
+    let p = |c: f64| Polynomial::new(vec![1.0, c]);
+    let gap = CubicSpline::from(vec![
+        (0.0..1.0, p(1.0)),
+        (2.0..3.0, p(2.0)),
+        (3.0..3.0, p(3.0)),
+        (3.0..4.0, p(4.0)),
+    ]);
+    assert_batch_matches_pointwise(&gap, &query_grid(0.0, 4.0, &[1.0, 1.5, 2.0, 3.0]));
+    let unordered = CubicSpline::from(vec![
+        (2.0..3.0, p(2.0)),
+        (0.0..1.0, p(1.0)),
+        (1.0..2.0, p(3.0)),
+    ]);
+    assert_batch_matches_pointwise(&unordered, &query_grid(0.0, 3.0, &[1.0, 2.0]));
+}
+
+struct FirstPiece(Vec<(std::ops::Range<f64>, Polynomial)>);
+
+impl PolynomialSpline for FirstPiece {
+    fn polynomial_at<T: Into<f64> + Copy>(&self, _x: T) -> &Polynomial {
+        &self.0[0].1
+    }
+    fn get_ranged_polynomials(&self) -> &Vec<(std::ops::Range<f64>, Polynomial)> {
+        &self.0
+    }
+}
+
+#[test]
+fn polynomial_spline_batch_respects_custom_polynomial_at() {
+    let cs = cubic_spline(&[0.0, 1.0, 2.0, 3.0], &[0.0, 1.0, -1.0, 2.0]).unwrap();
+    let custom = FirstPiece(cs.get_ranged_polynomials().clone());
+    let q = [0.5, 1.5, 2.5];
+    let first = &cs[0].1;
+    let expect: Vec<f64> = q.iter().map(|&t| first.eval(t)).collect();
+    assert_eq!(bits(&custom.eval_vec(&q)), bits(&expect));
+    assert_ne!(cs.eval(2.5), first.eval(2.5));
+}
+
+#[allow(non_snake_case)]
+fn bspline_all_bases(s: &BSpline, t: f64) -> (f64, f64) {
+    let (mut x, mut y) = (0f64, 0f64);
+    for (i, p) in s.control_points.iter().enumerate() {
+        let B = s.cox_de_boor(t, i);
+        x += B * p[0];
+        y += B * p[1];
+    }
+    (x, y)
+}
+
+fn assert_bspline_parity(s: &BSpline) {
+    let lo = s.knots[0];
+    let hi = s.knots[s.knots.len() - 1];
+    let q = query_grid(lo, hi, &s.knots.clone());
+    let batch = s.eval_vec(&q);
+    for (&t, &(bx, by)) in q.iter().zip(&batch) {
+        let (rx, ry) = bspline_all_bases(s, t);
+        let (ex, ey) = s.eval(t);
+        assert_eq!(
+            (ex.to_bits(), ey.to_bits()),
+            (rx.to_bits(), ry.to_bits()),
+            "deg {} t {}",
+            s.degree,
+            t
+        );
+        assert_eq!(
+            (bx.to_bits(), by.to_bits()),
+            (rx.to_bits(), ry.to_bits()),
+            "deg {} t {}",
+            s.degree,
+            t
+        );
+    }
+}
+
+#[test]
+fn inactive_tiny_knot_interval_has_zero_contribution() {
+    let cp = (0..4).map(|i| vec![i as f64, 1.]).collect();
+    let s = BSpline::open(1, vec![0., 1e-310, 1., 2., 3., 4.], cp).unwrap();
+    assert_eq!(s.cox_de_boor(2.5, 0), 0.);
+    assert_eq!(s.eval(2.5), (2.5, 1.));
+    assert_eq!(s.eval_vec(&[2.5]), [(2.5, 1.)]);
+    assert!(BSpline::clamped(3, vec![], vec![vec![0., 0.]; 2]).is_err());
+    assert!(BSpline::clamped(usize::MAX, vec![1.], vec![]).is_err());
+    assert!(BSpline::open(usize::MAX, vec![1.], vec![]).is_err());
+}
+
+#[test]
+fn bspline_local_eval_matches_all_bases() {
+    let cp = |n: usize| -> Vec<Vec<f64>> {
+        (0..n)
+            .map(|i| vec![i as f64 * 0.7 - 1.0, ((i * 5) as f64).sin()])
+            .collect()
+    };
+    for degree in 0..=5 {
+        // clamped with a repeated interior knot
+        let knots = vec![0.0, 0.4, 1.0, 1.0, 2.5, 3.0, 4.2];
+        let c = knots.len() + degree - 1;
+        assert_bspline_parity(&BSpline::clamped(degree, knots, cp(c)).unwrap());
+
+        // open, uniform and nonuniform with repeats
+        let c = 9;
+        let knots: Vec<f64> = (0..c + degree + 1).map(|i| i as f64 * 0.5).collect();
+        assert_bspline_parity(&BSpline::open(degree, knots, cp(c)).unwrap());
+        let mut knots: Vec<f64> = (0..c + degree + 1).map(|i| (i as f64).powf(1.3)).collect();
+        knots[3] = knots[2];
+        let last = knots.len() - 1;
+        knots[last] = knots[last - 1];
+        assert_bspline_parity(&BSpline::open(degree, knots, cp(c)).unwrap());
+    }
+    // degenerate and unsupported knot vectors keep the all-bases path
+    let s = BSpline::open(2, vec![1.0; 6], cp(3)).unwrap();
+    assert_bspline_parity(&s);
+    assert_eq!(s.eval(1.0), (0.0, 0.0));
+    let s = BSpline::open(1, vec![0.0, 2.0, 1.0, 3.0, 4.0], cp(3)).unwrap();
+    assert_bspline_parity(&s);
+    let s = BSpline::open(1, vec![0.0, 1.0], vec![]).unwrap();
+    assert_eq!(s.eval(0.5), (0.0, 0.0));
+    assert!(s.eval_vec(&[0.5]) == vec![(0.0, 0.0)]);
+}
+
+struct CountingSpline {
+    pieces: Vec<(std::ops::Range<f64>, Polynomial)>,
+    calls: std::cell::Cell<usize>,
+}
+
+impl PolynomialSpline for CountingSpline {
+    fn polynomial_at<T: Into<f64> + Copy>(&self, _x: T) -> &Polynomial {
+        self.calls.set(self.calls.get() + 1);
+        &self.pieces[0].1
+    }
+    fn get_ranged_polynomials(&self) -> &Vec<(std::ops::Range<f64>, Polynomial)> {
+        &self.pieces
+    }
+}
+
+#[test]
+fn eval_vec_with_cond_interleaves_lookup_and_cond() {
+    let s = CountingSpline {
+        pieces: vec![(0.0..1.0, Polynomial::new(vec![0.0]))],
+        calls: std::cell::Cell::new(0),
+    };
+    let y = s.eval_vec_with_cond(&[0.1, 0.2, 0.3], |y| y + s.calls.get() as f64);
+    assert_eq!(y, vec![1.0, 2.0, 3.0]);
+}
+
+#[test]
+fn bspline_nonfinite_control_points_match_all_bases() {
+    let knots = vec![0.0, 1.0, 2.0, 3.0];
+    let mut cps: Vec<Vec<f64>> = (0..6).map(|i| vec![i as f64, 1.0]).collect();
+    cps[5][1] = f64::INFINITY;
+    cps[0][0] = f64::NAN;
+    let s = BSpline::clamped(3, knots, cps).unwrap();
+    assert_bspline_parity(&s);
+    assert!(s.eval(1.5).0.is_nan() && s.eval(1.5).1.is_nan());
+}
+
+#[test]
+#[should_panic]
+fn bspline_short_control_point_still_panics() {
+    let cps = vec![vec![0.0, 1.0], vec![1.0], vec![2.0, 0.0]];
+    let s = BSpline::open(1, vec![0.0, 1.0, 2.0, 3.0, 4.0], cps).unwrap();
+    s.eval(1.5);
+}
+
+#[test]
+fn natural_cubic_spline_large_finite_data_does_not_overflow() {
+    // interior system [[4, 1], [1, 4]] z = [1.5e308, -1.5e308], z = [5e307, -5e307]
+    let x = [-1.5, -0.5, 0.5, 1.5];
+    let y = [0.0, 0.0, 2.5e307, 2.5e307];
+    let cs = cubic_spline(&x, &y).unwrap();
+    for (_, p) in cs.get_ranged_polynomials() {
+        assert!(p.coef.iter().all(|c| c.is_finite()), "{:?}", p.coef);
+    }
+    let d2 = cs.derivative().derivative();
+    assert!((d2.eval(-0.5) / 5e307 - 1.0).abs() < 1e-12);
+    assert!((d2.eval(0.5) / 5e307 + 1.0).abs() < 1e-12);
+    for (&xi, &yi) in x.iter().zip(&y) {
+        assert!((cs.eval(xi) - yi).abs() <= 1e-12 * 2.5e307);
+    }
+}
