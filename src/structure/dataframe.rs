@@ -2545,3 +2545,6 @@ impl WithParquet for DataFrame {
 
 mod keys;
 pub use self::keys::RankMethod;
+
+mod group;
+pub use self::group::{Agg, GroupBy};
