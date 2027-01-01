@@ -337,6 +337,48 @@ fn test_lm_shifted_input() {
 }
 
 #[test]
+fn lm_constant_column_does_not_set_qr_scale() {
+    let h = 2f64.powi(1000);
+    let s = 2f64.powi(-1000);
+    let x = matrix(vec![s,h,-s,h],2,2,Row);
+    let y = matrix(vec![1.,-1.],2,1,Col);
+    for input in [&x,&x.change_shape()]{
+        let coef=lm(input,&y);
+        assert!((coef[(1,0)]/h-1.).abs()<1e-12);
+        for i in 0..2{
+            let fit=coef[(0,0)]+coef[(1,0)]*input[(i,0)]+coef[(2,0)]*h;
+            assert!((fit-y[(i,0)]).abs()<1e-12);
+        }
+    }
+}
+
+#[test]
+fn lm_reflectors_handle_extreme_scales() {
+    let h=1.5e308;
+    let x=matrix(vec![-h,h,h,h],4,1,Col);
+    for input in [&x,&x.change_shape()]{
+        let coef=lm(input,&matrix(vec![1.;4],4,1,Col));
+        assert_eq!(coef[(0,0)],1.);
+        assert_eq!(coef[(1,0)],0.);
+    }
+    for (h, target) in [(1e308f64,1.),(1e-310,1e-310),
+        (2f64.powi(470),2f64.powi(990)),
+        (2f64.powi(-470), f64::from_bits(1<<34))] {
+        let x=matrix(vec![h,-h],2,1,Col);
+        let y=matrix(vec![target,-target],2,1,Col);
+        for input in [&x,&x.change_shape()]{
+            let coef=lm(input,&y);
+            assert!(coef.as_slice().iter().all(|v|v.is_finite()));
+            assert!((coef[(1,0)]/(target/h)-1.).abs()<1e-12);
+            for i in 0..2{
+                let fit=coef[(0,0)]+coef[(1,0)]*input[(i,0)];
+                assert!((fit-y[(i,0)]).abs() <= 1e-12*target + f64::from_bits(1));
+            }
+        }
+    }
+}
+
+#[test]
 fn test_lm_intercept_only_and_empty() {
     // No input columns: the intercept is the mean of the target
     let x = matrix(Vec::<f64>::new(), 4, 0, Col);

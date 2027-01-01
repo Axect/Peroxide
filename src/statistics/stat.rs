@@ -761,21 +761,42 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
     // x = origin + mean + centered
     let mut a = lm_col_major(input).into_owned();
     let mut b = lm_col_major(target).into_owned();
-    let x_stats: Vec<(f64, f64)> = a.chunks_exact_mut(m).map(lm_center).collect();
-    // Extreme targets are scaled by 2^-e to at most 2^1001 before centering, since
-    // subtracting a finite mean or projecting can overflow even when the coefficients are
-    // representable. Each coefficient column is computed in scaled units and multiplied back
-    // by 2^e at the end. Smaller targets are not scaled, so tiny coefficients do not underflow.
+    // Protect centering per column, then choose a common QR scale from
+    // nonconstant predictors only. A large constant column must not
+    // erase a small varying column. Keep the means in original units.
+    let mut x_exp = i32::MIN;
+    let x_stats: Vec<_> = a.chunks_exact_mut(m).map(|col| {
+        let e = lm_exponent(col.iter().fold(0f64, |p, v| p.max(v.abs())));
+        if e != 0 {
+            let factor = 2f64.powi(-e);
+            col.iter_mut().for_each(|v| *v *= factor);
+        }
+        let (origin,mean) = lm_center(col);
+        if col.iter().any(|&v| v != 0.) {
+            x_exp = x_exp.max(e);
+        }
+        let factor=2f64.powi(e);
+        let shift=mean*factor;
+        if shift.is_infinite() && mean.is_finite() {
+            // The offset from the first observation may overflow even
+            // though the original mean lies between the finite extrema.
+            (0., ((origin+mean)*factor).clamp(-f64::MAX,f64::MAX), e)
+        } else {
+            (origin*factor, shift, e)
+        }
+    }).collect();
+    if x_exp == i32::MIN {x_exp=0;}
+    for (col,&(_,_,e)) in a.chunks_exact_mut(m).zip(&x_stats) {
+        if e != x_exp {
+            let factor=2f64.powi(e-x_exp);
+            col.iter_mut().for_each(|v| *v *= factor);
+        }
+    }
+    // Keep both scales near their original magnitudes. Normalizing just
+    // the predictors to unit size can overflow a representable slope.
     let y_exp: Vec<i32> = b
         .chunks_exact(m)
-        .map(|y| {
-            let y_max = y.iter().fold(0f64, |a, &b| a.max(b.abs()));
-            if y_max.is_finite() && y_max > 2f64.powi(1000) {
-                (y_max.log2().floor() as i32).min(1023) - 1000
-            } else {
-                0
-            }
-        })
+        .map(|y| lm_exponent(y.iter().fold(0f64, |a, &b| a.max(b.abs()))))
         .collect();
     let y_stats: Vec<(f64, f64)> = b
         .chunks_exact_mut(m)
@@ -787,13 +808,11 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
             lm_center(y)
         })
         .collect();
-    let x_origin: Vec<f64> = x_stats.iter().map(|x| x.0).collect();
-    let x_mean: Vec<f64> = x_stats.iter().map(|x| x.1).collect();
     // Kept right singular vectors of the centered input
     let mut v_kept: Vec<Vec<f64>> = vec![];
     if n > 0 {
         // X_c = Q R with the economy Householder QR, applied to the targets as Q^T Y_c, so
-        // the SVD only runs on the small R = U S V^T and X_c^+ Y_c = V S^+ U^T (Q^T Y_c)
+        // X_c^+ Y_c = V S^+ U^T (Q^T Y_c). For tall inputs R is only n by n.
         let r = m.min(n);
         lm_householder(&mut a, m, n, &mut b, k);
         let mut r_data = vec![0f64; r * n];
@@ -824,12 +843,16 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
             .map(|&i| (0..n).map(|j| vt[i + j * q]).collect())
             .collect();
     }
-    // Intercept of the centered fit, a = mean(y) - mean(x)^T beta
+    // Restore slopes before computing the intercept in original predictor units.
     for c in 0..k {
+        if x_exp != 0 {
+            let factor=2f64.powi(-x_exp);
+            for j in 1..=n {coef[(j,c)] *= factor;}
+        }
         let slope = |j: usize| coef[(j + 1, c)];
         let (y_origin, y_mean) = &y_stats[c];
-        coef[(0, c)] = (y_origin - (0..n).map(|j| x_origin[j] * slope(j)).sum::<f64>())
-            + (y_mean - (0..n).map(|j| x_mean[j] * slope(j)).sum::<f64>());
+        coef[(0, c)] = (y_origin - (0..n).map(|j| x_stats[j].0 * slope(j)).sum::<f64>())
+            + (y_mean - (0..n).map(|j| x_stats[j].1 * slope(j)).sum::<f64>());
     }
     if v_kept.len() < n {
         // Rank deficient: the slopes above are minimal only among the slopes. The full
@@ -850,9 +873,8 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         }
         let smallest = (1..m).fold(0, |best, i| if row_max[i] < row_max[best] { i } else { best });
         let row: Vec<f64> = (0..n).map(|j| x[smallest + j * m]).collect();
-        let mean: Vec<f64> = (0..n).map(|j| x_origin[j] + x_mean[j]).collect();
         let Some(dir) = lm_null_direction(&x, m, &v_kept, row)
-            .or_else(|| lm_null_direction(&x, m, &v_kept, mean))
+            .or_else(|| lm_null_direction(&x, m, &v_kept, x_stats.iter().map(|s|s.0+s.1).collect()))
         else {
             return lm_unscale(coef, &y_exp);
         };
@@ -899,6 +921,16 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         }
     }
     lm_unscale(coef, &y_exp)
+}
+
+// Shift only the extreme exponents, leaving headroom for QR products
+// and retaining the sign of the exponent of each nonzero scale.
+fn lm_exponent(peak: f64) -> i32 {
+    if peak == 0. || !peak.is_finite() || (2f64.powi(-900)..=2f64.powi(900)).contains(&peak) {
+        return 0;
+    }
+    let e=peak.log2().floor() as i32;
+    e-e.clamp(-900,900)
 }
 
 /// Multiplies each coefficient column by `2^e` of its target scaling
@@ -1017,9 +1049,15 @@ fn lm_householder(a: &mut [f64], m: usize, n: usize, b: &mut [f64], k: usize) {
         }
         // H = I - tau [1; v] [1; v]^T maps x to beta e_1, as in LAPACK dlarfg
         let beta = -alpha.hypot(x_norm).copysign(alpha);
+        // The input is scaled before QR. A nearly dependent trailing
+        // column can still be subnormal, so avoid an infinite reciprocal.
         let tau = (beta - alpha) / beta;
-        let scale = 1f64 / (alpha - beta);
-        x[1..].iter_mut().for_each(|v| *v *= scale);
+        let scale = 1. / (alpha - beta);
+        if scale.is_finite() {
+            x[1..].iter_mut().for_each(|v| *v *= scale);
+        } else {
+            x[1..].iter_mut().for_each(|v| *v = -(*v / beta) / tau);
+        }
         x[0] = beta;
         let v = &x[1..];
         for col in tail.chunks_exact_mut(m) {
