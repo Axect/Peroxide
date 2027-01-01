@@ -730,7 +730,9 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
         match self {
             Bernoulli(prob) => {
                 let x: f64 = x.into();
-                if x == 1f64 {
+                if x.is_nan() {
+                    x
+                } else if x == 1f64 {
                     (*prob).into()
                 } else if x == 0f64 {
                     1f64 - (*prob).into()
@@ -739,10 +741,20 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
                 }
             }
             StudentT(nu) => {
-                let dof = (*nu).into();
-                let t = x.into();
-                1f64 / (dof.sqrt() * beta(0.5f64, dof / 2f64))
-                    * (1f64 + t.powi(2) / dof).powf(-(dof + 1f64) / 2f64)
+                let dof: f64 = (*nu).into();
+                let t: f64 = x.into();
+                // Same domain and nu = inf limit as cdf
+                if t.is_nan() || !(dof > 0f64) {
+                    return f64::NAN;
+                }
+                if dof == f64::INFINITY {
+                    return gaussian(t, 0f64, 1f64);
+                }
+                // log-space: beta(1/2, nu / 2) overflows for tiny nu
+                (-0.5 * dof.ln()
+                    - ln_beta_half(dof / 2f64)
+                    - (dof + 1f64) / 2f64 * ln_1p_sq(t.abs() / dof.sqrt()))
+                .exp()
             }
         }
     }
@@ -751,7 +763,9 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
         match self {
             Bernoulli(prob) => {
                 let k: f64 = x.into();
-                if k < 0f64 {
+                if k.is_nan() {
+                    k
+                } else if k < 0f64 {
                     0f64
                 } else if k < 1f64 {
                     1f64 - (*prob).into()
@@ -762,27 +776,127 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
             StudentT(nu) => {
                 let x: f64 = x.into();
                 let nu: f64 = (*nu).into();
-                let _odd_nu = (nu + 1f64) / 2f64;
                 let even_nu = nu / 2f64;
 
-                if x.is_nan() {
-                    return x;
+                // nu <= 0 or NaN is outside the domain; it would also feed NaN
+                // into the branches below
+                if x.is_nan() || !(nu > 0f64) {
+                    return f64::NAN;
+                }
+                if nu == f64::INFINITY {
+                    return std_normal_cdf(x);
                 }
                 if x == 0f64 {
                     return 0.5;
                 }
-                let x_t = nu / (x.powi(2) + nu);
-                let tail = 0.5 * inc_beta(even_nu, 0.5, x_t);
-                // `1 - cdf(-x)` would round a small lower tail to zero
-                if x > 0f64 {
-                    1f64 - tail
-                } else {
-                    tail
+                // For large nu, inc_beta loses about 1e-15 nu: its ln_gamma
+                // differences cancel and 1 - z is lost (cdf(1) was 0.5 at nu = 2^56).
+                // Wallace's normal limit Phi(sign(x) sqrt((nu - 1/2) ln(1 + x^2 / nu)))
+                // is off by about 0.02 x^4 / nu^2 instead, so switch where that is
+                // smaller: nu^3 >= 2e13 max(|x|, 1)^4. Against mpmath the cdf is then
+                // within 2e-9 (far tail at the switch, nu ~ 3e6) and within 2e-10 for
+                // |x| <= 1, and the switch moves it by no more than that.
+                let t = x.abs().max(1f64);
+                if 3f64 * nu.ln() >= 2e13f64.ln() + 4f64 * t.ln() {
+                    let w2 = (nu - 0.5) * ln_1p_sq(x.abs() / nu.sqrt());
+                    return std_normal_cdf(w2.sqrt().copysign(x));
                 }
-                // 0.5f64 + x * gamma(odd_nu) * hyp2f1(0.5, odd_nu, 1.5, -x.powi(2) / (*nu).into()) / (PI * (*nu).into()).sqrt() * gamma(even_nu)
+                if x.abs() < 1f64 && x.abs() <= nu.sqrt() {
+                    let r = x.abs() / nu.sqrt();
+                    let r2 = r * r;
+                    // Near the centre nu / (x^2 + nu) rounds to 1, so use the
+                    // complementary argument x^2 / (x^2 + nu) instead. |x| < 1 keeps
+                    // cdf(x) away from 0, so 0.5 - half does not cancel, and
+                    // x^2 <= nu keeps the argument at most 1/2: for small nu it
+                    // would round to 1 even when |x| < 1.
+                    let half = 0.5 * inc_beta(0.5, even_nu, 1f64 / (1f64 + r2.recip()));
+                    if x > 0f64 {
+                        0.5 + half
+                    } else {
+                        0.5 - half
+                    }
+                } else {
+                    // ln(nu / x^2)
+                    let ln_s2 = nu.ln() - 2f64 * x.abs().ln();
+                    let tail = if ln_s2 < f64::EPSILON.ln() {
+                        // z = nu / (x^2 + nu) may underflow; ln z = ln(nu / x^2) - O(z)
+                        0.5 * inc_beta_half_series(even_nu, ln_s2.exp(), ln_s2)
+                    } else if even_nu < 1e-3 {
+                        // inc_beta loses accuracy for tiny a and returns 0 below about 1e-17.
+                        // Here x^2 >= nu, so z <= 1/2
+                        let s = nu.sqrt() / x.abs();
+                        let s2 = s * s;
+                        let z = s2 / (1f64 + s2);
+                        0.5 * inc_beta_half_series(even_nu, z, z.ln())
+                    } else {
+                        // nu / x^2, formed without squaring x so that it cannot overflow
+                        let s = nu.sqrt() / x.abs();
+                        let s2 = s * s;
+                        0.5 * inc_beta(even_nu, 0.5, s2 / (1f64 + s2))
+                    };
+                    // `1 - cdf(-x)` would round a small lower tail to zero
+                    if x > 0f64 {
+                        1f64 - tail
+                    } else {
+                        tail
+                    }
+                }
             }
         }
     }
+}
+
+/// `ln B(a, 1/2)`, exact `ln Γ(1/2)`; `beta` itself overflows for tiny `a`
+fn ln_beta_half(a: f64) -> f64 {
+    // ln Γ(1/2) = ln √π
+    const LN_SQRT_PI: f64 = 0.572_364_942_924_700_1;
+    if a >= 20f64 {
+        // ln Γ(a) - ln Γ(a + 1/2) cancels, and a + 1/2 rounds to a from 2^53.
+        // Its expansion in 1/a, truncated after a^-9, has truncation error < 2e-17 here.
+        let w = a.recip();
+        let w2 = w * w;
+        let series = w
+            * (1f64 / 8f64
+                + w2 * (-1f64 / 192f64
+                    + w2 * (1f64 / 640f64 + w2 * (-17f64 / 14336f64 + w2 * (31f64 / 18432f64)))));
+        LN_SQRT_PI - 0.5 * a.ln() + series
+    } else {
+        ln_gamma(a) + LN_SQRT_PI - ln_gamma(a + 0.5)
+    }
+}
+
+/// Regularized `I_z(a, 1/2)` for `0 <= z <= 1/2` from the series
+/// `B_z(a, b) = z^a Σ_n (1 - b)_n z^n / (n! (a + n))`, with `ln z` given separately
+/// so that an underflowing `z` keeps the leading term
+fn inc_beta_half_series(a: f64, z: f64, ln_z: f64) -> f64 {
+    // a Σ_n ... = 1 + a Σ_{n >= 1} t_n / (a + n), t_n = (1/2)_n z^n / n!
+    let mut t = 1f64;
+    let mut sum = 0f64;
+    // z <= 1/2 shrinks t by at least half per term, so 200 terms reach 1e-60
+    for n in 1..=200 {
+        let n = n as f64;
+        t *= (n - 0.5) / n * z;
+        let d = t / (a + n);
+        sum += d;
+        if !(d > f64::EPSILON * 1e-2 * sum) {
+            break;
+        }
+    }
+    (a * ln_z - a.ln() - ln_beta_half(a)).exp() * (1f64 + a * sum)
+}
+
+/// `ln(1 + r^2)` for `r >= 0` without overflow of `r^2` and without cancellation near `r = 0`
+fn ln_1p_sq(r: f64) -> f64 {
+    if r <= 1f64 {
+        (r * r).ln_1p()
+    } else {
+        2f64 * r.ln() + (r * r).recip().ln_1p()
+    }
+}
+
+/// Standard normal cdf, through `erfc` so that the lower tail keeps its relative precision
+fn std_normal_cdf(z: f64) -> f64 {
+    0.5 * erfc(-z * std::f64::consts::FRAC_1_SQRT_2)
 }
 
 /// `x * ln(y)`, and 0 for `x = 0` even if `y = 0`
@@ -898,7 +1012,9 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
                 let val = x.into();
                 let a_f64 = (*a).into();
                 let b_f64 = (*b).into();
-                if val >= a_f64 && val <= b_f64 {
+                if val.is_nan() {
+                    val
+                } else if val >= a_f64 && val <= b_f64 {
                     let length = b_f64 - a_f64;
                     1f64 / length
                 } else {
@@ -909,6 +1025,9 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
                 let n = *n;
                 let mu = (*mu).into();
                 let x: f64 = x.into();
+                if x.is_nan() {
+                    return x;
+                }
                 if x < 0f64 || x > n as f64 || x.fract() != 0f64 {
                     return 0f64;
                 }
@@ -934,6 +1053,10 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
                 let a_f64 = (*a).into();
                 let b_f64 = (*b).into();
                 let x: f64 = x.into();
+                // x_ln_y ignores x when a = 1 or b = 1
+                if x.is_nan() {
+                    return x;
+                }
                 if x < 0f64 || x > 1f64 {
                     return 0f64;
                 }
@@ -945,7 +1068,8 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
                 let a_f64 = (*a).into();
                 let b_f64 = (*b).into();
                 let x: f64 = x.into();
-                if x < 0f64 {
+                // x = inf would give inf - inf below
+                if x < 0f64 || x == f64::INFINITY {
                     return 0f64;
                 }
                 // log-space: gamma(a) and x^(a - 1) overflow for large a
@@ -954,11 +1078,16 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
             LogNormal(mu, sigma) => {
                 let mu_f64 = (*mu).into();
                 let sigma_f64 = (*sigma).into();
-                if x.into() <= 0f64 {
+                let x: f64 = x.into();
+                if x <= 0f64 {
                     0f64
                 } else {
-                    1f64 / (x.into() * sigma_f64 * (2f64 * std::f64::consts::PI).sqrt())
-                        * E.powf(-((x.into().ln() - mu_f64).powi(2)) / (2f64 * sigma_f64.powi(2)))
+                    // 1 / (x sigma) is folded into the exponent: 1 / x overflows for
+                    // subnormal x, and exp(-ln x) alone overflows before the 1 / sigma
+                    let ln_x = x.ln();
+                    let z = (ln_x - mu_f64) / sigma_f64;
+                    let ln_norm = sigma_f64.ln() + 0.5 * (2f64 * std::f64::consts::PI).ln();
+                    (-0.5 * z * z - ln_x - ln_norm).exp()
                 }
             }
         }
@@ -966,6 +1095,10 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
 
     fn cdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64 {
         let x: f64 = x.into();
+        // inc_beta and inc_gamma panic on NaN
+        if x.is_nan() {
+            return x;
+        }
         match self {
             Uniform(a, b) => {
                 let a: f64 = (*a).into();
@@ -992,7 +1125,7 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
                     inc_beta(n as f64 - k, k + 1f64, q)
                 }
             }
-            Normal(m, s) => phi((x - (*m).into()) / (*s).into()),
+            Normal(m, s) => std_normal_cdf((x - (*m).into()) / (*s).into()),
             Beta(a, b) => {
                 let a: f64 = (*a).into();
                 let b: f64 = (*b).into();
@@ -1019,7 +1152,7 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
                 if x <= 0f64 {
                     0f64
                 } else {
-                    phi((x.ln() - (*mu).into()) / (*sigma).into())
+                    std_normal_cdf((x.ln() - (*mu).into()) / (*sigma).into())
                 }
             }
         }

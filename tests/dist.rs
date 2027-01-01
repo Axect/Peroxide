@@ -374,6 +374,227 @@ fn student_t_lower_tail() {
 }
 
 #[test]
+fn student_t_centre_and_far_tail() {
+    // Reference: mpmath at 50 digits
+    let rel = |p: f64, e: f64| (p / e - 1f64).abs();
+    // nu / (x^2 + nu) rounded to 1 near the centre: cdf(1e-10) was exactly 0.5
+    let t3 = StudentT(3f64);
+    assert!(t3.cdf(1e-10) > 0.5);
+    assert!(rel(t3.cdf(1e-10) - 0.5, 3.675525969478613e-11) < 1e-6);
+    // was 0.4996010622983, a relative error of 9e-9
+    assert!(rel(StudentT(1e6).cdf(-1e-3), 0.49960105788582454) < 1e-9);
+    // The centre branch must not swallow a small lower tail at large nu
+    assert!(rel(StudentT(1e4).cdf(-10.0), 9.8164037143319145e-24) < 1e-9);
+    // x^2 overflowed: the heavy tails were 0
+    assert!(rel(StudentT(0.5).pdf(-1e200), 1.6035048770711146e-301) < 1e-9);
+    assert!(rel(StudentT(0.5).cdf(-1e200), 3.2070097541422291e-101) < 1e-9);
+    assert!(rel(StudentT(0.01).cdf(-1e200), 0.0048526328575587) < 1e-9);
+    assert_eq!(t3.cdf(f64::INFINITY), 1f64);
+    assert_eq!(t3.cdf(f64::NEG_INFINITY), 0f64);
+    assert_eq!(t3.pdf(f64::INFINITY), 0f64);
+}
+
+#[test]
+fn student_t_small_nu_and_branch_boundaries() {
+    // For tiny nu, x^2 / (x^2 + nu) rounds to 1 even with |x| < 1, and the
+    // centre branch collapsed the cdf to 0 or 1. |F(0.5) - 0.5| <= sqrt(nu) / 4
+    let d = StudentT(2f64.powi(-60));
+    for x in [-0.5, 0.5] {
+        assert!((d.cdf(x) - 0.5).abs() < 1e-9, "x={x}: {}", d.cdf(x));
+    }
+    // Far tail with tiny nu, where beta(nu / 2, 1/2) overflows
+    let d = StudentT(1e-310);
+    for x in [-1e10, 1e10] {
+        assert!((d.cdf(x) - 0.5).abs() < 1e-9, "x={x}: {}", d.cdf(x));
+    }
+    // inc_beta(a, 1/2, z) returned 0 for a below about 1e-17 and lost digits
+    // for small a; pdf was inf * 0 = NaN. Reference: mpmath at 60 digits
+    let rel = |p: f64, e: f64| (p / e - 1f64).abs();
+    for (nu, x, cdf, pdf) in [
+        (2f64.powi(-60), -2f64.powi(-29), 0.5, 2.08250058582033e-10),
+        (
+            2f64.powi(-60),
+            -0.5,
+            0.49999999999999999,
+            8.6736173798840353e-19,
+        ),
+        (
+            2f64.powi(-60),
+            -1e100,
+            0.49999999999999989,
+            4.3368086899420167e-119,
+        ),
+        (1e-4, -0.5, 0.49976979155941638, 9.9933972516420009e-5),
+        (1e-4, -3.0, 0.49968025771309742, 1.6655916053200248e-5),
+        (1e-4, -1e30, 0.49629500373592288, 4.962950037359229e-35),
+        (1e-3, -10.0, 0.49678577499236648, 4.9678328984079104e-5),
+        (2e-3, -10.0, 0.49393486600394671, 9.8785984359014496e-5),
+    ] {
+        let d = StudentT(nu);
+        assert!(rel(d.cdf(x), cdf) < 1e-10, "nu={nu}, x={x}: {}", d.cdf(x));
+        assert!(rel(d.cdf(-x), 1f64 - cdf) < 1e-10, "nu={nu}, x={}", -x);
+        assert!(rel(d.pdf(x), pdf) < 1e-9, "nu={nu}, x={x}: {}", d.pdf(x));
+    }
+    // The cdf stays continuous and increasing across the branch switches at
+    // |x| = 1 and x^2 = nu, to the 1e-9 accuracy floor of inc_beta (which
+    // itself jumps by 7e-12 at its own switch, nu = 1 and x = -1)
+    for nu in [0.25, 1f64, 3.0, 1e4, 1e6] {
+        let d = StudentT(nu);
+        let mut points = vec![];
+        for c in [1f64, nu.sqrt()] {
+            for s in [-1f64, 1f64] {
+                let x = s * c;
+                points.extend([x.next_down(), x, x.next_up()]);
+            }
+        }
+        points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let cdfs: Vec<f64> = points.iter().map(|&x| d.cdf(x)).collect();
+        for (i, w) in cdfs.windows(2).enumerate() {
+            assert!(w[0] <= w[1] * (1f64 + 1e-9), "nu={nu}, x={}", points[i]);
+            if w[0] > 0f64
+                && points[i + 1] - points[i] <= 4f64 * f64::EPSILON * points[i].abs().max(1f64)
+            {
+                assert!(
+                    (w[1] / w[0] - 1f64).abs() < 1e-9,
+                    "nu={nu}, x={}",
+                    points[i]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn student_t_pdf_large_nu() {
+    // ln Γ(a) - ln Γ(a + 1/2) cancelled: pdf(0) fell like nu^(-1/2) from 2^53.
+    // Reference: mpmath at 50 digits
+    let rel = |p: f64, e: f64| (p / e - 1f64).abs();
+    let phi0 = 1f64 / (2f64 * std::f64::consts::PI).sqrt();
+    let d = StudentT(2f64.powi(56));
+    assert!(rel(d.pdf(0.0), phi0) < 1e-12, "{}", d.pdf(0.0));
+    assert!(
+        rel(d.pdf(1.0), phi0 * (-0.5f64).exp()) < 1e-12,
+        "{}",
+        d.pdf(1.0)
+    );
+    for (nu, x, pdf) in [
+        (40f64, 0.0, 0.3964569246993439),
+        (40f64, 2.0, 0.05618830899970124),
+        (1e3, -3.0, 0.0045006246101398956),
+        (1e8, 1.0, 0.24197072330928973),
+    ] {
+        let p = StudentT(nu).pdf(x);
+        assert!(rel(p, pdf) < 1e-12, "nu={nu}, x={x}: {p}");
+    }
+}
+
+#[test]
+fn student_t_invalid_and_infinite_dof() {
+    // nu < 0 sent NaN into the series tail, whose loop never ended
+    for nu in [-1f64, 0f64, -1e-4, f64::NAN, f64::NEG_INFINITY] {
+        let d = StudentT(nu);
+        for x in [-2f64, -0.5, 0.0, 0.5, 2.0, 1e300] {
+            assert!(d.cdf(x).is_nan(), "nu={nu}, x={x}: {}", d.cdf(x));
+            assert!(d.pdf(x).is_nan(), "nu={nu}, x={x}: {}", d.pdf(x));
+        }
+    }
+    // nu = inf is the standard normal limit for both pdf and cdf
+    let d = StudentT(f64::INFINITY);
+    for x in [-3f64, -0.5, 0.0, 1.0, 5.0] {
+        assert_eq!(d.cdf(x), Normal(0.0, 1.0).cdf(x));
+        assert_eq!(d.pdf(x), Normal(0.0, 1.0).pdf(x));
+    }
+}
+
+#[test]
+fn student_t_cdf_large_nu() {
+    // inc_beta lost about 1e-15 nu; at nu = 2^56 cdf(1) was 0.5.
+    // Reference: mpmath at 60 digits
+    let rel = |p: f64, e: f64| (p / e - 1f64).abs();
+    let d = StudentT(2f64.powi(56));
+    assert!(
+        rel(d.cdf(1.0), 0.8413447460685429) < 1e-14,
+        "{}",
+        d.cdf(1.0)
+    );
+    assert!(
+        rel(d.cdf(-1.0), 0.15865525393145705) < 1e-14,
+        "{}",
+        d.cdf(-1.0)
+    );
+    for (nu, x, cdf) in [
+        (1e6, -1.0, 0.15865537491678906),
+        (1e8, -20.0, 2.7547312883288967e-89),
+        (1e8, 3.0, 0.99865010163598125),
+        (1e12, -5.0, 2.866515719275123e-7),
+    ] {
+        let p = StudentT(nu).cdf(x);
+        assert!(rel(p, cdf) < 1e-11, "nu={nu}, x={x}: {p}");
+    }
+    // Around the switch to the normal limit the cdf stays within 2e-9 of the
+    // reference (3e6 is next to the switch for x = -30, 3e4 for |x| = 1)
+    for (nu, x, cdf) in [
+        (3e6, -30.0, 5.2500670839651124e-198),
+        (3e6, -37.0, 6.6946114340796347e-300),
+        (3e4, -1.0, 0.15865928674325847),
+        (3e4, 1.0, 0.84134071325674153),
+    ] {
+        let p = StudentT(nu).cdf(x);
+        assert!(rel(p, cdf) < 3e-9, "nu={nu}, x={x}: {p}");
+    }
+}
+
+#[test]
+fn normal_lognormal_lower_tail() {
+    // Reference: mpmath at 50 digits. 0.5 (1 + erf) rounded these to 0
+    let rel = |p: f64, e: f64| (p / e - 1f64).abs();
+    assert!(rel(Normal(0.0, 1.0).cdf(-10.0), 7.619853024160527e-24) < 1e-12);
+    assert!(rel(Normal(3.0, 2.0).cdf(-40.0), 7.7843970771826338e-103) < 1e-12);
+    assert!(rel(LogNormal(0.0, 1.0).cdf(1e-10), 1.2841756306435297e-117) < 1e-12);
+    assert_eq!(Normal(0.0, 1.0).cdf(40.0), 1f64);
+}
+
+#[test]
+fn lognormal_gamma_pdf_extreme_arguments() {
+    // 1 / x overflowed to inf and gave inf * 0 = NaN
+    assert_eq!(LogNormal(0.0, 1.0).pdf(5e-324), 0f64);
+    // exp(-ln x) overflowed before the division by sigma
+    let x = f64::from_bits(1);
+    let p = LogNormal(x.ln(), 1e30).pdf(x);
+    let expected = (-x.ln() - 1e30f64.ln() - 0.5 * (2f64 * std::f64::consts::PI).ln()).exp();
+    assert!(p.is_finite() && (p / expected - 1f64).abs() < 1e-12, "{p}");
+    assert!(nearly_eq(LogNormal(0.0, 1.0).pdf(1.0), 0.3989422804014327));
+    // x = inf gave inf - inf
+    assert_eq!(Gamma(3.0, 2.0).pdf(f64::INFINITY), 0f64);
+    assert_eq!(Gamma(0.5, 2.0).pdf(f64::INFINITY), 0f64);
+}
+
+#[test]
+fn one_dim_dist_nan_propagates() {
+    // Binomial, Beta and Gamma cdf panicked in inc_beta / inc_gamma;
+    // Uniform and Bernoulli returned 0 or 1
+    for d in [
+        Uniform(0.0, 2.0),
+        Binomial(10, 0.3),
+        Normal(0.0, 1.0),
+        Beta(2.0, 3.0),
+        // x_ln_y ignores x for a = 1 or b = 1
+        Beta(1.0, 1.0),
+        Beta(1.0, 3.0),
+        Gamma(2.0, 1.0),
+        Gamma(1.0, 2.0),
+        LogNormal(0.0, 1.0),
+    ] {
+        assert!(d.pdf(f64::NAN).is_nan(), "{d:?}");
+        assert!(d.cdf(f64::NAN).is_nan(), "{d:?}");
+    }
+    for d in [Bernoulli(0.3), StudentT(3.0)] {
+        assert!(d.pdf(f64::NAN).is_nan(), "{d:?}");
+        assert!(d.cdf(f64::NAN).is_nan(), "{d:?}");
+    }
+}
+
+#[test]
 fn student_t_undefined_moments() {
     // The mean needs nu > 1, and the variance is infinite for 1 < nu <= 2
     assert!(StudentT(1f64).mean().is_nan());
