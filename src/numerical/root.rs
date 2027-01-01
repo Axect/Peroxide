@@ -214,8 +214,8 @@
 //! This leads to the `NewtonMethod` returning a `RootError::ZeroDerivative` error, which is handled in the example.
 use anyhow::{bail, Result};
 
-use crate::traits::math::{LinearOp, Norm, Normed};
-use crate::traits::sugar::ConvToMat;
+use crate::structure::matrix::{gemv, gevm};
+use crate::structure::vector::euclidean_norm;
 use crate::util::non_macro::zeros;
 
 // ┌─────────────────────────────────────────────────────────┐
@@ -830,7 +830,6 @@ pub struct BroydenMethod {
     pub rtol: f64,
 }
 
-#[allow(unused_variables, non_snake_case)]
 impl<const I: usize, const O: usize> RootFinder<I, O, Intv<I>> for BroydenMethod {
     fn max_iter(&self) -> usize {
         self.max_iter
@@ -844,58 +843,67 @@ impl<const I: usize, const O: usize> RootFinder<I, O, Intv<I>> for BroydenMethod
             if !x.iter().chain(fx).all(|v| v.is_finite()) {
                 bail!(RootError::NotConverge(*x));
             }
-            let residual = crate::structure::vector::euclidean_norm(fx);
+            let residual = euclidean_norm(fx);
             Ok(residual == 0. || residual < self.tol)
         };
-        let mut fx0 = problem.function(x0)?.to_vec();
+        let mut fx0 = problem.function(x0)?;
         if check(&x0, &fx0)? {
             return Ok(x0);
         }
-        let mut fx1 = problem.function(x1)?.to_vec();
+        let mut fx1 = problem.function(x1)?;
         if check(&x1, &fx1)? {
             return Ok(x1);
         }
 
         // Initialize negative inverse jacobian as identity
         // H = -J^{-1}
-        let mut H = zeros(I, O);
+        let mut h = zeros(I, O);
         for i in 0..O.min(I) {
-            H[(i, i)] = 1.0;
+            h[(i, i)] = 1.0;
         }
-
+        let mut dx = [0.; I];
+        let mut product = [0.; I];
+        let mut right = [0.; O];
+        let peak = |v: &[f64]| v.iter().fold(0f64, |m, x| m.max(x.abs()));
+        let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
         for _ in 0..self.max_iter {
-            let mut dx: Vec<_> = x1.iter().zip(&x0).map(|(a, b)| a - b).collect();
-            let step = dx.norm(Norm::L2);
+            for i in 0..I {
+                dx[i] = x1[i] - x0[i];
+            }
+            let step = euclidean_norm(&dx);
             if step == 0. || step < self.rtol || dx.iter().any(|d| !d.is_finite()) {
                 bail!(RootError::NotConverge(x1));
             }
-            let mut df: Vec<_> = fx1.iter().zip(&fx0).map(|(a, b)| a - b).collect();
+            // Reuse the old residual for the secant difference.
+            let df = &mut fx0;
+            for j in 0..O {
+                df[j] = fx1[j] - df[j];
+            }
             // Start in original units: normalizing each direction by
             // its largest element can erase their only overlapping terms.
-            let mut right = (&dx.to_row() * &H).data;
-            let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
-            let mut denom = dot(&right, &df);
-            let mut product = H.apply(&df);
+            gevm(1., &dx, &h, 0., &mut right);
+            gemv(1., &h, df, 0., &mut product);
+            let mut denom = dot(&right, df);
             let mut scale = 1.;
             // A nonzero subnormal denominator may still give a finite
             // update, particularly for systems with disparate output units.
             if denom == 0. || !denom.is_finite() || !product.iter().all(|v| v.is_finite()) {
                 // Both scale factors cancel algebraically from the
                 // rank-one correction, except for dx / scale below.
-                let sx = dx.norm(Norm::LInf);
-                scale = df.norm(Norm::LInf);
+                let sx = peak(&dx);
+                scale = peak(df);
                 if scale == 0. || !scale.is_finite() {
                     bail!(RootError::ZeroSecant(x0, x1));
                 }
                 for v in &mut dx {
                     *v /= sx;
                 }
-                for v in &mut df {
+                for v in df.iter_mut() {
                     *v /= scale;
                 }
-                right = (&dx.to_row() * &H).data;
-                denom = dot(&right, &df);
-                product = H.apply(&df);
+                gevm(1., &dx, &h, 0., &mut right);
+                gemv(1., &h, df, 0., &mut product);
+                denom = dot(&right, df);
             }
             if denom == 0. || !denom.is_finite() {
                 bail!(RootError::ZeroSecant(x0, x1));
@@ -903,48 +911,57 @@ impl<const I: usize, const O: usize> RootFinder<I, O, Intv<I>> for BroydenMethod
             // Combine the secant terms before multiplying by the row.
             // Keep the addition error as a second correction: even a
             // tiny displacement can determine the entire inverse in 1D.
-            for i in 0..I {
+            for (i, row) in h.data.chunks_exact_mut(O).enumerate() {
                 let s = (x1[i] - x0[i]) / scale;
-                let p = product[i];
-                let sum = s + p;
-                let (hi, lo) = if !sum.is_finite() {
-                    (p, s)
-                } else if p.abs() >= s.abs() {
-                    (sum, (p - sum) + s)
-                } else {
-                    (sum, (s - sum) + p)
-                };
-                let factor = hi / denom;
-                let low = lo / denom;
-                for j in 0..O {
-                    if right[j] == 0. {
-                        continue;
-                    }
-                    let correction = |v: f64, q: f64| {
-                        if q.is_normal() || v == 0. {
-                            q * right[j]
-                        } else {
-                            v * (right[j] / denom)
-                        }
-                    };
-                    H[(i, j)] = (H[(i, j)] - correction(hi, factor)) - correction(lo, low);
-                }
+                correct_row(row, &right, product[i], s, denom);
             }
-
             x0 = x1;
             fx0 = fx1;
-            let dx_new = H.apply(&fx0);
+            gemv(1., &h, &fx0, 0., &mut dx);
             for i in 0..I {
-                x1[i] += dx_new[i];
+                x1[i] += dx[i];
             }
             if !x1.iter().all(|v| v.is_finite()) {
                 bail!(RootError::NotConverge(x0));
             }
-            fx1 = problem.function(x1)?.to_vec();
+            fx1 = problem.function(x1)?;
             if check(&x1, &fx1)? {
                 return Ok(x1);
             }
         }
         bail!(RootError::NotConverge(x1));
+    }
+}
+
+fn correct_row(row: &mut [f64], right: &[f64], p: f64, s: f64, denom: f64) {
+    let sum = s + p;
+    let (hi, lo) = if !sum.is_finite() {
+        (p, s)
+    } else if p.abs() >= s.abs() {
+        (sum, (p - sum) + s)
+    } else {
+        (sum, (s - sum) + p)
+    };
+    let factor = hi / denom;
+    let low = lo / denom;
+    // Keep the common case free of per-entry divisions and branches.
+    if (factor.is_normal() || hi == 0.) && (low.is_normal() || lo == 0.) {
+        for (v, &r) in row.iter_mut().zip(right) {
+            *v = (*v - factor * r) - low * r;
+        }
+    } else {
+        for (v, &r) in row.iter_mut().zip(right) {
+            if r == 0. {
+                continue;
+            }
+            let correction = |a: f64, q: f64| {
+                if q.is_normal() || a == 0. {
+                    q * r
+                } else {
+                    a * (r / denom)
+                }
+            };
+            *v = (*v - correction(hi, factor)) - correction(lo, low);
+        }
     }
 }
