@@ -87,7 +87,7 @@
 //! ```
 
 use crate::fuga::ConvToMat;
-use crate::traits::math::{InnerProduct, Norm, Normed, Vector};
+use crate::traits::math::{Norm, Normed, Vector};
 use crate::util::non_macro::eye;
 use anyhow::{bail, Result};
 
@@ -1303,8 +1303,9 @@ pub enum ImplicitSolver {
 /// # Member variables
 ///
 /// - `solver`: The implicit solver to use.
-/// - `tol`: The tolerance for the implicit solver.
-/// - `max_step_iter`: The maximum number of iterations for the implicit solver per step.
+/// - `tol`: Positive absolute tolerance for the maximum stage residual.
+/// - `max_step_iter`: Maximum number of nonlinear iterations per step. Failure
+///   to converge returns an error without advancing the state.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
@@ -1342,9 +1343,9 @@ impl ODEIntegrator for GL4 {
     #[inline]
     fn step<P: ODEProblem>(&self, problem: &P, t: f64, y: &mut [f64], dt: f64) -> Result<f64> {
         let n = y.len();
-        //let sqrt3 = 3.0_f64.sqrt();
-        //let c = 0.5 * (3.0 - sqrt3) / 6.0;
-        //let d = 0.5 * (3.0 + sqrt3) / 6.0;
+        if !(self.tol.is_finite() && self.tol > 0.) || self.max_step_iter == 0 {
+            bail!("GL4 requires a positive finite tolerance and iteration budget");
+        }
         let mut k1 = vec![0.0; n];
         let mut k2 = vec![0.0; n];
 
@@ -1358,7 +1359,8 @@ impl ODEIntegrator for GL4 {
                 let mut y1 = vec![0.0; n];
                 let mut y2 = vec![0.0; n];
 
-                for _ in 0..self.max_step_iter {
+                // The last evaluation checks the residual of the final update.
+                for iteration in 0..=self.max_step_iter {
                     let k1_old = k1.clone();
                     let k2_old = k2.clone();
 
@@ -1371,15 +1373,20 @@ impl ODEIntegrator for GL4 {
                     problem.rhs(t + C1 * dt, &y1, &mut k1)?;
                     problem.rhs(t + C2 * dt, &y2, &mut k2)?;
 
-                    // Check for convergence
-                    let mut max_diff = 0f64;
-                    for i in 0..n {
-                        max_diff = max_diff.max((k1[i] - k1_old[i]).abs());
-                        max_diff = max_diff.max((k2[i] - k2_old[i]).abs());
-                    }
-
-                    if max_diff < self.tol {
+                    // The difference is the residual of the previous iterate.
+                    // Accept that iterate, not an unchecked update.
+                    if iteration > 0
+                        && (0..n).all(|i| {
+                            (k1[i] - k1_old[i]).abs() < self.tol
+                                && (k2[i] - k2_old[i]).abs() < self.tol
+                        })
+                    {
+                        k1 = k1_old;
+                        k2 = k2_old;
                         break;
+                    }
+                    if iteration == self.max_step_iter {
+                        bail!(ODEError::ReachedMaxStepIter);
                     }
                 }
             }
@@ -1397,9 +1404,9 @@ impl ODEIntegrator for GL4 {
                 let mut J_inv = eye(m);
 
                 // Repeat Broyden's method
-                for _ in 0..self.max_step_iter {
+                for iteration in 0..self.max_step_iter {
                     // delta = - J_inv * F_vec
-                    let delta = (&J_inv * &F_vec).mul_scalar(-1.0);
+                    let mut delta = (&J_inv * &F_vec).mul_scalar(-1.0);
 
                     // U <- U + delta
                     U.iter_mut().zip(delta.iter()).for_each(|(u, d)| *u += *d);
@@ -1407,9 +1414,11 @@ impl ODEIntegrator for GL4 {
                     let mut F_new = vec![0.0; m];
                     compute_F(problem, t, y, dt, &U, &mut F_new)?;
 
-                    // If infinity norm of F_new is less than tol, break
-                    if F_new.norm(Norm::LInf) < self.tol {
+                    if F_new.iter().all(|v| v.abs() < self.tol) {
                         break;
+                    }
+                    if iteration + 1 == self.max_step_iter {
+                        bail!(ODEError::ReachedMaxStepIter);
                     }
 
                     // Residual: delta_F = F_new - F_vec
@@ -1418,14 +1427,25 @@ impl ODEIntegrator for GL4 {
                     // J_inv * delta_F
                     let J_inv_delta_F = &J_inv * &delta_F;
 
-                    let denom = delta.dot(&J_inv_delta_F);
-                    if denom.abs() < 1e-12 {
-                        break;
+                    // Normalize both sides of the rank-one update. The two
+                    // scale factors cancel, so small residuals alone cannot
+                    // trigger a spurious denominator breakdown.
+                    let sx = delta.norm(Norm::LInf);
+                    let sy = J_inv_delta_F.norm(Norm::LInf);
+                    if sx == 0. || sy == 0. || !sx.is_finite() || !sy.is_finite() {
+                        bail!("GL4 Broyden update broke down before convergence");
                     }
-
-                    // Broyden's "good" update for the inverse Jacobian
-                    // J_inv <- J_inv + ((delta - J_inv * delta_F) * delta^T * J_inv) / denom
-                    let delta_minus_J_inv_delta_F = delta.sub_vec(&J_inv_delta_F).to_col();
+                    let mut correction = delta.sub_vec(&J_inv_delta_F);
+                    let mut denom = 0.;
+                    for i in 0..m {
+                        delta[i] /= sx;
+                        correction[i] /= sy;
+                        denom += delta[i] * (J_inv_delta_F[i] / sy);
+                    }
+                    if !denom.is_finite() || denom.abs() <= f64::EPSILON * m as f64 {
+                        bail!("GL4 Broyden update broke down before convergence");
+                    }
+                    let delta_minus_J_inv_delta_F = correction.to_col();
                     let delta_T_J_inv = &delta.to_row() * &J_inv;
                     let update = (delta_minus_J_inv_delta_F * delta_T_J_inv) / denom;
                     J_inv = J_inv + update;
