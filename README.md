@@ -190,6 +190,8 @@ Peroxide can do many things.
   - Interpolation & splines: Lagrange interpolation, Cubic / Cubic Hermite (Akima, quadratic slope estimation) / B-Spline
   - Non-linear regression: Gradient Descent, Levenberg-Marquardt
   - ODE (trait-based since `v0.36.0`): explicit (Ralston 3rd & 4th, Runge-Kutta 4th & 5th), embedded (Bogacki-Shampine 3(2), Runge-Kutta-Fehlberg 5(4) & 8(7), Dormand-Prince 5(4), Tsitouras 5(4)), implicit (Gauss-Legendre 4th)
+    - `BasicODESolver::solve` advances by the accepted step and clips the final trial to the endpoint. For manual integration, `step_with_size` returns `(accepted_dt, next_dt)` and `stepper` reuses scratch space across calls.
+    - With a deterministic, side-effect-free RHS, `solve_with_fsal` reuses derivatives in RK5, BS23, DP45 and TSIT45. Ordinary `solve` keeps every RHS call, including retries.
   - Numerical integration: Newton-Cotes, Gauss-Legendre (up to 30th order), adaptive Gauss-Kronrod (G7K15 through G30K61, absolute & relative tolerance variants, infinite intervals), QAGS for integrable singularities
   - Root finding (trait-based since `v0.37.0`): Bisection, False Position, Secant, Newton, Broyden
 - Statistics: probability distributions (Bernoulli, Uniform, Binomial, Normal, Gamma, Beta, Student's-t, LogNormal, Weighted Uniform), RNG algorithms (Acceptance-Rejection, Marsaglia Polar, Ziggurat, Piecewise Rejection Sampling), ordered statistics (median, R-compatible quantile), confusion matrix & metrics
