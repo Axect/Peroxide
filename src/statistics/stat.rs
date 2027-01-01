@@ -753,7 +753,23 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
     }
     // Each column is shifted by an origin and then centered: x = origin + mean + centered
     let x_cols: Vec<(f64, f64, Vec<f64>)> = (0..n).map(|j| lm_center(input.col(j))).collect();
-    let y_cols: Vec<(f64, f64, Vec<f64>)> = (0..k).map(|c| lm_center(target.col(c))).collect();
+    // Extreme targets are scaled by 2^-e to at most 2^1001 before centering, since
+    // subtracting a finite mean or projecting can overflow even when the coefficients are
+    // representable. Each coefficient column is computed in scaled units and multiplied back
+    // by 2^e at the end. Smaller targets are not scaled, so tiny coefficients do not underflow.
+    let y_exp: Vec<i32> = (0..k)
+        .map(|c| {
+            let y_max = target.col(c).iter().fold(0f64, |a, &b| a.max(b.abs()));
+            if y_max.is_finite() && y_max > 2f64.powi(1000) {
+                (y_max.log2().floor() as i32).min(1023) - 1000
+            } else {
+                0
+            }
+        })
+        .collect();
+    let y_cols: Vec<(f64, f64, Vec<f64>)> = (0..k)
+        .map(|c| lm_center(target.col(c).iter().map(|y| lm_scale2(*y, -y_exp[c])).collect()))
+        .collect();
     let x_origin: Vec<f64> = x_cols.iter().map(|x| x.0).collect();
     let x_mean: Vec<f64> = x_cols.iter().map(|x| x.1).collect();
     // Kept right singular vectors of the centered input
@@ -769,25 +785,12 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         // NaN singular values are kept so that they propagate
         let kept: Vec<usize> = (0..svd.s.len()).filter(|&i| !(svd.s[i] <= tol)).collect();
         for (c, (_, _, y_c)) in y_cols.iter().enumerate() {
-            // Scale a large target by a power of two so that the projection does not
-            // overflow before the division by the singular value
-            let y_max = y_c.iter().fold(0f64, |a, &b| a.max(b.abs()));
-            let e = if y_max > 1f64 && y_max.is_finite() {
-                y_max.log2().floor() as i32
-            } else {
-                0
-            };
-            let y_scaled: Vec<f64> = y_c.iter().map(|y| y * 2f64.powi(-e)).collect();
-            let mut slope = vec![0f64; n];
             for &i in &kept {
-                let w = dot_f64_unrolled(&svd.u.col(i), &y_scaled) / svd.s[i];
+                let w = dot_f64_unrolled(&svd.u.col(i), y_c) / svd.s[i];
                 let v_i = svd.vt.row(i);
                 for j in 0..n {
-                    slope[j] += w * v_i[j];
+                    coef[(j + 1, c)] += w * v_i[j];
                 }
-            }
-            for j in 0..n {
-                coef[(j + 1, c)] = slope[j] * 2f64.powi(e);
             }
         }
         v_kept = kept.iter().map(|&i| svd.vt.row(i)).collect();
@@ -803,14 +806,16 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         // Rank deficient: the slopes above are minimal only among the slopes. The full
         // minimum-norm solution adds t w to the slopes and sets the intercept to t, where
         // w is mean(x) projected onto the null space of the centered input and
-        // t = a / (1 + |w|^2). With w = h g for h = max(1, max |mean(x)|), this is
-        // t w = (a / h) / d g and t = (a / h) / d / h for d = 1 / h^2 + |g|^2, which
-        // does not overflow for large means.
+        // t = a / (1 + |w|^2). The projection runs on g = mean(x) / h for
+        // h = max(1, max |mean(x)|), so w = h g. With sigma = max(1, max |w|) and
+        // u = w / sigma, t w = (a / sigma) / d u and t = (a / sigma) / d / sigma for
+        // d = 1 / sigma^2 + |u|^2, where d >= 1 whenever sigma > 1.
         let mut g: Vec<f64> = (0..n).map(|j| x_origin[j] + x_mean[j]).collect();
         let h = g.iter().fold(1f64, |a, &b| a.max(b.abs()));
         for g_j in g.iter_mut() {
             *g_j /= h;
         }
+        let g_max_before = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
         // Project twice, since a large mean leaves a small remainder after one pass
         for _ in 0..2 {
             for v in &v_kept {
@@ -820,16 +825,49 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
                 }
             }
         }
-        let d = 1f64 / (h * h) + dot_f64_unrolled(&g, &g);
+        let mut g_max = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
+        // A remainder at the rounding level of the projection means mean(x) lies in the
+        // kept subspace: the centered coefficients are already the minimum-norm solution
+        if g_max <= 16f64 * m.max(n) as f64 * f64::EPSILON * g_max_before {
+            g.iter_mut().for_each(|g_j| *g_j = 0f64);
+            g_max = 0f64;
+        }
+        // max |w| = h g_max, compared without forming the product
+        let large = g_max > 1f64 / h;
+        let u: Vec<f64> = if large {
+            g.iter().map(|g_j| g_j / g_max).collect()
+        } else {
+            g.iter().map(|g_j| g_j * h).collect()
+        };
+        // 1 / sigma and d
+        let inv_sigma = if large { 1f64 / h / g_max } else { 1f64 };
+        let d = inv_sigma * inv_sigma + dot_f64_unrolled(&u, &u);
         for c in 0..k {
-            let scaled = coef[(0, c)] / h / d;
-            coef[(0, c)] = scaled / h;
+            let scaled = if large {
+                coef[(0, c)] / h / g_max / d
+            } else {
+                coef[(0, c)] / d
+            };
+            coef[(0, c)] = if large { scaled / h / g_max } else { scaled };
             for j in 0..n {
-                coef[(j + 1, c)] += scaled * g[j];
+                coef[(j + 1, c)] += scaled * u[j];
+            }
+        }
+    }
+    for (c, &e) in y_exp.iter().enumerate() {
+        if e != 0 {
+            for i in 0..=n {
+                coef[(i, c)] = lm_scale2(coef[(i, c)], e);
             }
         }
     }
     coef
+}
+
+/// `x * 2^e` for `|e| <= 1023` in two exact steps, so that no factor is subnormal or infinite
+fn lm_scale2(x: f64, e: i32) -> f64 {
+    let half = e / 2;
+    x * 2f64.powi(half) * 2f64.powi(e - half)
 }
 
 /// `(origin, mean, centered)` with `x = origin + mean + centered` for the entries of `x`.

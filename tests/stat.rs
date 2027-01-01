@@ -154,6 +154,24 @@ fn test_lm_underdetermined_min_norm() {
     assert!((coef[(1, 0)] - 1.0).abs() < 1e-15, "{:?}", coef);
     assert!((coef[(0, 0)] / 1e-200 - 1.0).abs() < 1e-14, "{:?}", coef);
 
+    // Mean entirely in the kept subspace with h^2 overflowing: the solution is (1, 0, 0)
+    let h = 2f64.powi(520);
+    let x = matrix(vec![0.0, 0.0, 2.0 * h, 0.0], 2, 2, Row);
+    let coef = lm(&x, &matrix(vec![1.0, 1.0], 2, 1, Col));
+    assert!((coef[(0, 0)] - 1.0).abs() < 1e-14, "{:?}", coef);
+    assert!(coef[(1, 0)].abs() < 1e-150, "{:?}", coef);
+    assert_eq!(coef[(2, 0)], 0.0, "{:?}", coef);
+
+    // Duplicated huge column: the mean lies in the row space, so no correction and no 0/0
+    let xs = [1e200, 2e200, 3e200];
+    let mut dup = xs.to_vec();
+    dup.extend(xs);
+    let coef = lm(&matrix(dup, 3, 2, Col), &matrix(vec![1.0, 2.0, 3.0], 3, 1, Col));
+    assert!(coef[(0, 0)].abs() < 1e-10, "{:?}", coef);
+    for i in 1..3 {
+        assert!((coef[(i, 0)] / 0.5e-200 - 1.0).abs() < 1e-12, "{:?}", coef);
+    }
+
     // Aliased constant column with a large offset: 1e8 x2 + a = 1 at minimum norm
     let xs = [0.5, 1.0, 2.0, 3.5];
     let mut cst = xs.to_vec();
@@ -197,6 +215,18 @@ fn test_lm_shifted_input() {
     let coef = lm(&x, &y);
     assert!(coef[(0, 0)].abs() < 1e293, "{:?}", coef);
     assert!((coef[(1, 0)] / 1e308 - 1.0).abs() < 1e-14, "{:?}", coef);
+
+    // The centered target -1.5e308 - 0.75e308 would overflow without scaling first
+    let h = 1.5e308;
+    let x2 = matrix(vec![-1.0, 1.0, 1.0, 1.0], 4, 1, Col);
+    let coef = lm(&x2, &matrix(vec![-h, h, h, h], 4, 1, Col));
+    assert!(coef[(0, 0)].abs() < 1e294, "{:?}", coef);
+    assert!((coef[(1, 0)] / h - 1.0).abs() < 1e-14, "{:?}", coef);
+
+    // Target near f64::MAX: the scaling exponent stays representable
+    let y = matrix(vec![f64::MAX, -f64::MAX, f64::MAX, -f64::MAX], 4, 1, Col);
+    let coef = lm(&x, &y);
+    assert!((coef[(1, 0)] / f64::MAX - 1.0).abs() < 1e-14, "{:?}", coef);
 }
 
 #[test]
