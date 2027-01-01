@@ -783,28 +783,67 @@ impl<const N: usize> PowOps for Jet<N> {
     type Float = f64;
 
     /// Integer power via binary exponentiation ($O(\log |n|)$ jet products).
-    /// Negative powers raise $1/a$ to $|n|$, so an overflowing $a^{|n|}$
-    /// underflows to zero instead of producing NaN derivatives.
+    /// For negative exponents, delaying the reciprocal near unit magnitude
+    /// avoids amplifying its rounding error. For small bases or extreme
+    /// intermediate coefficients, powering the reciprocal can reduce
+    /// underflow and overflow.
+    #[inline(always)]
     fn powi(&self, n: i32) -> Self {
-        if n == 0 {
-            return Self::constant(1.0);
-        }
-        let mut e = n.unsigned_abs();
-        let mut base = if n < 0 { 1.0 / *self } else { *self };
-        while e & 1 == 0 {
-            base = base * base;
-            e >>= 1;
-        }
-        let mut result = base;
-        e >>= 1;
-        while e != 0 {
-            base = base * base;
-            if e & 1 == 1 {
-                result = result * base;
+        match n {
+            0 => return Self::constant(1.),
+            1 => return *self,
+            2 => return *self * *self,
+            3 => return *self * *self * *self,
+            -1 => return 1. / *self,
+            -2 => {
+                let inv = 1. / *self;
+                return inv * inv;
             }
-            e >>= 1;
+            _ => {}
         }
-        result
+        let power = |mut base: Self| {
+            let mut e = n.unsigned_abs();
+            while e & 1 == 0 {
+                base = base * base;
+                e >>= 1;
+            }
+            let mut result = base;
+            e >>= 1;
+            while e != 0 {
+                base = base * base;
+                if e & 1 == 1 {
+                    result = result * base;
+                }
+                e >>= 1;
+            }
+            result
+        };
+        if n > 0 {
+            return power(*self);
+        }
+        if self.value.abs() <= 0.5 {
+            return power(1. / *self);
+        }
+        let result = power(*self);
+        if !result.value.is_normal() || result.deriv.iter().any(|v| !v.is_finite()) {
+            return power(1. / *self);
+        }
+        // A small positive power can lose a coefficient that becomes
+        // significant after inversion. Lower orders also contribute to
+        // every higher order, even where the input coefficient is zero.
+        if result.value.abs() < 0.5 {
+            if let Some(first) = self.deriv.iter().position(|&v| v != 0.) {
+                if result.deriv[first..].iter().any(|v| !v.is_normal()) {
+                    return power(1. / *self);
+                }
+            }
+        }
+        // The inverse recurrence itself can overflow before cancellation.
+        let inverse = 1. / result;
+        if inverse.deriv.iter().any(|v| !v.is_finite()) {
+            return power(1. / *self);
+        }
+        inverse
     }
 
     /// Float power: exp(f * ln(self))

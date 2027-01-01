@@ -1245,6 +1245,35 @@ fn test_powi_zero_base() {
 }
 
 #[test]
+fn negative_powers_delay_reciprocal_rounding() {
+    let a = 1. - 2f64.powi(-53);
+    let n = -1_048_576;
+    let y = Jet::<1>::var(a).powi(n);
+    let expected = (n as f64 * (a - 1.).ln_1p()).exp();
+    assert_rel(y.value(), expected, 1e-13);
+    assert_rel(y.dx(), n as f64 * expected / a, 1e-13);
+    let y = Jet::<1>::var(2f64.powi(512)).powi(-2);
+    assert_eq!(y.value(), f64::from_bits(1 << 50));
+    let tiny = Jet::<1>::new(2f64.powi(-500), [2f64.powi(-600)]).powi(-2);
+    assert_eq!(tiny.value(), 2f64.powi(1000));
+    assert_eq!(tiny.dx(), -2f64.powi(901));
+    let x = Jet::<2>::new(0.5, [2f64.powi(-400), 0.]);
+    let y = x.powi(-512);
+    assert_eq!(y.value(), 2f64.powi(512));
+    assert_eq!(y.dx(), -2f64.powi(122));
+    assert_eq!(y.taylor_coeff(2), 513. * 2f64.powi(-278));
+    let d = 2f64.powi(511);
+    let y = Jet::<2>::new(1., [d, 0.]).powi(-2);
+    assert_eq!(y.taylor_coeff(2), 3. * 2f64.powi(1022));
+    // The second coefficient of the positive power rounds to zero,
+    // even though the inverse power's coefficient is normal.
+    let x = Jet::<2>::new(0.75, [2f64.powi(-400), 0.]);
+    let y = x.powi(-1000);
+    let expected = 500500. * 2f64.powi(-800) * 0.75f64.powi(-1002);
+    assert_rel(y.taylor_coeff(2), expected, 2e-13);
+}
+
+#[test]
 fn test_powi_extreme_exponents() {
     // (1 + t)^n: coefficients 1, n, n(n-1)/2.
     let x = Jet::<2>::var(1.0);
