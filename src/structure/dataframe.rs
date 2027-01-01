@@ -2865,3 +2865,6 @@ impl WithParquet for DataFrame {
 
 mod keys;
 pub use self::keys::RankMethod;
+
+mod join;
+pub use self::join::{AsofDirection, AsofTolerance};
