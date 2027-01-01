@@ -241,6 +241,11 @@ where
     }
 
     /// Main function for optimization
+    ///
+    /// If the model returns `None` for a trial, gradient descent stops at
+    /// the last valid parameters. Levenberg-Marquardt increases damping
+    /// and retries from the same accepted parameters. After a rejected
+    /// undamped trial it starts with unit damping, capped by `lambda_max`.
     pub fn optimize(&mut self) -> Vec<f64> {
         // Receive initial data
         let (x_vec, y_vec) = (self.domain.clone(), self.observed.clone());
@@ -257,32 +262,20 @@ where
         let mut j = jacobian(safe_f, &p_init_vec);
         let mut y_hat: Matrix = safe_f(&p_init).to_f64_vec().into();
         let mut jtj = &j.t() * &j;
-        let mut valid_p = p.clone();
-        let mut err_stack = 0usize;
 
         match self.method {
             GradientDescent => {
                 let alpha = *self.hyperparams.get("lr").unwrap_or(&1e-3);
-                for i in 0..max_iter {
+                for _ in 0..max_iter {
                     let h = alpha * j.t() * (&y - &y_hat);
                     let p_cand = &p + &h;
                     match unsafe_f(p_cand.data.to_ad_vec()) {
                         Some(value) => {
                             p = p_cand;
-                            valid_p = p.clone();
-                            err_stack = 0;
                             j = jacobian(safe_f, &p.data);
                             y_hat = value.to_f64_vec().into();
                         }
-                        None => {
-                            if i < max_iter - 1 && err_stack < 3 {
-                                p = p_cand;
-                                err_stack += 1;
-                            } else {
-                                p = valid_p;
-                                break;
-                            }
-                        }
+                        None => break,
                     }
                 }
             }
@@ -318,40 +311,32 @@ where
                     let h: Matrix = b * j.t() * (&y - &y_hat);
 
                     let p_temp = &p + &h;
-                    match unsafe_f(p_temp.data.to_ad_vec()) {
-                        Some(value) => {
-                            let j_temp = jacobian(safe_f, &p.data);
-                            let y_hat_temp: Matrix = value.to_f64_vec().into();
-                            let chi2_temp = ((&y - &y_hat_temp).t() * (&y - &y_hat_temp))[(0, 0)];
-                            let rho = (chi2 - chi2_temp)
-                                / (h.t()
-                                    * (lambda * jtj.to_diag() * h.clone() + j.t() * (&y - &y_hat)))
-                                    [(0, 0)];
-                            if rho > 0f64 {
-                                p = p_temp;
-                                valid_p = p.clone();
-                                err_stack = 0;
-                                j = j_temp;
-                                jtj = &j.t() * &j;
-                                y_hat = y_hat_temp;
-                                chi2 = chi2_temp;
-                                lambda *=
-                                    max(vec![1f64 / 3f64, 1f64 - (2f64 * rho - 1f64).powi(3)]);
-                                nu = 2f64;
-                            } else {
-                                lambda *= nu;
-                                nu *= 2f64;
-                            }
+                    if let Some(value) = unsafe_f(p_temp.data.to_ad_vec()) {
+                        let y_hat_temp: Matrix = value.to_f64_vec().into();
+                        let chi2_temp = ((&y - &y_hat_temp).t() * (&y - &y_hat_temp))[(0, 0)];
+                        let rho = (chi2 - chi2_temp)
+                            / (h.t()
+                                * (lambda * jtj.to_diag() * h.clone() + j.t() * (&y - &y_hat)))
+                                [(0, 0)];
+                        if rho > 0f64 {
+                            p = p_temp;
+                            j = jacobian(safe_f, &p.data);
+                            jtj = &j.t() * &j;
+                            y_hat = y_hat_temp;
+                            chi2 = chi2_temp;
+                            lambda *= max(vec![1f64 / 3f64, 1f64 - (2f64 * rho - 1f64).powi(3)]);
+                            nu = 2f64;
+                            continue;
                         }
-                        None => {
-                            if i < max_iter - 1 && err_stack < 3 {
-                                p = p_temp;
-                                err_stack += 1;
-                            } else {
-                                p = valid_p;
-                                break;
-                            }
+                    }
+                    if lambda == 0. {
+                        if lambda_max <= 0. {
+                            break;
                         }
+                        lambda = lambda_max.min(1.);
+                    } else {
+                        lambda *= nu;
+                        nu *= 2.;
                     }
                 }
             }

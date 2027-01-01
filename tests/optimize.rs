@@ -3,6 +3,52 @@ use peroxide::{fuga::*, hstack};
 
 const P_TRUE: [f64; 3] = [1.0, 2.0, 3.0];
 
+#[test]
+fn lm_uses_the_accepted_point_for_the_next_jacobian() {
+    // Undamped steps for p² = 4: 1 -> 2.5 -> 2.05.
+    let mut opt = Optimizer::new(matrix(vec![0., 4.], 1, 2, Row), |_, p| {
+        Some(vec![p[0] * p[0]])
+    });
+    let p = opt
+        .set_init_param(vec![1.])
+        .set_max_iter(2)
+        .set_lambda_init(0.)
+        .optimize();
+    assert!((p[0] - 2.05).abs() < 1e-14);
+    assert!((opt.get_error() - (2.05f64.powi(2) - 4.)).abs() < 1e-14);
+}
+
+#[test]
+fn invalid_trials_never_replace_the_accepted_parameters() {
+    let mut opt = Optimizer::new(matrix(vec![0., 2.], 1, 2, Row), |_, p| {
+        (p[0].x() <= 1.1).then(|| vec![p[0]])
+    });
+    opt.set_init_param(vec![0.]).set_max_iter(2);
+    // h = 2/1.5 is invalid. With doubled damping h = 2/2 is valid.
+    let p = opt.set_lambda_init(0.5).optimize();
+    assert_eq!(p, [1.]);
+    assert_eq!(opt.get_error(), 1.);
+    assert_eq!(opt.set_lambda_init(0.).optimize(), [1.]);
+    let p = opt.set_method(GradientDescent).set_lr(1.).optimize();
+    assert_eq!(p, [0.]);
+    assert_eq!(opt.get_error(), 2.);
+}
+
+#[test]
+fn rejected_undamped_step_can_recover() {
+    // At p=1 the undamped trial p=5 overshoots p²=9. Unit damping gives p=3.
+    let mut opt = Optimizer::new(matrix(vec![0., 9.], 1, 2, Row), |_, p| {
+        Some(vec![p[0] * p[0]])
+    });
+    let p = opt
+        .set_init_param(vec![1.])
+        .set_lambda_init(0.)
+        .set_max_iter(2)
+        .optimize();
+    assert_eq!(p, [3.]);
+    assert_eq!(opt.get_error(), 0.);
+}
+
 // y = p[0] * t^2 + p[1] * t + p[2]
 #[allow(clippy::ptr_arg)]
 fn quadratic(x: &Vec<f64>, p: Vec<AD>) -> Option<Vec<AD>> {
