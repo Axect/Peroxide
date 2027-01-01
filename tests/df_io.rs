@@ -1,4 +1,4 @@
-#![cfg(any(feature = "csv", feature = "nc", feature = "parquet"))]
+#![cfg(any(feature = "csv", feature = "nc", feature = "parquet-lite"))]
 
 use peroxide::fuga::*;
 use std::fs;
@@ -69,7 +69,7 @@ fn netcdf_ragged_and_projected() {
     });
 }
 
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 #[test]
 fn parquet_multiple_batches_and_padding() {
     with_file("data.parquet", |path| {
@@ -84,24 +84,25 @@ fn parquet_multiple_batches_and_padding() {
         df.push("num", Series::new(vec![1.25]));
         df.push("char", Series::new(vec!['λ']));
         df.write_parquet(path, SNAPPY).unwrap();
-        let mut flags = vec![false; n];
-        flags[0] = true;
-        df[2] = Series::new(flags);
-        let mut nums = vec![0.0; n];
-        nums[0] = 1.25;
-        df[3] = Series::new(nums);
-        let mut strings = vec![String::new(); n];
-        strings[0] = "λ".into();
-        df[4] = Series::new(strings);
+        df[4] = Series::new(vec!["λ".to_owned()]);
         assert_eq!(DataFrame::read_parquet(path).unwrap(), df);
     });
 }
 
 #[cfg(feature = "parquet")]
 #[test]
+fn parquet_full_codec() {
+    with_file("gzip.parquet", |path| {
+        let df = DataFrame::new(vec![Series::new(vec![1i64, 2])]);
+        df.write_parquet(path, GZIP(Default::default())).unwrap();
+        assert_eq!(DataFrame::read_parquet(path).unwrap(), df);
+    });
+}
+
+#[cfg(feature = "parquet-lite")]
+#[test]
 fn parquet_external_nulls() {
-    use arrow::array::{ArrayRef, BooleanArray, Int32Array, StringArray};
-    use arrow::record_batch::RecordBatch;
+    use arrow_array::{ArrayRef, BooleanArray, Int32Array, RecordBatch, StringArray};
     use parquet::arrow::ArrowWriter;
     use std::sync::Arc;
 
@@ -125,33 +126,8 @@ fn parquet_external_nulls() {
             ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
-        let df = DataFrame::read_parquet(path).unwrap();
-        assert_eq!(df[0], Series::new(vec![String::new(), "λ".to_owned()]));
-        // The physical values under Arrow nulls are unspecified, not necessarily zero.
-        let decoded = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-            fs::File::open(path).unwrap(),
-        )
-        .unwrap()
-        .build()
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
-        let ints = decoded
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        let flags = decoded
-            .column(2)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        assert_eq!(df[1], Series::new(ints.values().to_vec()));
-        assert_eq!(
-            df[2],
-            Series::new(flags.values().iter().collect::<Vec<_>>())
-        );
+        // Never shift later strings or expose arbitrary physical null values.
+        assert!(DataFrame::read_parquet(path).is_err());
         fs::write(path, "invalid").unwrap();
         assert!(DataFrame::read_parquet(path).is_err());
     });

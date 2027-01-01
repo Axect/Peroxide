@@ -229,7 +229,7 @@ pub use simpler::{
 #[allow(unused_imports)]
 pub use crate::statistics::stat::Metric::*;
 
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 pub use simpler::SimpleParquet;
 
 #[cfg(feature = "plot")]

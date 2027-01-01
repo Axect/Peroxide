@@ -234,5 +234,5 @@ pub use crate::traits::matrix::{
     SolveKind::{LU, WAZ},
 };
 
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 pub use parquet::basic::Compression::*;
