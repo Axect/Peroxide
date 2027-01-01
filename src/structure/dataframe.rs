@@ -2862,3 +2862,6 @@ impl WithParquet for DataFrame {
         Ok(DataFrame { data, ics })
     }
 }
+
+mod keys;
+pub use self::keys::RankMethod;
