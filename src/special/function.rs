@@ -159,10 +159,21 @@ pub fn beta(a: f64, b: f64) -> f64 {
         a > 0. && b > 0.,
         "Bad args in beta: z and w must be positive"
     );
-    if a == 1. || b == 1. {
-        return 1. / (a * b);
+    let (x, y) = if a < b { (a, b) } else { (b, a) };
+    // B(1,y) = 1/y and B(k+1,y) = B(k,y) k/(y+k).
+    // For short integer products all intermediate factors are <= 1.
+    if x <= 16. && x.fract() == 0. {
+        let mut value = y.recip();
+        for k in 1..x as usize {
+            let k = k as f64;
+            value *= k / (y + k);
+        }
+        return value;
     }
-    log_beta(a, b).exp()
+    if y == 1. {
+        return x.recip();
+    }
+    log_beta(x, y).exp()
 }
 
 // Remainder of Stirling's log-gamma formula, through x^-11 for x >= 8.
