@@ -1183,7 +1183,7 @@ impl BSpline {
     /// # Caution
     /// - K = C + degree + 1 (C = K - degree - 1)
     pub fn open(degree: usize, knots: Vec<f64>, control_points: Vec<Vec<f64>>) -> Result<Self> {
-        if knots.len() != control_points.len() + degree + 1 {
+        if knots.len().checked_sub(control_points.len() + 1) != Some(degree) {
             bail!("The number of knots ({}) should be equal to the number of control points ({}) + degree ({}) + 1", knots.len(), control_points.len(), degree);
         }
 
@@ -1204,24 +1204,14 @@ impl BSpline {
     /// # Caution
     /// - K + 2 * degree = C + degree + 1 (C = K + degree - 1)
     pub fn clamped(degree: usize, knots: Vec<f64>, control_points: Vec<Vec<f64>>) -> Result<Self> {
-        let mut knots = knots.clone();
-
-        if knots.len() != control_points.len() + 1 - degree {
+        if knots.is_empty() || (control_points.len() + 1).checked_sub(degree) != Some(knots.len()) {
             bail!("For clamped, the number of knots ({}) should be equal to the number of control points ({}) + 1 - degree ({})", knots.len(), control_points.len(), degree);
         }
-        for _ in 0..degree {
-            knots.insert(0, knots[0]);
-            knots.push(knots[knots.len() - 1]);
-        }
-        if knots.len() != control_points.len() + degree + 1 {
-            bail!("The number of knots ({}) should be equal to the number of control points ({}) + degree ({}) + 1", knots.len(), control_points.len(), degree);
-        }
-
-        Ok(Self {
-            degree,
-            knots,
-            control_points,
-        })
+        let mut padded = Vec::with_capacity(knots.len() + 2 * degree);
+        padded.resize(degree, knots[0]);
+        padded.extend_from_slice(&knots);
+        padded.resize(knots.len() + 2 * degree, knots[knots.len() - 1]);
+        Self::open(degree, padded, control_points)
     }
 
     /// Obtain basis function via Cox-de Boor algorithm
@@ -1231,7 +1221,7 @@ impl BSpline {
     #[allow(non_snake_case)]
     pub fn cox_de_boor(&self, t: f64, i: usize) -> f64 {
         let p = self.degree;
-        let mut B = vec![vec![0f64; p + 1]; p + 1];
+        let mut B = vec![0f64; p + 1];
         let end_span = self.end_span(t);
 
         // Initialize 0th degree basis functions
@@ -1241,30 +1231,36 @@ impl BSpline {
             } else {
                 self.knots[i + j] <= t && t < self.knots[i + j + 1]
             };
-            B_j[0] = if active { 1f64 } else { 0f64 };
+            *B_j = if active { 1f64 } else { 0f64 };
         }
 
         // Compute the basis functions for higher degree
         for k in 1..=p {
             for j in 0..=(p - k) {
-                let a = if self.knots[i + j + k] == self.knots[i + j] {
-                    0f64
-                } else {
-                    (t - self.knots[i + j]) / (self.knots[i + j + k] - self.knots[i + j])
-                };
-
-                let b = if self.knots[i + j + k + 1] == self.knots[i + j + 1] {
-                    0f64
-                } else {
-                    (self.knots[i + j + k + 1] - t)
-                        / (self.knots[i + j + k + 1] - self.knots[i + j + 1])
-                };
-
-                B[j][k] = a * B[j][k - 1] + b * B[j + 1][k - 1];
+                // Ascending j leaves the next entry at the previous degree.
+                B[j] = self.combine_basis(t, i + j, k, B[j], B[j + 1]);
             }
         }
 
-        B[0][p]
+        B[0]
+    }
+
+    #[inline]
+    fn combine_basis(&self, t: f64, i: usize, d: usize, left: f64, right: f64) -> f64 {
+        let u = &self.knots;
+        // A zero basis has zero contribution even when its knot ratio
+        // overflows (e.g. a distant interval of subnormal width).
+        let a = if u[i + d] == u[i] || (left == 0. && t.is_finite()) {
+            0.
+        } else {
+            (t - u[i]) / (u[i + d] - u[i])
+        };
+        let b = if u[i + d + 1] == u[i + 1] || (right == 0. && t.is_finite()) {
+            0.
+        } else {
+            (u[i + d + 1] - t) / (u[i + d + 1] - u[i + 1])
+        };
+        a * left + b * right
     }
 
     /// At `t = t_n` (`n` = number of control points), returns the closed end span: the
@@ -1360,6 +1356,8 @@ impl BSpline {
         let c = self.control_points.len();
         c > 0
             && self.knots.len() == c + self.degree + 1
+            && self.knots[0].is_finite()
+            && self.knots[self.knots.len() - 1].is_finite()
             && self.knots.windows(2).all(|w| w[0] <= w[1])
             && self
                 .control_points
@@ -1380,8 +1378,8 @@ impl BSpline {
         (x, y)
     }
 
-    /// Same values as `eval_all_bases`, computing only the `degree + 1` bases that are
-    /// nonzero on the active span with one shared Cox-de Boor table.
+    /// Compute only the `degree + 1` potentially active bases with a shared
+    /// Cox-de Boor table. Inactive spans need no knot-ratio arithmetic.
     /// Requires `supports_local_eval`; `N` holds at least `degree + 1` entries.
     #[allow(non_snake_case)]
     fn eval_local(&self, t: f64, N: &mut [f64]) -> (f64, f64) {
@@ -1414,18 +1412,8 @@ impl BSpline {
             let m_hi = s.min(k - 2 - d);
             for m in s.saturating_sub(d)..=m_hi {
                 let r = m + p - s;
-                let a = if knots[m + d] == knots[m] {
-                    0f64
-                } else {
-                    (t - knots[m]) / (knots[m + d] - knots[m])
-                };
-                let b = if knots[m + d + 1] == knots[m + 1] {
-                    0f64
-                } else {
-                    (knots[m + d + 1] - t) / (knots[m + d + 1] - knots[m + 1])
-                };
                 let right = if m < s { N[r + 1] } else { 0f64 };
-                N[r] = a * N[r] + b * right;
+                N[r] = self.combine_basis(t, m, d, N[r], right);
             }
         }
 

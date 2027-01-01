@@ -339,6 +339,18 @@ fn assert_bspline_parity(s: &BSpline) {
 }
 
 #[test]
+fn inactive_tiny_knot_interval_has_zero_contribution() {
+    let cp = (0..4).map(|i| vec![i as f64, 1.]).collect();
+    let s = BSpline::open(1, vec![0., 1e-310, 1., 2., 3., 4.], cp).unwrap();
+    assert_eq!(s.cox_de_boor(2.5, 0), 0.);
+    assert_eq!(s.eval(2.5), (2.5, 1.));
+    assert_eq!(s.eval_vec(&[2.5]), [(2.5, 1.)]);
+    assert!(BSpline::clamped(3, vec![], vec![vec![0., 0.]; 2]).is_err());
+    assert!(BSpline::clamped(usize::MAX, vec![1.], vec![]).is_err());
+    assert!(BSpline::open(usize::MAX, vec![1.], vec![]).is_err());
+}
+
+#[test]
 fn bspline_local_eval_matches_all_bases() {
     let cp = |n: usize| -> Vec<Vec<f64>> {
         (0..n)
