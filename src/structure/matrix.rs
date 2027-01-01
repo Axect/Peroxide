@@ -1959,26 +1959,30 @@ impl ParallelNormed for Matrix {
         match kind {
             Norm::F => crate::structure::vector::euclidean_norm(&self.data),
             Norm::Lpq(p, q) => {
-                let s = (0..self.col)
-                    .into_par_iter()
-                    .map(|j| {
-                        // Same per-column summation order as indexing `self[(i, j)]`.
-                        let s_row = match self.shape {
-                            Col => self.data[j * self.row..(j + 1) * self.row]
-                                .iter()
-                                .map(|x| x.abs().powf(p))
-                                .sum::<f64>(),
-                            Row => self
-                                .data
-                                .iter()
-                                .skip(j)
-                                .step_by(self.col)
-                                .map(|x| x.abs().powf(p))
-                                .sum::<f64>(),
-                        };
-                        s_row.powf(q / p)
-                    })
-                    .sum::<f64>();
+                let column_term = |j| {
+                    // Same per-column summation order as indexing `self[(i, j)]`.
+                    let s_row = match self.shape {
+                        Col => self.data[j * self.row..(j + 1) * self.row]
+                            .iter()
+                            .map(|x| x.abs().powf(p))
+                            .sum::<f64>(),
+                        Row => self
+                            .data
+                            .iter()
+                            .skip(j)
+                            .step_by(self.col)
+                            .map(|x| x.abs().powf(p))
+                            .sum::<f64>(),
+                    };
+                    s_row.powf(q / p)
+                };
+                // Zero or one column cannot split. Multiple columns keep Rayon's
+                // reduction tree even in a one-worker pool.
+                let s = if self.col <= 1 {
+                    (0..self.col).map(column_term).sum::<f64>()
+                } else {
+                    (0..self.col).into_par_iter().map(column_term).sum::<f64>()
+                };
                 s.powf(1f64 / q)
             }
             Norm::L1 | Norm::LInf | Norm::L2 => self.norm(kind),
