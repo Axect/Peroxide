@@ -2862,3 +2862,5 @@ impl WithParquet for DataFrame {
         Ok(DataFrame { data, ics })
     }
 }
+
+mod window;
