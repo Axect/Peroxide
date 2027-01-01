@@ -53,6 +53,39 @@ fn small_time_dependent_derivatives_still_update_both_stages() -> Result<()> {
 }
 
 #[test]
+fn reused_stages_match_fresh_steps_on_coupled_systems() -> Result<()> {
+    struct Rotation;
+    impl ODEProblem for Rotation {
+        fn rhs(&self, _: f64, y: &[f64], d: &mut [f64]) -> Result<()> {
+            for (p, q) in y.chunks_exact(2).zip(d.chunks_exact_mut(2)) {
+                q[0] = p[1];
+                q[1] = -p[0];
+            }
+            Ok(())
+        }
+    }
+    for solver in [ImplicitSolver::FixedPoint, ImplicitSolver::Broyden] {
+        let gl = GL4::new(solver, 1e-13, 100);
+        let mut step = gl.stepper(&Rotation);
+        for size in [2, 0, 1, 1, 3] {
+            let mut y = [1., 0.].repeat(size);
+            for j in 0..8 {
+                let t = j as f64 / 8.;
+                let mut expected = y.clone();
+                gl.step(&Rotation, t, &mut expected, 0.125)?;
+                assert_eq!(step(t, &mut y, 0.125)?, (0.125, 0.125));
+                assert_eq!(expected, y);
+            }
+            for pair in y.chunks_exact(2) {
+                assert!((pair[0] - 1f64.cos()).abs() < 4e-7);
+                assert!((pair[1] + 1f64.sin()).abs() < 4e-7);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn nan_is_not_convergence() {
     struct Invalid;
     impl ODEProblem for Invalid {

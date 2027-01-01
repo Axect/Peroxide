@@ -86,8 +86,7 @@
 //! }
 //! ```
 
-use crate::fuga::ConvToMat;
-use crate::traits::math::{Norm, Normed, Vector};
+use crate::structure::matrix::{gemv, gevm, Matrix};
 use crate::util::non_macro::eye;
 use anyhow::{bail, Result};
 
@@ -1436,200 +1435,170 @@ impl GL4 {
 }
 
 impl ODEIntegrator for GL4 {
-    #[allow(non_snake_case)]
-    #[inline]
     fn step<P: ODEProblem>(&self, problem: &P, t: f64, y: &mut [f64], dt: f64) -> Result<f64> {
-        let n = y.len();
-        if !(self.tol.is_finite() && self.tol > 0.) || self.max_step_iter == 0 {
+        GlBuffer::default().advance(self, problem, t, y, dt)
+    }
+
+    fn stepper<'a, P: ODEProblem + 'a>(
+        &'a self,
+        problem: &'a P,
+    ) -> impl FnMut(f64, &mut [f64], f64) -> Result<(f64, f64)> + 'a {
+        let mut work = GlBuffer::default();
+        move |t, y, dt| {
+            work.advance(self, problem, t, y, dt)?;
+            Ok((dt, dt))
+        }
+    }
+}
+
+#[derive(Default)]
+struct GlBuffer {
+    data: Vec<f64>,
+    inverse: Option<Matrix>,
+}
+
+impl GlBuffer {
+    fn advance<P: ODEProblem>(
+        &mut self,
+        method: &GL4,
+        problem: &P,
+        t: f64,
+        y: &mut [f64],
+        dt: f64,
+    ) -> Result<f64> {
+        if !(method.tol.is_finite() && method.tol > 0.) || method.max_step_iter == 0 {
             bail!("GL4 requires a positive finite tolerance and iteration budget");
         }
-        let mut k1 = vec![0.0; n];
-        let mut k2 = vec![0.0; n];
+        let n = y.len();
+        let m = 2 * n;
+        let blocks = match method.solver {
+            ImplicitSolver::FixedPoint => 3,
+            ImplicitSolver::Broyden => 7,
+        };
+        self.data
+            .resize(m.checked_mul(blocks).expect("GL4 workspace too large"), 0.);
+        let (stages, work) = self.data.split_at_mut(m);
+        let (points, work) = work.split_at_mut(m);
+        let (k1, k2) = stages.split_at_mut(n);
+        k1.fill(0.);
+        problem.rhs(t, y, k1)?;
+        k2.copy_from_slice(k1);
 
-        // Initial guess for k1, k2.
-        problem.rhs(t, y, &mut k1)?;
-        k2.copy_from_slice(&k1);
-
-        match self.solver {
+        // Both solvers evaluate the same two stage points. Fixed point
+        // iterates from the previous slopes; Broyden requests fresh output.
+        let mut evaluate = |u: &[f64], out: &mut [f64]| -> Result<()> {
+            let (k1, k2) = u.split_at(n);
+            let (y1, y2) = points.split_at_mut(n);
+            for i in 0..n {
+                y1[i] = y[i] + dt * (A11 * k1[i] + A12 * k2[i]);
+                y2[i] = y[i] + dt * (A21 * k1[i] + A22 * k2[i]);
+            }
+            let (f1, f2) = out.split_at_mut(n);
+            problem.rhs(t + C1 * dt, y1, f1)?;
+            problem.rhs(t + C2 * dt, y2, f2)
+        };
+        match method.solver {
             ImplicitSolver::FixedPoint => {
-                // Fixed-point iteration
-                let mut y1 = vec![0.0; n];
-                let mut y2 = vec![0.0; n];
-
-                // The last evaluation checks the residual of the final update.
-                for iteration in 0..=self.max_step_iter {
-                    let k1_old = k1.clone();
-                    let k2_old = k2.clone();
-
-                    for i in 0..n {
-                        y1[i] = y[i] + dt * (A11 * k1[i] + A12 * k2[i]);
-                        y2[i] = y[i] + dt * (A21 * k1[i] + A22 * k2[i]);
-                    }
-
-                    // Compute new k1 and k2
-                    problem.rhs(t + C1 * dt, &y1, &mut k1)?;
-                    problem.rhs(t + C2 * dt, &y2, &mut k2)?;
-
-                    // The difference is the residual of the previous iterate.
-                    // Accept that iterate, not an unchecked update.
+                let mut current = stages;
+                let mut next = work;
+                for iteration in 0..=method.max_step_iter {
+                    next.copy_from_slice(current);
+                    evaluate(current, next)?;
                     if iteration > 0
-                        && (0..n).all(|i| {
-                            (k1[i] - k1_old[i]).abs() < self.tol
-                                && (k2[i] - k2_old[i]).abs() < self.tol
-                        })
+                        && next
+                            .iter()
+                            .zip(current.iter())
+                            .all(|(a, b)| (a - b).abs() < method.tol)
                     {
-                        k1 = k1_old;
-                        k2 = k2_old;
-                        break;
+                        // The residual certifies current, not the unchecked update.
+                        return Ok(finish_gl4(y, current, dt));
                     }
-                    if iteration == self.max_step_iter {
-                        bail!(ODEError::ReachedMaxStepIter);
-                    }
+                    std::mem::swap(&mut current, &mut next);
                 }
+                bail!(ODEError::ReachedMaxStepIter)
             }
             ImplicitSolver::Broyden => {
-                let m = 2 * n;
-                let mut U = vec![0.0; m];
-                U[..n].copy_from_slice(&k1);
-                U[n..].copy_from_slice(&k2);
-
-                // F_vec = F(U)
-                let mut F_vec = vec![0.0; m];
-                compute_F(problem, t, y, dt, &U, &mut F_vec)?;
-
-                // Initialize inverse Jacobian matrix
-                let mut J_inv = eye(m);
-
-                // Repeat Broyden's method
-                for iteration in 0..self.max_step_iter {
-                    // delta = - J_inv * F_vec
-                    let mut delta = (&J_inv * &F_vec).mul_scalar(-1.0);
-
-                    // U <- U + delta
-                    U.iter_mut().zip(delta.iter()).for_each(|(u, d)| *u += *d);
-
-                    let mut F_new = vec![0.0; m];
-                    compute_F(problem, t, y, dt, &U, &mut F_new)?;
-
-                    if F_new.iter().all(|v| v.abs() < self.tol) {
+                let mut residual = |u: &[f64], f: &mut [f64]| -> Result<()> {
+                    f.fill(0.);
+                    evaluate(u, f)?;
+                    for (v, &k) in f.iter_mut().zip(u) {
+                        *v = k - *v;
+                    }
+                    Ok(())
+                };
+                let (mut f, work) = work.split_at_mut(m);
+                let (mut next, work) = work.split_at_mut(m);
+                let (delta, work) = work.split_at_mut(m);
+                let (product, row) = work.split_at_mut(m);
+                residual(stages, f)?;
+                // Reuse storage, never the numerical Jacobian across steps.
+                let inv = match &mut self.inverse {
+                    Some(inv) if inv.row == m => {
+                        inv.data.fill(0.);
+                        for i in 0..m {
+                            inv[(i, i)] = 1.;
+                        }
+                        inv
+                    }
+                    slot => slot.insert(eye(m)),
+                };
+                for iteration in 0..method.max_step_iter {
+                    if m != 0 {
+                        gemv(-1., inv, f, 0., delta);
+                    }
+                    for (k, &d) in stages.iter_mut().zip(delta.iter()) {
+                        *k += d;
+                    }
+                    residual(stages, next)?;
+                    if next.iter().all(|v| v.abs() < method.tol) {
+                        return Ok(finish_gl4(y, stages, dt));
+                    }
+                    if iteration + 1 == method.max_step_iter {
                         break;
                     }
-                    if iteration + 1 == self.max_step_iter {
-                        bail!(ODEError::ReachedMaxStepIter);
+
+                    // Reuse the old residual for the secant difference.
+                    for (old, &new) in f.iter_mut().zip(next.iter()) {
+                        *old = new - *old;
                     }
-
-                    // Residual: delta_F = F_new - F_vec
-                    let delta_F = F_new.sub_vec(&F_vec);
-
-                    // J_inv * delta_F
-                    let J_inv_delta_F = &J_inv * &delta_F;
-
-                    // Normalize both sides of the rank-one update. The two
-                    // scale factors cancel, so small residuals alone cannot
-                    // trigger a spurious denominator breakdown.
-                    let sx = delta.norm(Norm::LInf);
-                    let sy = J_inv_delta_F.norm(Norm::LInf);
+                    gemv(1., inv, f, 0., product);
+                    let max_abs = |v: &[f64]| v.iter().fold(0f64, |a, x| a.max(x.abs()));
+                    let sx = max_abs(delta);
+                    let sy = max_abs(product);
                     if sx == 0. || sy == 0. || !sx.is_finite() || !sy.is_finite() {
                         bail!("GL4 Broyden update broke down before convergence");
                     }
-                    let mut correction = delta.sub_vec(&J_inv_delta_F);
+                    // Scale both sides before taking the inner product.
                     let mut denom = 0.;
                     for i in 0..m {
+                        let correction = (delta[i] - product[i]) / sy;
                         delta[i] /= sx;
-                        correction[i] /= sy;
-                        denom += delta[i] * (J_inv_delta_F[i] / sy);
+                        denom += delta[i] * (product[i] / sy);
+                        product[i] = correction;
                     }
                     if !denom.is_finite() || denom.abs() <= f64::EPSILON * m as f64 {
                         bail!("GL4 Broyden update broke down before convergence");
                     }
-                    let delta_minus_J_inv_delta_F = correction.to_col();
-                    let delta_T_J_inv = &delta.to_row() * &J_inv;
-                    let update = (delta_minus_J_inv_delta_F * delta_T_J_inv) / denom;
-                    J_inv = J_inv + update;
-                    F_vec = F_new;
+                    gevm(1., delta, inv, 0., row);
+                    // eye creates row-major storage. Apply the rank-one
+                    // correction directly, without a second dense matrix.
+                    for (dst, &v) in inv.data.chunks_exact_mut(m).zip(product.iter()) {
+                        for (a, &b) in dst.iter_mut().zip(row.iter()) {
+                            *a += v * b / denom;
+                        }
+                    }
+                    std::mem::swap(&mut f, &mut next);
                 }
-
-                k1.copy_from_slice(&U[..n]);
-                k2.copy_from_slice(&U[n..]);
+                bail!(ODEError::ReachedMaxStepIter)
             }
         }
-
-        for i in 0..n {
-            y[i] += dt * (B1 * k1[i] + B2 * k2[i]);
-        }
-
-        Ok(dt)
     }
 }
 
-/// Helper function to compute the function F(U) for the implicit solver.
-/// y1 = y + dt*(c*k1 + d*k2 - sqrt3/2*(k2-k1))
-/// y2 = y + dt*(c*k1 + d*k2 + sqrt3/2*(k2-k1))
-//#[allow(non_snake_case)]
-//fn compute_F<P: ODEProblem>(
-//    problem: &P,
-//    t: f64,
-//    y: &[f64],
-//    dt: f64,
-//    c: f64,
-//    d: f64,
-//    sqrt3: f64,
-//    U: &[f64],
-//    F: &mut [f64],
-//) -> Result<()> {
-//    let n = y.len();
-//    let mut y1 = vec![0.0; n];
-//    let mut y2 = vec![0.0; n];
-//
-//    for i in 0..n {
-//        let k1 = U[i];
-//        let k2 = U[n + i];
-//        y1[i] = y[i] + dt * (c * k1 + d * k2 - sqrt3 * (k2 - k1) / 2.0);
-//        y2[i] = y[i] + dt * (c * k1 + d * k2 + sqrt3 * (k2 - k1) / 2.0);
-//    }
-//
-//    let mut f1 = vec![0.0; n];
-//    let mut f2 = vec![0.0; n];
-//    problem.rhs(t + c * dt, &y1, &mut f1)?;
-//    problem.rhs(t + d * dt, &y2, &mut f2)?;
-//
-//    // F = [ k1 - f1, k2 - f2 ]
-//    for i in 0..n {
-//        F[i] = U[i] - f1[i];
-//        F[n + i] = U[n + i] - f2[i];
-//    }
-//    Ok(())
-//}
-/// Helper function to compute the residual F(U) = U - f(y + dt*A*U)
-#[allow(non_snake_case)]
-fn compute_F<P: ODEProblem>(
-    problem: &P,
-    t: f64,
-    y: &[f64],
-    dt: f64,
-    U: &[f64], // U is a concatenated vector [k1, k2]
-    F: &mut [f64],
-) -> Result<()> {
-    let n = y.len();
-    let (k1_slice, k2_slice) = U.split_at(n);
-
-    let mut y1 = vec![0.0; n];
-    let mut y2 = vec![0.0; n];
-
-    for i in 0..n {
-        y1[i] = y[i] + dt * (A11 * k1_slice[i] + A12 * k2_slice[i]);
-        y2[i] = y[i] + dt * (A21 * k1_slice[i] + A22 * k2_slice[i]);
+fn finish_gl4(y: &mut [f64], stages: &[f64], dt: f64) -> f64 {
+    let (k1, k2) = stages.split_at(y.len());
+    for i in 0..y.len() {
+        y[i] += dt * (B1 * k1[i] + B2 * k2[i]);
     }
-
-    // F is an output parameter, its parts f1 and f2 are stored temporarily
-    let (f1, f2) = F.split_at_mut(n);
-    problem.rhs(t + C1 * dt, &y1, f1)?;
-    problem.rhs(t + C2 * dt, &y2, f2)?;
-
-    // Compute final residual F = [k1 - f1, k2 - f2]
-    for i in 0..n {
-        f1[i] = k1_slice[i] - f1[i];
-        f2[i] = k2_slice[i] - f2[i];
-    }
-    Ok(())
+    dt
 }
