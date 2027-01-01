@@ -25,6 +25,22 @@ fn sparse_pivot_preserves_order_types_and_null_keys() -> anyhow::Result<()> {
 }
 
 #[test]
+fn string_labels_keep_raw_headers_and_repeated_values_share_a_bucket() -> anyhow::Result<()> {
+    let df = frame(
+        vec!["key", "x"],
+        vec![
+            Series::new(vec!["é".to_owned(), "".to_owned(), "é".to_owned()]),
+            Series::new(vec![2i32, 7, 3]),
+        ],
+    );
+    let wide = df.pivot_table(&[], "key", "x", Sum)?;
+    assert_eq!(wide.column_names(), ["é", ""]);
+    assert_eq!(wide["é"], Series::new(vec![5i32]));
+    assert_eq!(wide[""], Series::new(vec![7i32]));
+    Ok(())
+}
+
+#[test]
 fn duplicates_nulls_and_reductions() -> anyhow::Result<()> {
     let df = frame(
         vec!["id", "key", "v"],

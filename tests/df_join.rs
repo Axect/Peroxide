@@ -87,6 +87,60 @@ fn float_equality_and_empty_products() -> anyhow::Result<()> {
 }
 
 #[test]
+fn owned_string_composite_keys_keep_duplicate_and_unmatched_order() -> anyhow::Result<()> {
+    let a = DataFrame::new(vec![
+        Series::from_options(vec![
+            Some("é".to_owned()),
+            Some("é".into()),
+            Some("é".into()),
+            None,
+            Some("".into()),
+        ]),
+        Series::new(vec![u64::MAX, u64::MAX, u64::MAX - 1, u64::MAX, 0]),
+        Series::new(vec![-0.0f32, 0., -0., f32::NAN, f32::NAN]),
+        Series::new(vec![10, 11, 12, 13, 14]),
+    ]);
+    let b = DataFrame::new(vec![
+        Series::from_options(vec![
+            Some("é".to_owned()),
+            Some("é".into()),
+            None,
+            Some("".into()),
+            Some("z".into()),
+        ]),
+        Series::new(vec![u64::MAX, u64::MAX, u64::MAX, 0, 0]),
+        Series::new(vec![0.0f32, -0., -f32::NAN, -f32::NAN, 1.]),
+        Series::new(vec![20, 21, 22, 23, 24]),
+    ]);
+    let on = &["0", "1", "2"];
+    let semi = a.semi_join(&b, on)?;
+    assert_eq!(semi[3].to_options::<i32>(), [Some(10), Some(11), Some(14)]);
+    assert_eq!(
+        a.anti_join(&b, on)?[3].to_options::<i32>(),
+        [Some(12), Some(13)]
+    );
+
+    let full = a.full_join(&b, on)?;
+    assert_eq!(
+        full[3].to_options::<i32>(),
+        [
+            Some(10), Some(10), Some(11), Some(11), Some(12), Some(13), Some(14), None, None
+        ]
+    );
+    assert_eq!(
+        full["3_right"].to_options::<i32>(),
+        [
+            Some(20), Some(21), Some(20), Some(21), None, None, Some(23), Some(22), Some(24)
+        ]
+    );
+    assert_eq!(full[0].to_options::<String>()[7..], [None, Some("z".into())]);
+    let z: &[f32] = full[2].as_slice();
+    assert_eq!(z[0].to_bits(), (-0.0f32).to_bits());
+    assert_eq!(z[2].to_bits(), 0.0f32.to_bits());
+    Ok(())
+}
+
+#[test]
 fn invalid_inputs() -> anyhow::Result<()> {
     let a = DataFrame::new(vec![Series::new(vec![1]), Series::new(vec![true])]);
     let b = a.clone().with_column("1_right", Series::new(vec![false]))?;

@@ -1,4 +1,4 @@
-use super::keys::{key_columns, row_key};
+use super::keys::{cell, key_columns, row_key, Key};
 use super::{gather, DType, DType::*, DTypeArray, DataFrame, Series, TypedVector};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{hash_map::Entry, HashMap, HashSet};
@@ -144,15 +144,19 @@ impl DataFrame {
         let mut label_ids = HashMap::new();
         let mut buckets = Vec::new();
         for row in 0..values.len() {
-            ensure!(!labels.is_null(row), "Null pivot label at row {}", row);
+            let label = cell(labels, row);
+            ensure!(label != Key::Null, "Null pivot label at row {}", row);
             let dst = *groups.entry(row_key(ids, row)).or_insert_with(|| {
                 first.push(row);
                 first.len() - 1
             });
-            let col = match label_ids.entry(row_key(&[labels], row)) {
+            let col = match label_ids.entry(label) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
-                    headers.push(labels.at(row).to_string());
+                    headers.push(match label {
+                        Key::Str(s) => s.to_owned(),
+                        _ => labels.at(row).to_string(),
+                    });
                     buckets.push(Vec::new());
                     *entry.insert(buckets.len() - 1)
                 }

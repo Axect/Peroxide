@@ -124,6 +124,48 @@ fn exact_extrema_and_compensated_reductions() -> anyhow::Result<()> {
 }
 
 #[test]
+fn string_keys_keep_nulls_separate_from_empty_and_representatives_in_order() -> anyhow::Result<()> {
+    let mut df = DataFrame::new(vec![]);
+    df.push(
+        "s",
+        Series::from_options(vec![
+            None,
+            Some("".to_owned()),
+            Some("é".into()),
+            Some("é".into()),
+            None,
+            Some("".into()),
+        ]),
+    );
+    df.push(
+        "k",
+        Series::new(vec![
+            u64::MAX,
+            u64::MAX - 1,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+        ]),
+    );
+    df.push("i", Series::new(vec![0, 1, 2, 3, 4, 5]));
+    let grouped = df.group_by(&["s", "k"])?;
+    let out = grouped.agg(&[Agg::NUnique("s"), Agg::Last("i")])?;
+    assert_eq!(
+        out["s"].to_options::<String>(),
+        [None, Some("".into()), Some("é".into()), Some("".into())]
+    );
+    assert_eq!(
+        out["k"],
+        Series::new(vec![u64::MAX, u64::MAX - 1, u64::MAX, u64::MAX])
+    );
+    assert_eq!(out["s_nunique"], Series::new(vec![1usize; 4]));
+    assert_eq!(out["i_last"], Series::new(vec![4, 1, 3, 5]));
+    assert_eq!(df.distinct(&["s", "k"])?["i"], Series::new(vec![0, 1, 2, 5]));
+    Ok(())
+}
+
+#[test]
 fn empty_schema_and_invalid_requests() -> anyhow::Result<()> {
     let mut df = DataFrame::new(vec![]);
     df.push("x_mean", Series::new(Vec::<bool>::new()));

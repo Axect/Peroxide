@@ -1,4 +1,4 @@
-use super::{DTypeArray, DTypeValue, DataFrame, Scalar, Series, TypedVector};
+use super::{DTypeArray, DataFrame, Series, TypedVector};
 use anyhow::{ensure, Context, Result};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 // Borrow strings in comparisons and single-column hash tables. Dtype is part
 // of the key: in particular, never route large integer keys through f64.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Key<'a> {
+pub(super) enum Key<'a> {
     Usize(usize),
     U8(u8),
     U16(u16),
@@ -43,7 +43,7 @@ fn float_key(x: f64) -> u64 {
 
 macro_rules! key_impl {
     ($($tag:ident => $variant:ident),*) => {
-        fn cell(s: &Series, i: usize) -> Key<'_> {
+        pub(super) fn cell(s: &Series, i: usize) -> Key<'_> {
             if s.is_null(i) { return Key::Null; }
             match &s.values {
                 $(DTypeArray::$tag(v) => Key::$variant(v[i]),)*
@@ -52,57 +52,40 @@ macro_rules! key_impl {
                 DTypeArray::Str(v) => Key::Str(&v[i]),
             }
         }
-        fn scalar_key(s: &Scalar) -> Key<'_> {
-            match &s.value {
-                $(DTypeValue::$tag(v) => Key::$variant(*v),)*
-                DTypeValue::F32(v) => Key::F32(float_key(*v as f64)),
-                DTypeValue::F64(v) => Key::F64(float_key(*v)),
-                DTypeValue::Str(v) => Key::Str(v),
-            }
-        }
     };
 }
 key_impl!(USIZE => Usize, U8 => U8, U16 => U16, U32 => U32, U64 => U64,
     ISIZE => Isize, I8 => I8, I16 => I16, I32 => I32, I64 => I64, Bool => Bool, Char => Char);
 
-pub(super) fn compare(a: &Scalar, b: &Scalar) -> Ordering {
-    scalar_key(a).cmp(&scalar_key(b))
+/// A row in validated key columns. Column and row addresses are not part of
+/// identity: joins compare rows from different frames by their cell values.
+pub(super) struct RowKey<'a> {
+    columns: &'a [&'a Series],
+    row: usize,
 }
 
-/// Owned for use by groups or joins after the source frame is released.
-#[derive(Clone, Debug)]
-pub(super) struct RowKey(Vec<Option<Scalar>>);
-
-impl PartialEq for RowKey {
+impl PartialEq for RowKey<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().zip(&other.0).all(|(a, b)| match (a, b) {
-                (Some(a), Some(b)) => compare(a, b).is_eq(),
-                (None, None) => true,
-                _ => false,
-            })
+        self.columns.len() == other.columns.len()
+            && self
+                .columns
+                .iter()
+                .zip(other.columns)
+                .all(|(a, b)| cell(a, self.row) == cell(b, other.row))
     }
 }
-impl Eq for RowKey {}
-impl Hash for RowKey {
+impl Eq for RowKey<'_> {}
+impl Hash for RowKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.len().hash(state);
-        for value in &self.0 {
-            value.as_ref().map_or(Key::Null, scalar_key).hash(state);
+        self.columns.len().hash(state);
+        for column in self.columns {
+            cell(column, self.row).hash(state);
         }
     }
 }
 
-pub(super) fn row_key(columns: &[&Series], row: usize) -> RowKey {
-    RowKey(
-        columns
-            .iter()
-            .map(|s| {
-                assert!(row < s.len(), "Row index out of bounds");
-                s.get(row)
-            })
-            .collect(),
-    )
+pub(super) fn row_key<'a>(columns: &'a [&'a Series], row: usize) -> RowKey<'a> {
+    RowKey { columns, row }
 }
 
 fn index(df: &DataFrame, name: &str) -> Result<usize> {

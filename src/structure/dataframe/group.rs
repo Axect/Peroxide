@@ -1,4 +1,4 @@
-use super::keys::{key_columns, row_key};
+use super::keys::{cell, key_columns, row_key};
 use super::{DTypeArray, DataFrame, Series, TypedVector};
 use crate::statistics::stat::{OrderedStat, QType, Statistics};
 use anyhow::{bail, ensure, Context, Result};
@@ -73,6 +73,7 @@ impl DataFrame {
             });
             groups[*index].push(row);
         }
+        drop(indices);
         Ok(GroupBy {
             frame: self,
             keys,
@@ -169,7 +170,7 @@ impl GroupBy<'_> {
                     groups
                         .map(|rows| {
                             seen.clear();
-                            seen.extend(rows.iter().map(|&i| row_key(&[column], i)));
+                            seen.extend(rows.iter().map(|&i| cell(column, i)));
                             seen.len()
                         })
                         .collect(),

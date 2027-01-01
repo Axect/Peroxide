@@ -3,6 +3,10 @@ use super::{gather, DType::*, DTypeArray, DataFrame, Raw, Series, Slice, TypedVe
 use anyhow::{ensure, Context, Result};
 use std::collections::{HashMap, HashSet};
 
+// Column storage cannot have a row at usize::MAX. Using it for missing sides
+// keeps the materialized hash-join plan to two machine words per output row.
+const MISSING_ROW: usize = usize::MAX;
+
 impl DataFrame {
     /// Append rows with identical ordered names and types. See [`Self::concat`].
     pub fn vstack(&self, other: &Self) -> Result<Self> {
@@ -140,22 +144,31 @@ impl DataFrame {
                     if let Some(flags) = &mut seen {
                         flags[j] = true;
                     }
-                    pairs.push((Some(i), Some(j)));
+                    pairs.push((i, j));
                 }
             } else if !matches!(how, Join::Inner) {
                 pairs.try_reserve(1)?;
-                pairs.push((Some(i), None));
+                pairs.push((i, MISSING_ROW));
             }
         }
         if let Some(flags) = seen {
             for (j, matched) in flags.into_iter().enumerate() {
                 if !matched {
                     pairs.try_reserve(1)?;
-                    pairs.push((None, Some(j)));
+                    pairs.push((MISSING_ROW, j));
                 }
             }
         }
-        self.join_columns(right, on, pairs.iter().copied())
+        self.join_columns(
+            right,
+            on,
+            pairs.iter().map(|&(i, j)| {
+                (
+                    (i != MISSING_ROW).then_some(i),
+                    (j != MISSING_ROW).then_some(j),
+                )
+            }),
+        )
     }
 
     /// Cartesian product, right rows varying fastest. Uses [`Self::inner_join`]
@@ -266,7 +279,7 @@ fn join_keys<'a>(
     Ok((a, b))
 }
 
-fn present_key(cols: &[&Series], i: usize) -> Option<RowKey> {
+fn present_key<'a>(cols: &'a [&'a Series], i: usize) -> Option<RowKey<'a>> {
     (!cols.iter().any(|s| s.is_null(i))).then(|| row_key(cols, i))
 }
 
