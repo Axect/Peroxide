@@ -3244,9 +3244,10 @@ impl LinearAlgebra<Matrix> for Matrix {
                     if pq == 0f64 {
                         return None;
                     }
+                    let row = if i + 1 < n { self.row(i) } else { Vec::new() };
                     for j in i + 1..n {
                         q[j] = w.col(j).dot(&m_i) / pq;
-                        p[j] = z.col(j).dot(&self.row(i)) / pq;
+                        p[j] = z.col(j).dot(&row) / pq;
                     }
                     for j in i + 1..n {
                         for k in 0..i + 1 {
@@ -3271,17 +3272,17 @@ impl LinearAlgebra<Matrix> for Matrix {
                     if p_ii == 0f64 {
                         return None;
                     }
+                    let row = if i + 1 < n { self.row(i) } else { Vec::new() };
                     for j in i + 1..n {
                         q[(i, j)] = w.col(j).dot(&m_i) / p_ii;
-                        p[(i, j)] = z.col(j).dot(&self.row(i)) / p_ii;
+                        p[(i, j)] = z.col(j).dot(&row) / p_ii;
                         for k in 0..j {
                             w[(k, j)] -= q[(i, j)] * w[(k, i)];
                             z[(k, j)] -= p[(i, j)] * z[(k, i)];
                         }
                     }
-                    unsafe {
-                        let col_ptr = z.col_mut(i);
-                        col_ptr.into_iter().for_each(|x| *x /= p_ii);
+                    for k in 0..n {
+                        z[(k, i)] /= p_ii;
                     }
                 }
                 Some(WAZD { w, z, d: eye(n) })
@@ -3459,6 +3460,10 @@ impl LinearAlgebra<Matrix> for Matrix {
     fn rref(&self) -> Matrix {
         let max_abs = self.data.iter().fold(0f64, |acc, &x| acc.max(x.abs()));
         let epsilon = (max_abs * 1e-12).max(1e-15);
+        let (sr, sc) = match self.shape {
+            Row => (self.col, 1),
+            Col => (1, self.row),
+        };
 
         let mut lead = 0usize;
         let mut result = self.clone();
@@ -3477,20 +3482,31 @@ impl LinearAlgebra<Matrix> for Matrix {
                     }
                 }
             }
-            unsafe {
-                result.swap(i, r, Row);
+            let pivot = r * sr;
+            if i != r {
+                let other = i * sr;
+                for c in 0..result.col {
+                    let offset = c * sc;
+                    result.data.swap(other + offset, pivot + offset);
+                }
             }
             let tmp = result[(r, lead)];
             if tmp.abs() > epsilon {
-                unsafe {
-                    result.row_mut(r).iter_mut().for_each(|t| *(*t) /= tmp);
+                for c in 0..result.col {
+                    result.data[pivot + c * sc] /= tmp;
                 }
             }
             for j in 0..result.row {
                 if j != r {
-                    let tmp1 = result.row(r).mul_scalar(result[(j, lead)]);
-                    let tmp2 = result.row(j).sub_vec(&tmp1);
-                    result.subs_row(j, &tmp2);
+                    // Read the multiplier before overwriting its lead entry.
+                    // Even a zero multiplier must propagate nonfinite products.
+                    let scale = result[(j, lead)];
+                    let row = j * sr;
+                    for c in 0..result.col {
+                        let offset = c * sc;
+                        let product = result.data[pivot + offset] * scale;
+                        result.data[row + offset] -= product;
+                    }
                 }
             }
             lead += 1;
