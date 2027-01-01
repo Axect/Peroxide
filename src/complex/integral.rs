@@ -34,6 +34,18 @@ impl NCIntegrable for C64 {
     fn evaluate_polynomial(p: &Self::NCPolynomial, x: f64) -> Self {
         p.0.eval(x) + C64::I * p.1.eval(x)
     }
+
+    fn closed_rule<F: Fn(f64) -> Self>(f: &F, n: usize, interval: (f64, f64)) -> Option<Self> {
+        crate::numerical::integral::closed_nc(
+            |x| {
+                let z = f(x);
+                [z.re, z.im]
+            },
+            n,
+            interval,
+        )
+        .map(|[re, im]| C64::new(re, im))
+    }
 }
 
 // Gauss Lagrange and Kronrod Quadrature for Complex Functions of one Real Variable

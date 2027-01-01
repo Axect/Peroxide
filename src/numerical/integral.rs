@@ -177,6 +177,12 @@ pub trait NCIntegrable: std::ops::Sub<Self, Output = Self> + Sized {
     /// [`integrate_polynomial`](NCIntegrable::integrate_polynomial) at `x`,
     /// then recombines the result into a `Self`.
     fn evaluate_polynomial(p: &Self::NCPolynomial, x: f64) -> Self;
+
+    /// Optional direct closed rule on a nonempty interval. Return `None`
+    /// without evaluating `f` to use the interpolating polynomial instead.
+    fn closed_rule<F: Fn(f64) -> Self>(_f: &F, _n: usize, _interval: (f64, f64)) -> Option<Self> {
+        None
+    }
 }
 
 impl NCIntegrable for f64 {
@@ -200,6 +206,10 @@ impl NCIntegrable for f64 {
 
     fn evaluate_polynomial(p: &Polynomial, x: f64) -> Self {
         p.eval(x)
+    }
+
+    fn closed_rule<F: Fn(f64) -> Self>(f: &F, n: usize, interval: (f64, f64)) -> Option<Self> {
+        closed_nc(|x| [f(x)], n, interval).map(|[value]| value)
     }
 }
 
@@ -383,9 +393,118 @@ where
     }
 }
 
+// Closed Newton-Cotes weights on [0,1]. Each entry is the integral of
+// the corresponding Lagrange basis at nodes i/n, with a common denominator.
+fn nc_weights(n: usize) -> Option<(&'static [f64], f64)> {
+    Some(match n {
+        1 => (&[1., 1.], 2.),
+        2 => (&[1., 4., 1.], 6.),
+        3 => (&[1., 3., 3., 1.], 8.),
+        4 => (&[7., 32., 12., 32., 7.], 90.),
+        5 => (&[19., 75., 50., 50., 75., 19.], 288.),
+        6 => (&[41., 216., 27., 272., 27., 216., 41.], 840.),
+        7 => (
+            &[751., 3577., 1323., 2989., 2989., 1323., 3577., 751.],
+            17280.,
+        ),
+        8 => (
+            &[
+                989., 5888., -928., 10496., -4540., 10496., -928., 5888., 989.,
+            ],
+            28350.,
+        ),
+        9 => (
+            &[
+                2857., 15741., 1080., 19344., 5778., 5778., 19344., 1080., 15741., 2857.,
+            ],
+            89600.,
+        ),
+        10 => (
+            &[
+                16067., 106300., -48525., 272400., -260550., 427368., -260550., 272400., -48525.,
+                106300., 16067.,
+            ],
+            598752.,
+        ),
+        _ => return None,
+    })
+}
+
+pub(crate) fn closed_nc<const D: usize>(
+    f: impl Fn(f64) -> [f64; D],
+    n: usize,
+    (a, b): (f64, f64),
+) -> Option<[f64; D]> {
+    let (weights, denom) = nc_weights(n)?;
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let (center, half) = center_and_half_width(a, b);
+    let mut samples = [[0.; D]; 11];
+    let mut peak = [0f64; D];
+    for (i, sample) in samples[..=n].iter_mut().enumerate() {
+        let x = if i == 0 {
+            a
+        } else if i == n {
+            b
+        } else {
+            (center + half * ((2. * i as f64 - n as f64) / n as f64)).clamp(a.min(b), a.max(b))
+        };
+        *sample = f(x);
+        for j in 0..D {
+            peak[j] = peak[j].max(sample[j].abs());
+        }
+    }
+    Some(std::array::from_fn(|j| {
+        // Scale each channel independently before the integer products.
+        // The largest sum of absolute weights is less than 2^21.
+        let mut scale = if peak[j] > 1e300 { 2f64.powi(-32) } else { 1. };
+        let mut sum = 0f64;
+        let mut err = 0f64;
+        for (sample, &w) in samples.iter().zip(weights) {
+            let term = (sample[j] * scale) * w;
+            let next = sum + term;
+            err += if sum.abs() >= term.abs() {
+                (sum - next) + term
+            } else {
+                (term - next) + sum
+            };
+            sum = next;
+        }
+        let mut total = sum + err;
+        if total.abs() < 1e-270 {
+            // Cancellation can leave a subnormal numerator. Recover bits
+            // lost by scaling down the observations, then divide in units
+            // large enough to retain them even on a very wide interval.
+            let up = 2f64.powi(128);
+            total *= up / scale;
+            if scale < 1. {
+                for (sample, &w) in samples.iter().zip(weights) {
+                    let lost = sample[j] - (sample[j] * scale) / scale;
+                    total += (lost * up) * w;
+                }
+            }
+            scale = up;
+        }
+        let mean = total / denom;
+        let width = b - a;
+        if !width.is_finite() {
+            mean * half / scale * 2.
+        } else if scale < 1. && width.abs() < 1. {
+            // Restore the power of two on the narrow interval before
+            // multiplying: the scaled product alone might underflow.
+            mean * (width / scale)
+        } else {
+            mean * width / scale
+        }
+    }))
+}
+
 /// Newton Cotes Quadrature
 ///
 /// Integrates the polynomial through `n + 1` equally spaced nodes.
+/// On finite, nonempty intervals, `f64` and `C64` use precomputed weights
+/// for orders 1 through 10 and evaluate `f` once per node in interval order.
 ///
 /// More nodes don't always help: the interpolation is unstable for large `n`. Prefer `n <= 10`, or
 /// one of the Gauss methods.
@@ -403,6 +522,9 @@ where
         let node_y = Y::compute_node_y(|_| f(a), &node_x);
         let q = Y::integrate_polynomial(&Y::compute_polynomial(&node_x, &node_y));
         return Y::evaluate_polynomial(&q, 0f64) - Y::evaluate_polynomial(&q, 0f64);
+    }
+    if let Some(value) = Y::closed_rule(&f, n, (a, b)) {
+        return value;
     }
     // The coefficients of the polynomial cancel badly far from 0, so center the interval there
     let half = (b - a) / 2f64;
