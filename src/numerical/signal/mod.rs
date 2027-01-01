@@ -49,6 +49,7 @@ pub fn conv(a: &[f64], b: &[f64], mode: ConvMode) -> Vec<f64> {
     let mut out = vec![0.; len];
     if a.len() > b.len() {
         // Descending b indices keep each sum in ascending a order.
+        // All three windows end at or beyond b.len() when a is longer.
         for (j, &y) in b.iter().enumerate().rev() {
             add_shifted(a, y, j, start, &mut out);
         }

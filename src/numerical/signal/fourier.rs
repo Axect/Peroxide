@@ -94,9 +94,9 @@ impl Plan {
         let roots: Vec<_> = (0..size / 2)
             .map(|k| phase(-std::f64::consts::TAU * k as f64 / size as f64))
             .collect();
-        // Cached Bluestein transforms pad to at most twice CACHE_LIMIT.
-        let swaps = (n <= CACHE_LIMIT).then(|| {
-            debug_assert!(size <= u16::MAX as usize);
+        // Check the padded length independently so raising CACHE_LIMIT
+        // cannot truncate Bluestein permutation indices.
+        let swaps = (n <= CACHE_LIMIT && size <= u16::MAX as usize).then(|| {
             let mut pairs = Vec::with_capacity(size / 2);
             for (i, j) in bit_reversals(size) {
                 pairs.push((i as u16, j as u16));
