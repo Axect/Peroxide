@@ -597,8 +597,8 @@ macro_rules! impl_typed_vector {
             }
 
             fn map<F: Fn($type) -> $type>(&self, f: F) -> Self {
-                let v: Vec<$type> = self.to_vec();
-                Series::new(v.into_iter().map(f).collect::<Vec<$type>>())
+                let v: &[$type] = self.as_slice();
+                Series::new(v.iter().cloned().map(f).collect::<Vec<$type>>())
             }
 
             fn mut_map<F: Fn(&mut $type)>(&mut self, f: F) {
@@ -607,42 +607,50 @@ macro_rules! impl_typed_vector {
             }
 
             fn fold<F: Fn($type, $type) -> $type>(&self, init: $type, f: F) -> $type {
-                let v: Vec<$type> = self.to_vec();
-                v.into_iter().fold(init, f)
+                let v: &[$type] = self.as_slice();
+                v.iter().cloned().fold(init, f)
             }
 
             fn filter<F: Fn(&$type) -> bool>(&self, f: F) -> Self {
-                let v: Vec<$type> = self.to_vec();
-                Series::new(v.into_iter().filter(|x| f(x)).collect::<Vec<$type>>())
+                // Compact Copy values in place; only clone retained strings.
+                if $dtype == Str {
+                    let v: &[$type] = self.as_slice();
+                    Series::new(v.iter().filter(|x| f(x)).cloned().collect::<Vec<$type>>())
+                } else {
+                    let v: Vec<$type> = self.to_vec();
+                    Series::new(v.into_iter().filter(f).collect::<Vec<$type>>())
+                }
             }
 
             fn take(&self, n: usize) -> Self {
-                let v: Vec<$type> = self.to_vec();
-                Series::new(v.into_iter().take(n).collect::<Vec<$type>>())
+                let v: &[$type] = self.as_slice();
+                Series::new(v[..n.min(v.len())].to_vec())
             }
 
             fn skip(&self, n: usize) -> Self {
-                let v: Vec<$type> = self.to_vec();
-                Series::new(v.into_iter().skip(n).collect::<Vec<$type>>())
+                let v: &[$type] = self.as_slice();
+                Series::new(v[n.min(v.len())..].to_vec())
             }
 
             fn take_while<F: Fn(&$type) -> bool>(&self, f: F) -> Self {
-                let v: Vec<$type> = self.to_vec();
-                Series::new(v.into_iter().take_while(|x| f(x)).collect::<Vec<$type>>())
+                let v: &[$type] = self.as_slice();
+                let end = v.iter().position(|x| !f(x)).unwrap_or(v.len());
+                Series::new(v[..end].to_vec())
             }
 
             fn skip_while<F: Fn(&$type) -> bool>(&self, f: F) -> Self {
-                let v: Vec<$type> = self.to_vec();
-                Series::new(v.into_iter().skip_while(|x| f(x)).collect::<Vec<$type>>())
+                let v: &[$type] = self.as_slice();
+                let start = v.iter().position(|x| !f(x)).unwrap_or(v.len());
+                Series::new(v[start..].to_vec())
             }
 
             fn zip_with<F: Fn($type, $type) -> $type>(&self, f: F, other: &Self) -> Self {
-                let v: Vec<$type> = self.to_vec();
-                let w: Vec<$type> = other.to_vec();
+                let v: &[$type] = self.as_slice();
+                let w: &[$type] = other.as_slice();
                 Series::new(
-                    v.into_iter()
-                        .zip(w.into_iter())
-                        .map(|(x, y)| f(x, y))
+                    v.iter()
+                        .zip(w)
+                        .map(|(x, y)| f(x.clone(), y.clone()))
                         .collect::<Vec<$type>>(),
                 )
             }
@@ -805,24 +813,24 @@ macro_rules! format_float_vec {
 /// ty1 -> ty2
 macro_rules! type_cast_vec {
     ($ty1:ty, $ty2:ty, $to_vec:expr, $wrapper:expr) => {{
-        let y: Vec<$ty1> = $to_vec;
-        let x: Vec<$ty2> = y.into_iter().map(|x| x as $ty2).collect();
+        let y: &[$ty1] = $to_vec;
+        let x: Vec<$ty2> = y.iter().map(|&x| x as $ty2).collect();
         $wrapper(x)
     }};
 }
 
 macro_rules! string_cast_vec {
     ($ty1:ty, $to_vec:expr, $wrapper:expr) => {{
-        let y: Vec<$ty1> = $to_vec;
-        let x: Vec<String> = y.into_iter().map(|x| x.to_string()).collect();
+        let y: &[$ty1] = $to_vec;
+        let x: Vec<String> = y.iter().map(|x| x.to_string()).collect();
         $wrapper(x)
     }};
 }
 
 macro_rules! type_parse_vec {
     ($ty2:ty, $to_vec:expr, $wrapper:expr) => {{
-        let y: Vec<String> = $to_vec.to_vec();
-        let x: Vec<$ty2> = y.into_iter().map(|x| x.parse().unwrap()).collect();
+        let y: &[String] = $to_vec;
+        let x: Vec<$ty2> = y.iter().map(|x| x.parse().unwrap()).collect();
         $wrapper(x)
     }};
 }
@@ -876,15 +884,11 @@ macro_rules! dtype_cast_vec {
             USIZE => dtype_cast_vec_part!(usize, $dt2, $to_vec, $wrapper),
             U8 => match $dt2 {
                 Bool => {
-                    let y: Vec<u8> = $to_vec;
-                    let x: Vec<bool> = y.into_iter().map(|x| x != 0).collect();
+                    let y: &[u8] = $to_vec;
+                    let x: Vec<bool> = y.iter().map(|&x| x != 0).collect();
                     $wrapper(x)
                 }
-                Char => {
-                    let y: Vec<u8> = $to_vec;
-                    let x: Vec<char> = y.into_iter().map(|x| x as char).collect();
-                    $wrapper(x)
-                }
+                Char => type_cast_vec!(u8, char, $to_vec, $wrapper),
                 _ => dtype_cast_vec_part!(u8, $dt2, $to_vec, $wrapper),
             },
             U16 => dtype_cast_vec_part!(u16, $dt2, $to_vec, $wrapper),
@@ -900,22 +904,14 @@ macro_rules! dtype_cast_vec {
             Str => dtype_parse_vec_part!($dt2, $to_vec, $wrapper),
             Char => match $dt2 {
                 Str => string_cast_vec!(char, $to_vec, $wrapper),
-                U8 => {
-                    let y: Vec<char> = $to_vec;
-                    let x: Vec<u8> = y.into_iter().map(|x| x as u8).collect();
-                    $wrapper(x)
-                }
+                U8 => type_cast_vec!(char, u8, $to_vec, $wrapper),
                 _ => panic!("Can't convert char type to {}", $dt2),
             },
             Bool => match $dt2 {
-                U8 => {
-                    let y: Vec<bool> = $to_vec;
-                    let x: Vec<u8> = y.into_iter().map(|x| if x { 1 } else { 0 }).collect();
-                    $wrapper(x)
-                }
+                U8 => type_cast_vec!(bool, u8, $to_vec, $wrapper),
                 Bool => {
-                    let y: Vec<bool> = $to_vec;
-                    $wrapper(y)
+                    let y: &[bool] = $to_vec;
+                    $wrapper(y.to_vec())
                 }
                 _ => panic!("Can't convert bool type to {}", $dt2),
             },
@@ -923,9 +919,8 @@ macro_rules! dtype_cast_vec {
     }};
 }
 
-fn len<T>(x: Vec<T>) -> usize {
-    x.len()
-}
+// Borrowed counterpart to Vec<T> for dtype_match!
+type Slice<'a, T> = &'a [T];
 
 fn to_string<T: fmt::Display>(x: T) -> String {
     x.to_string()
@@ -1197,7 +1192,7 @@ impl Series {
 
     /// Length for Series
     pub fn len(&self) -> usize {
-        dtype_match!(self.dtype, self.as_slice().to_vec(), len; Vec)
+        dtype_match!(self.dtype, self.as_slice(), <[_]>::len; Slice)
     }
 
     /// True if the Series has no elements.
@@ -1207,7 +1202,7 @@ impl Series {
 
     /// Explicit type casting for Series
     pub fn to_type(&self, dtype: DType) -> Series {
-        dtype_cast_vec!(self.dtype, dtype, self.to_vec(), Series::new)
+        dtype_cast_vec!(self.dtype, dtype, self.as_slice(), Series::new)
     }
 
     /// Type casting for Series
@@ -1226,9 +1221,12 @@ impl Series {
     /// }
     /// ```
     pub fn as_type(&mut self, dtype: DType) {
-        let x = self.to_type(dtype);
-        self.dtype = x.dtype;
-        self.values = x.values;
+        // Char does not support a Char-to-Char cast.
+        if self.dtype == dtype && dtype != Char {
+            self.len(); // Validate the public dtype against the stored array.
+            return;
+        }
+        *self = self.to_type(dtype);
     }
 
     /// Select elements by indices, returning a new Series
@@ -1634,13 +1632,9 @@ impl DataFrame {
 
     /// Extract specific row as DataFrame
     pub fn row(&self, i: usize) -> DataFrame {
-        let mut df = DataFrame::new(vec![]);
-        for (j, series) in self.data.iter().enumerate() {
-            let s = series.at(i);
-            let new_series = s.to_series();
-            df.push(&self.ics[j], new_series);
-        }
-        df
+        self.map_columns(
+            |series| dtype_match!(series.dtype, vec![series.at_raw(i)], Series::new; Vec),
+        )
     }
 
     pub fn spread(&self) -> String {
@@ -1790,8 +1784,8 @@ impl DataFrame {
             dtypes.len(),
             "Length of dtypes are not compatible with DataFrame"
         );
-        for (i, dtype) in dtypes.into_iter().enumerate() {
-            self[i].as_type(dtype);
+        for (series, dtype) in self.data.iter_mut().zip(dtypes) {
+            series.as_type(dtype);
         }
     }
 
@@ -1846,13 +1840,7 @@ impl DataFrame {
             }
         }
 
-        let mut new_df = DataFrame::new(vec![]);
-        for (col_idx, col_series) in self.data.iter().enumerate() {
-            let filtered_series = col_series.select_indices(&indices);
-            new_df.push(&self.ics[col_idx], filtered_series);
-        }
-
-        Ok(new_df)
+        Ok(self.select_rows(&indices))
     }
 
     /// Mask DataFrame with a boolean Series
@@ -1881,12 +1869,22 @@ impl DataFrame {
 
     /// Select rows based on indices
     pub fn select_rows(&self, indices: &[usize]) -> DataFrame {
-        let mut new_df = DataFrame::new(vec![]);
-        for (col_idx, col_series) in self.data.iter().enumerate() {
-            let filtered_series = col_series.select_indices(indices);
-            new_df.push(&self.ics[col_idx], filtered_series);
+        self.map_columns(|series| series.select_indices(indices))
+    }
+
+    fn with_column_capacity(n: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(n),
+            ics: Vec::with_capacity(n),
         }
-        new_df
+    }
+
+    fn map_columns(&self, f: impl Fn(&Series) -> Series) -> Self {
+        let mut result = Self::with_column_capacity(self.ncol());
+        for (i, series) in self.data.iter().enumerate() {
+            result.push(&self.ics[i], f(series));
+        }
+        result
     }
 
     // =========================================================================
@@ -1929,26 +1927,32 @@ impl DataFrame {
 
     /// Return the first `n` rows
     pub fn head(&self, n: usize) -> DataFrame {
-        let nrow = self.nrow();
-        let end = n.min(nrow);
-        let indices: Vec<usize> = (0..end).collect();
-        self.select_rows(&indices)
+        self.slice(0, n)
     }
 
     /// Return the last `n` rows
     pub fn tail(&self, n: usize) -> DataFrame {
         let nrow = self.nrow();
-        let start = nrow.saturating_sub(n);
-        let indices: Vec<usize> = (start..nrow).collect();
-        self.select_rows(&indices)
+        self.select_range(nrow.saturating_sub(n), nrow)
     }
 
     /// Return a slice of rows starting at `offset` with the given `length`
     pub fn slice(&self, offset: usize, length: usize) -> DataFrame {
         let nrow = self.nrow();
         let end = (offset + length).min(nrow);
-        let indices: Vec<usize> = (offset..end).collect();
-        self.select_rows(&indices)
+        self.select_range(offset, end)
+    }
+
+    fn select_range(&self, start: usize, end: usize) -> Self {
+        // Empty selections are valid even beyond a shorter column's end.
+        if start >= end {
+            return self.select_rows(&[]);
+        }
+        self.map_columns(|series| {
+            dtype_match!(series.dtype, series.as_slice(), |v: &[_]| {
+                Series::new(v[start..end].to_vec())
+            }; Slice)
+        })
     }
 
     // =========================================================================
@@ -1959,7 +1963,7 @@ impl DataFrame {
     ///
     /// Panics if any column name does not exist.
     pub fn select(&self, columns: &[&str]) -> DataFrame {
-        let mut new_df = DataFrame::new(vec![]);
+        let mut new_df = Self::with_column_capacity(columns.len());
         for &col in columns {
             let i = self
                 .ics
