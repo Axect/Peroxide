@@ -180,7 +180,7 @@ fn add_compensated(s: &mut f64, e: &mut f64, v: f64) {
 }
 
 // Retry with power-of-two scaling only if a partial sum overflowed.
-fn stable_mean(xs: impl ExactSizeIterator<Item = f64> + Clone) -> f64 {
+pub(crate) fn stable_mean(xs: impl ExactSizeIterator<Item = f64> + Clone) -> f64 {
     let len = xs.len();
     if len == 0 {
         return 0.;
@@ -1406,33 +1406,59 @@ impl OrderedStat for Vec<f64> {
             .iter()
             .map(|&q| (!q.is_nan()).then(|| quantile_position(q, n, qtype)))
             .collect();
-        // Every order statistic the quantiles need, placed by one multi-selection.
-        let mut idx: Vec<usize> = Vec::with_capacity(2 * pos.len());
-        for &(lo, g) in pos.iter().flatten() {
-            idx.push(lo);
-            if g != 0f64 {
-                idx.push(lo + 1);
-            }
-        }
-        idx.sort_unstable();
-        idx.dedup();
-        if idx.len() > n / 8 {
-            // Dense requests: one sort is cheaper than many selections.
-            m.sort_unstable();
-        } else {
-            multiselect(&mut m, &idx, 0);
-        }
+        place_quantile_keys(&mut m, pos.iter().flatten().copied(), pos.len());
         for (result, p) in q.iter_mut().zip(pos) {
-            if let Some((lo, g)) = p {
-                let a = from_order_key(m[lo]);
-                *result = if g == 0. {
-                    a
-                } else {
-                    interpolate(a, from_order_key(m[lo + 1]), g)
-                };
+            if let Some(position) = p {
+                *result = read_quantile_keys(&m, position);
             }
         }
         q
+    }
+}
+
+/// Batch mixed quantile types after the caller validates the sample and probabilities.
+pub(crate) fn prepared_quantiles(v: &[f64], requests: &[(f64, QType)]) -> Vec<f64> {
+    let positions = || {
+        requests
+            .iter()
+            .map(|&(q, kind)| quantile_position(q, v.len(), kind))
+    };
+    let mut keys: Vec<_> = v.iter().copied().map(order_key).collect();
+    place_quantile_keys(&mut keys, positions(), requests.len());
+    positions()
+        .map(|pos| read_quantile_keys(&keys, pos))
+        .collect()
+}
+
+// Place every order statistic the quantiles need by a sort or one multi-selection.
+fn place_quantile_keys(
+    keys: &mut [i64],
+    positions: impl Iterator<Item = (usize, f64)>,
+    request_count: usize,
+) {
+    let mut idx = Vec::with_capacity(2 * request_count);
+    for (lo, g) in positions {
+        idx.push(lo);
+        if g != 0. {
+            idx.push(lo + 1);
+        }
+    }
+    idx.sort_unstable();
+    idx.dedup();
+    if idx.len() > keys.len() / 8 {
+        // Dense requests: one sort is cheaper than many selections.
+        keys.sort_unstable();
+    } else {
+        multiselect(keys, &idx, 0);
+    }
+}
+
+fn read_quantile_keys(keys: &[i64], (lo, g): (usize, f64)) -> f64 {
+    let a = from_order_key(keys[lo]);
+    if g == 0. {
+        a
+    } else {
+        interpolate(a, from_order_key(keys[lo + 1]), g)
     }
 }
 
