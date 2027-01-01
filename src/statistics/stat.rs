@@ -166,13 +166,97 @@ pub trait Statistics {
     fn cor(&self) -> Self::Array;
 }
 
+// Compensated summation reduces loss of small terms during cancellation.
+// Retry with power-of-two scaling only if a partial sum overflowed.
+fn stable_mean(xs: impl ExactSizeIterator<Item = f64> + Clone) -> f64 {
+    let len = xs.len();
+    if len == 0 {
+        return 0.;
+    }
+    let sum = |scale: f64| {
+        let (mut s, mut e) = (0f64, 0f64);
+        for x in xs.clone() {
+            let v = x * scale;
+            let t = s + v;
+            e += if s.abs() >= v.abs() {
+                (s - t) + v
+            } else {
+                (v - t) + s
+            };
+            s = t;
+        }
+        s + e
+    };
+    let n = len as f64;
+    let total = sum(1.);
+    if total.is_finite() {
+        return total / n;
+    }
+    if xs.clone().any(|x| !x.is_finite()) {
+        // Retain the online convention for infinities and NaNs.
+        return xs
+            .enumerate()
+            .fold(0., |m, (i, x)| m + (x - m) / (i + 1) as f64);
+    }
+    let scale = 1. / len.next_power_of_two() as f64;
+    let scaled = sum(scale);
+    // If cancellation brought the total back into range, restore any
+    // subnormal bits lost by scaling individual observations before division.
+    let restored = scaled / scale;
+    if restored.is_finite() {
+        let residual: f64 = xs.map(|x| x - (x * scale) / scale).sum();
+        (restored + residual) / n
+    } else {
+        (scaled / (n * scale)).clamp(-f64::MAX, f64::MAX)
+    }
+}
+
+// Correct for rounding of the mean before dividing by the sample degrees
+// of freedom. Take the square root before undoing the scale for sd: the
+// variance itself can overflow or underflow even when sd is representable.
+fn spread(xs: impl ExactSizeIterator<Item = f64> + Clone, sd: bool) -> f64 {
+    let n = xs.len() as f64;
+    assert_ne!(n, 1.);
+    if n == 0. {
+        return -0.;
+    }
+    let mean = stable_mean(xs.clone());
+    if !mean.is_finite() {
+        return f64::NAN;
+    }
+    let centered = |scale: f64| {
+        let (mut s, mut q) = (0., 0.);
+        for x in xs.clone() {
+            let d = x * scale - mean * scale;
+            s += d;
+            q += d * d;
+        }
+        (q - (s / n) * s) / (n - 1.)
+    };
+    let v = centered(1.);
+    if v.is_normal() && v > 0. {
+        return if sd { v.sqrt() } else { v };
+    }
+    let peak = xs.clone().fold(0f64, |m, x| m.max(x.abs()));
+    if peak == 0. {
+        return 0.;
+    }
+    let scale = 2f64.powi(-(peak.log2().floor() as i32).clamp(-1023, 1023));
+    let scaled = nonneg(centered(scale));
+    if sd {
+        scaled.sqrt() / scale
+    } else {
+        scaled / scale / scale
+    }
+}
+
 impl Statistics for Vec<f64> {
     type Array = Vec<f64>;
     type Value = f64;
 
     /// Mean
     ///
-    /// Uses welfords online algorithm for numerically stable computation.
+    /// Uses compensated summation in double precision.
     ///
     /// # Examples
     /// ```
@@ -186,19 +270,10 @@ impl Statistics for Vec<f64> {
     /// }
     /// ```
     fn mean(&self) -> f64 {
-        let mut xn = 0f64;
-        let mut n = 0f64;
-
-        for x in self.iter() {
-            n += 1f64;
-            xn += (x - xn) / n;
-        }
-        xn
+        stable_mean(self.iter().copied())
     }
 
-    /// Variance
-    ///
-    /// Uses welfords online algorithm for numerically stable computation.
+    /// Sample variance using a corrected second pass about the compensated mean.
     ///
     /// # Examples
     /// ```
@@ -212,18 +287,7 @@ impl Statistics for Vec<f64> {
     /// }
     /// ```
     fn var(&self) -> f64 {
-        let mut xn = 0f64;
-        let mut n = 0f64;
-        let mut m2n: f64 = 0f64;
-
-        for x in self.iter() {
-            n += 1f64;
-            let diff_1 = x - xn;
-            xn += diff_1 / n;
-            m2n += diff_1 * (x - xn);
-        }
-        assert_ne!(n, 1f64);
-        m2n / (n - 1f64)
+        spread(self.iter().copied(), false)
     }
 
     /// Standard Deviation
@@ -240,7 +304,7 @@ impl Statistics for Vec<f64> {
     /// }
     /// ```
     fn sd(&self) -> f64 {
-        self.var().sqrt()
+        spread(self.iter().copied(), true)
     }
 
     fn cov(&self) -> Vec<f64> {
@@ -257,7 +321,7 @@ impl Statistics for Vec<f32> {
 
     /// Mean
     ///
-    /// Uses welfords online algorithm for numerically stable computation.
+    /// Uses compensated summation in double precision.
     ///
     /// # Examples
     /// ```
@@ -271,19 +335,10 @@ impl Statistics for Vec<f32> {
     /// }
     /// ```
     fn mean(&self) -> f32 {
-        let mut xn = 0f32;
-        let mut n = 0f32;
-
-        for x in self.iter() {
-            n += 1f32;
-            xn += (x - xn) / n;
-        }
-        xn
+        stable_mean(self.iter().copied().map(f64::from)) as f32
     }
 
-    /// Variance
-    ///
-    /// Uses welfords online algorithm for numerically stable computation.
+    /// Sample variance using a corrected second pass about the compensated mean.
     ///
     /// # Examples
     /// ```
@@ -297,18 +352,7 @@ impl Statistics for Vec<f32> {
     /// }
     /// ```
     fn var(&self) -> f32 {
-        let mut xn = 0f32;
-        let mut n = 0f32;
-        let mut m2n: f32 = 0f32;
-
-        for x in self.iter() {
-            n += 1f32;
-            let diff_1 = x - xn;
-            xn += diff_1 / n;
-            m2n += diff_1 * (x - xn);
-        }
-        assert_ne!(n, 1f32);
-        m2n / (n - 1f32)
+        spread(self.iter().copied().map(f64::from), false) as f32
     }
 
     /// Standard Deviation
@@ -325,7 +369,7 @@ impl Statistics for Vec<f32> {
     /// }
     /// ```
     fn sd(&self) -> f32 {
-        self.var().sqrt()
+        spread(self.iter().copied().map(f64::from), true) as f32
     }
 
     fn cov(&self) -> Vec<f32> {
@@ -529,7 +573,7 @@ impl Statistics for Matrix {
     /// }
     /// ```
     fn mean(&self) -> Vec<f64> {
-        (0..self.col).map(|j| col_welford(self, j).0).collect()
+        column_stats(self, Moment::Mean)
     }
 
     /// Column variance
@@ -546,7 +590,7 @@ impl Statistics for Matrix {
     /// }
     /// ```
     fn var(&self) -> Vec<f64> {
-        (0..self.col).map(|j| col_var(self, j)).collect()
+        column_stats(self, Moment::Variance)
     }
 
     /// Column Standard Deviation
@@ -563,7 +607,7 @@ impl Statistics for Matrix {
     /// }
     /// ```
     fn sd(&self) -> Vec<f64> {
-        (0..self.col).map(|j| col_var(self, j).sqrt()).collect()
+        column_stats(self, Moment::Sd)
     }
 
     /// Covariance Matrix (Column based)
@@ -592,33 +636,27 @@ impl Statistics for Matrix {
     }
 }
 
-/// Welford accumulation `(mean, m2, count)` over column `j` of `m`, read in place
-/// in row order (the same arithmetic as `Vec<f64>::mean` and `Vec<f64>::var`).
-fn col_welford(m: &Matrix, j: usize) -> (f64, f64, f64) {
-    fn welford<'a>(xs: impl Iterator<Item = &'a f64>) -> (f64, f64, f64) {
-        let mut xn = 0f64;
-        let mut n = 0f64;
-        let mut m2n = 0f64;
-        for x in xs {
-            n += 1f64;
-            let diff_1 = x - xn;
-            xn += diff_1 / n;
-            m2n += diff_1 * (x - xn);
-        }
-        (xn, m2n, n)
-    }
-
-    match m.shape {
-        Col => welford(m.data[j * m.row..(j + 1) * m.row].iter()),
-        Row => welford(m.data.iter().skip(j).step_by(m.col)),
-    }
+#[derive(Clone, Copy)]
+enum Moment {
+    Mean,
+    Variance,
+    Sd,
 }
 
-/// Sample variance of column `j`, matching `Vec<f64>::var` (including its panic for one row).
-fn col_var(m: &Matrix, j: usize) -> f64 {
-    let (_, m2n, n) = col_welford(m, j);
-    assert_ne!(n, 1f64);
-    m2n / (n - 1f64)
+fn column_stats(m: &Matrix, moment: Moment) -> Vec<f64> {
+    fn compute(xs: impl ExactSizeIterator<Item = f64> + Clone, moment: Moment) -> f64 {
+        match moment {
+            Moment::Mean => stable_mean(xs),
+            Moment::Variance => spread(xs, false),
+            Moment::Sd => spread(xs, true),
+        }
+    }
+    (0..m.col)
+        .map(|j| match m.shape {
+            Col => compute(m.data[j * m.row..(j + 1) * m.row].iter().copied(), moment),
+            Row => compute(m.data.iter().skip(j).step_by(m.col).copied(), moment),
+        })
+        .collect()
 }
 
 //impl Statistics for DataFrame {
