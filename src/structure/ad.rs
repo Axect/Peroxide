@@ -782,21 +782,29 @@ impl<const N: usize> ExpLogOps for Jet<N> {
 impl<const N: usize> PowOps for Jet<N> {
     type Float = f64;
 
-    /// Integer power via repeated multiplication.
+    /// Integer power via binary exponentiation ($O(\log |n|)$ jet products).
+    /// Negative powers raise $1/a$ to $|n|$, so an overflowing $a^{|n|}$
+    /// underflows to zero instead of producing NaN derivatives.
     fn powi(&self, n: i32) -> Self {
         if n == 0 {
             return Self::constant(1.0);
         }
-        let abs_n = n.unsigned_abs() as usize;
-        let mut result = *self;
-        for _ in 1..abs_n {
-            result = result * *self;
+        let mut e = n.unsigned_abs();
+        let mut base = if n < 0 { 1.0 / *self } else { *self };
+        while e & 1 == 0 {
+            base = base * base;
+            e >>= 1;
         }
-        if n < 0 {
-            Self::constant(1.0) / result
-        } else {
-            result
+        let mut result = base;
+        e >>= 1;
+        while e != 0 {
+            base = base * base;
+            if e & 1 == 1 {
+                result = result * base;
+            }
+            e >>= 1;
         }
+        result
     }
 
     /// Float power: exp(f * ln(self))

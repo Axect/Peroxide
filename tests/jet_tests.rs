@@ -1207,3 +1207,57 @@ fn test_ln_at_subnormal_stays_finite() {
     let z = Jet::<1>::new(1e-310, [1e-300]).ln();
     assert_eq!(z.dx(), 1e-300 / 1e-310);
 }
+
+// --- powi via binary exponentiation ---
+
+fn assert_rel(actual: f64, expected: f64, rel: f64) {
+    assert!(
+        (actual - expected).abs() <= rel * expected.abs(),
+        "actual = {:.17e}, expected = {:.17e}",
+        actual,
+        expected
+    );
+}
+
+#[test]
+fn test_powi_matches_binomial_coefficients() {
+    // (x + t)^n has Taylor coefficients C(n, k) x^(n-k), also for negative n.
+    let x0 = -1.3;
+    let x = Jet::<4>::var(x0);
+    for n in [-37, -8, -3, -1, 1, 2, 3, 6, 13, 64, 101] {
+        let y = x.powi(n);
+        let mut c = 1.0;
+        for k in 0..=4 {
+            assert_rel(y.taylor_coeff(k), c * x0.powi(n - k as i32), 1e-13);
+            c *= (n - k as i32) as f64 / (k + 1) as f64;
+        }
+    }
+}
+
+#[test]
+fn test_powi_zero_base() {
+    let y = Jet::<3>::var(0.0).powi(2);
+    assert_eq!(y.taylor_coeff(0), 0.0);
+    assert_eq!(y.taylor_coeff(1), 0.0);
+    assert_eq!(y.taylor_coeff(2), 1.0);
+    assert_eq!(y.taylor_coeff(3), 0.0);
+    assert_eq!(Jet::<1>::var(0.0).powi(5).taylor_coeff(1), 0.0);
+}
+
+#[test]
+fn test_powi_extreme_exponents() {
+    // (1 + t)^n: coefficients 1, n, n(n-1)/2.
+    let x = Jet::<2>::var(1.0);
+    for n in [i32::MIN, i32::MIN + 1, i32::MAX] {
+        let y = x.powi(n);
+        let nf = n as f64;
+        assert_eq!(y.value(), 1.0);
+        assert_eq!(y.dx(), nf);
+        assert_rel(y.taylor_coeff(2), nf * (nf - 1.0) / 2.0, 1e-15);
+    }
+    // Values that overflow or underflow follow f64::powi.
+    let y = Jet::<1>::var(2.0).powi(i32::MIN);
+    assert_eq!(y.value(), 2.0f64.powi(i32::MIN));
+    assert_eq!(y.dx(), 0.0);
+    assert_eq!(Jet::<1>::var(0.5).powi(i32::MIN).value(), f64::INFINITY);
+}
