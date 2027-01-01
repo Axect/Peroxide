@@ -42,7 +42,10 @@ fn bernoulli_extremes_on_largest_draw() {
     let mut rng = MaxRng;
     assert_eq!(Bernoulli(1f64).sample_with_rng(&mut rng, 4), vec![1f64; 4]);
     assert_eq!(Bernoulli(0f64).sample_with_rng(&mut rng, 4), vec![0f64; 4]);
-    assert_eq!(Bernoulli(0.5f64).sample_with_rng(&mut rng, 4), vec![0f64; 4]);
+    assert_eq!(
+        Bernoulli(0.5f64).sample_with_rng(&mut rng, 4),
+        vec![0f64; 4]
+    );
 }
 
 #[test]
@@ -55,8 +58,14 @@ fn bernoulli_zero_never_succeeds_on_lowest_draw() {
 #[test]
 fn bernoulli_extremes_with_seeded_rng() {
     let mut rng = smallrng_from_seed(7);
-    assert!(Bernoulli(0f64).sample_with_rng(&mut rng, 10_000).iter().all(|&x| x == 0f64));
-    assert!(Bernoulli(1f64).sample_with_rng(&mut rng, 10_000).iter().all(|&x| x == 1f64));
+    assert!(Bernoulli(0f64)
+        .sample_with_rng(&mut rng, 10_000)
+        .iter()
+        .all(|&x| x == 0f64));
+    assert!(Bernoulli(1f64)
+        .sample_with_rng(&mut rng, 10_000)
+        .iter()
+        .all(|&x| x == 1f64));
 }
 
 fn bump(x: f64) -> f64 {
@@ -103,7 +112,11 @@ fn prs_rejects_zero_density_on_zero_draw() -> anyhow::Result<()> {
         rest: smallrng_from_seed(3),
     };
     let s = prs_with_rng(ramp, 1, (0f64, 1f64), 1, 0.1, &mut rng)?;
-    assert!(s[0] > 0f64 && s[0] <= 1f64, "accepted zero density at {}", s[0]);
+    assert!(
+        s[0] > 0f64 && s[0] <= 1f64,
+        "accepted zero density at {}",
+        s[0]
+    );
     Ok(())
 }
 

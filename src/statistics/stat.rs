@@ -917,30 +917,35 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
     // nonconstant predictors only. A large constant column must not
     // erase a small varying column. Keep the means in original units.
     let mut x_exp = i32::MIN;
-    let x_stats: Vec<_> = a.chunks_exact_mut(m).map(|col| {
-        let e = lm_exponent(col.iter().fold(0f64, |p, v| p.max(v.abs())));
-        if e != 0 {
-            let factor = 2f64.powi(-e);
-            col.iter_mut().for_each(|v| *v *= factor);
-        }
-        let (origin,mean) = lm_center(col);
-        if col.iter().any(|&v| v != 0.) {
-            x_exp = x_exp.max(e);
-        }
-        let factor=2f64.powi(e);
-        let shift=mean*factor;
-        if shift.is_infinite() && mean.is_finite() {
-            // The offset from the first observation may overflow even
-            // though the original mean lies between the finite extrema.
-            (0., ((origin+mean)*factor).clamp(-f64::MAX,f64::MAX), e)
-        } else {
-            (origin*factor, shift, e)
-        }
-    }).collect();
-    if x_exp == i32::MIN {x_exp=0;}
-    for (col,&(_,_,e)) in a.chunks_exact_mut(m).zip(&x_stats) {
+    let x_stats: Vec<_> = a
+        .chunks_exact_mut(m)
+        .map(|col| {
+            let e = lm_exponent(col.iter().fold(0f64, |p, v| p.max(v.abs())));
+            if e != 0 {
+                let factor = 2f64.powi(-e);
+                col.iter_mut().for_each(|v| *v *= factor);
+            }
+            let (origin, mean) = lm_center(col);
+            if col.iter().any(|&v| v != 0.) {
+                x_exp = x_exp.max(e);
+            }
+            let factor = 2f64.powi(e);
+            let shift = mean * factor;
+            if shift.is_infinite() && mean.is_finite() {
+                // The offset from the first observation may overflow even
+                // though the original mean lies between the finite extrema.
+                (0., ((origin + mean) * factor).clamp(-f64::MAX, f64::MAX), e)
+            } else {
+                (origin * factor, shift, e)
+            }
+        })
+        .collect();
+    if x_exp == i32::MIN {
+        x_exp = 0;
+    }
+    for (col, &(_, _, e)) in a.chunks_exact_mut(m).zip(&x_stats) {
         if e != x_exp {
-            let factor=2f64.powi(e-x_exp);
+            let factor = 2f64.powi(e - x_exp);
             col.iter_mut().for_each(|v| *v *= factor);
         }
     }
@@ -998,8 +1003,10 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
     // Restore slopes before computing the intercept in original predictor units.
     for c in 0..k {
         if x_exp != 0 {
-            let factor=2f64.powi(-x_exp);
-            for j in 1..=n {coef[(j,c)] *= factor;}
+            let factor = 2f64.powi(-x_exp);
+            for j in 1..=n {
+                coef[(j, c)] *= factor;
+            }
         }
         let slope = |j: usize| coef[(j + 1, c)];
         let (y_origin, y_mean) = &y_stats[c];
@@ -1023,11 +1030,14 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
                 *r = r.max(v.abs());
             }
         }
-        let smallest = (1..m).fold(0, |best, i| if row_max[i] < row_max[best] { i } else { best });
+        let smallest = (1..m).fold(
+            0,
+            |best, i| if row_max[i] < row_max[best] { i } else { best },
+        );
         let row: Vec<f64> = (0..n).map(|j| x[smallest + j * m]).collect();
-        let Some(dir) = lm_null_direction(&x, m, &v_kept, row)
-            .or_else(|| lm_null_direction(&x, m, &v_kept, x_stats.iter().map(|s|s.0+s.1).collect()))
-        else {
+        let Some(dir) = lm_null_direction(&x, m, &v_kept, row).or_else(|| {
+            lm_null_direction(&x, m, &v_kept, x_stats.iter().map(|s| s.0 + s.1).collect())
+        }) else {
             return lm_unscale(coef, &y_exp);
         };
         let LmNullDirection { u, h, g_max, large } = dir;
@@ -1070,9 +1080,10 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
             predict(&after, &mut fit_after);
             let scale = fit_before.iter().fold(0f64, |a, &b| a.max(b.abs()));
             let kept = after.iter().all(|v| v.is_finite())
-                && fit_before.iter().zip(&fit_after).all(|(b, a)| {
-                    b.is_finite() && a.is_finite() && (a - b).abs() <= 1e-6 * scale
-                });
+                && fit_before
+                    .iter()
+                    .zip(&fit_after)
+                    .all(|(b, a)| b.is_finite() && a.is_finite() && (a - b).abs() <= 1e-6 * scale);
             let selected = if kept { &after } else { &before };
             for (i, &v) in selected.iter().enumerate() {
                 coef[(i, c)] = v;
@@ -1089,8 +1100,8 @@ fn lm_exponent(peak: f64) -> i32 {
     if peak == 0. || !peak.is_finite() || (2f64.powi(-900)..=2f64.powi(900)).contains(&peak) {
         return 0;
     }
-    let e=peak.log2().floor() as i32;
-    e-e.clamp(-900,900)
+    let e = peak.log2().floor() as i32;
+    e - e.clamp(-900, 900)
 }
 
 /// Multiplies each coefficient column by `2^e` of its target scaling
@@ -1130,7 +1141,12 @@ struct LmNullDirection {
 
 /// Projects `x_0` onto the orthogonal complement of `v_kept`, or `None` when the result
 /// does not keep the fitted values of the rows of the column-major `m x n` input `x`
-fn lm_null_direction(x: &[f64], m: usize, v_kept: &[Vec<f64>], mut g: Vec<f64>) -> Option<LmNullDirection> {
+fn lm_null_direction(
+    x: &[f64],
+    m: usize,
+    v_kept: &[Vec<f64>],
+    mut g: Vec<f64>,
+) -> Option<LmNullDirection> {
     let n = g.len();
     let h = g.iter().fold(1f64, |a, &b| a.max(b.abs()));
     for g_j in g.iter_mut() {
@@ -1141,7 +1157,10 @@ fn lm_null_direction(x: &[f64], m: usize, v_kept: &[Vec<f64>], mut g: Vec<f64>) 
     let mut bound: Vec<f64> = g.iter().map(|g_j| g_j.abs()).collect();
     for v in v_kept {
         let proj = dot_f64_unrolled(v, &g).abs()
-            + v.iter().zip(&g).map(|(v_j, g_j)| (v_j * g_j).abs()).sum::<f64>();
+            + v.iter()
+                .zip(&g)
+                .map(|(v_j, g_j)| (v_j * g_j).abs())
+                .sum::<f64>();
         for (b_j, v_j) in bound.iter_mut().zip(v) {
             *b_j += v_j.abs() * proj;
         }
@@ -1159,7 +1178,10 @@ fn lm_null_direction(x: &[f64], m: usize, v_kept: &[Vec<f64>], mut g: Vec<f64>) 
     // in the kept subspace and needs no correction. Otherwise the whole projected vector
     // is kept: zeroing only some components would leave the null space.
     let eps_level = 16f64 * n as f64 * f64::EPSILON;
-    if g.iter().zip(&bound).all(|(g_j, b_j)| g_j.abs() <= eps_level * b_j) {
+    if g.iter()
+        .zip(&bound)
+        .all(|(g_j, b_j)| g_j.abs() <= eps_level * b_j)
+    {
         g.iter_mut().for_each(|g_j| *g_j = 0f64);
     }
     let g_max = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
@@ -1271,7 +1293,9 @@ fn lm_sum_shifted(x: &[f64], c: f64) -> f64 {
 /// dividing each value by the count before the summation; one correction pass follows.
 fn lm_center(x: &mut [f64]) -> (f64, f64) {
     let mut origin = x[0];
-    if x.iter().any(|&v| v.is_finite() && !(v - origin).is_finite()) {
+    if x.iter()
+        .any(|&v| v.is_finite() && !(v - origin).is_finite())
+    {
         origin = 0f64;
     }
     if origin != 0f64 {
