@@ -18,31 +18,50 @@ pub(crate) fn gaussian_norm(sigma: f64) -> f64 {
 #[inline]
 pub(crate) fn standardize(x: f64, mu: f64, sigma: f64) -> f64 {
     let diff = x - mu;
-    if diff.is_infinite() && x.is_finite() && mu.is_finite() {
+    if difference_overflowed(diff, x, mu) {
         x / sigma - mu / sigma
     } else {
         diff / sigma
     }
 }
 
+#[inline]
+fn difference_overflowed(diff: f64, x: f64, mu: f64) -> bool {
+    diff.is_infinite() && x.is_finite() && mu.is_finite()
+}
+
 #[inline(always)]
 pub(crate) fn gaussian_density(x: f64, mu: f64, sigma: f64, norm: f64) -> f64 {
-    let z = (x - mu) / sigma;
+    let diff = x - mu;
+    let z = diff / sigma;
     let exponent = -0.5 * z * z;
-    // A finite normalizer with exp(exponent) in the normal range needs no
-    // rescaling. A finite exponent also implies that x - mu did not overflow.
-    if exponent >= -708. && norm.is_finite() {
+    // A finite exponent in this range rules out overflow of x - mu.
+    // For |sigma| <= 1 a scaled subtraction still overflows if x - mu did,
+    // and a normalizer of magnitude <= 1 cannot amplify an underflowed exp.
+    // When both bounds are known at compile time, no per-sample guard is needed.
+    if (exponent >= -708. && norm.is_finite()) || (sigma.abs() <= 1. && norm.abs() <= 1.) {
         norm * exponent.exp()
     } else {
-        gaussian_density_extreme(x, mu, sigma, norm)
+        gaussian_density_extreme(x, mu, sigma, norm, diff, exponent)
     }
 }
 
 #[cold]
 #[inline(never)]
-fn gaussian_density_extreme(x: f64, mu: f64, sigma: f64, norm: f64) -> f64 {
-    let z = standardize(x, mu, sigma);
-    let exponent = -0.5 * z * z;
+fn gaussian_density_extreme(
+    x: f64,
+    mu: f64,
+    sigma: f64,
+    norm: f64,
+    diff: f64,
+    exponent: f64,
+) -> f64 {
+    let exponent = if difference_overflowed(diff, x, mu) {
+        let z = x / sigma - mu / sigma;
+        -0.5 * z * z
+    } else {
+        exponent
+    };
     // The exponential can underflow before multiplication by a large
     // normalizer, or the normalizer alone can overflow.
     if sigma > 0. && (!norm.is_finite() || (norm > 1. && exponent < -708.)) {

@@ -50,9 +50,48 @@ fn gaussian_is_continuous_across_the_rescaled_tail() {
 #[test]
 fn gaussian_keeps_nonpositive_sigma_behavior() {
     assert_eq!(gaussian(1., 0., -2.), -gaussian(1., 0., 2.));
-    assert!(gaussian(0., 0., 0.).is_nan());
-    assert!(gaussian(1., 0., 0.).is_nan());
+    for sigma in [0., -0.] {
+        assert!(gaussian(0., 0., sigma).is_nan());
+        assert!(gaussian(1., 0., sigma).is_nan());
+    }
     assert_eq!(gaussian(40., 0., -1.).to_bits(), (-0.0f64).to_bits());
+    assert!(gaussian(40e-310, 0., -1e-310).is_nan());
+}
+
+#[test]
+fn gaussian_keeps_signed_zeros_and_nonfinite_results() {
+    let max = f64::MAX;
+    let inf = f64::INFINITY;
+    // Overflowed subtraction and far tails must keep the sign of the density.
+    // Infinite scales also need the overflow-safe subtraction for finite inputs.
+    for scale in [0.75, 1., 1f64.next_up(), inf] {
+        for (sigma, zero) in [(scale, 0.0f64), (-scale, -0.0)] {
+            let inputs = [max, -max, 0., f64::NAN];
+            let points = inputs.map(|x| gaussian(x, -max, sigma));
+            assert_eq!(points[0].to_bits(), zero.to_bits());
+            assert_eq!(points[2].to_bits(), zero.to_bits());
+            assert!(points[3].is_nan());
+
+            #[cfg(feature = "rand")]
+            {
+                let normal = Normal(-max, sigma);
+                let vector = normal.pdf_vec(&inputs);
+                for ((&x, expected), batch) in inputs.iter().zip(points).zip(vector) {
+                    let scalar = normal.pdf(x);
+                    if expected.is_nan() {
+                        assert!(scalar.is_nan());
+                        assert!(batch.is_nan());
+                    } else {
+                        assert_eq!(scalar.to_bits(), expected.to_bits());
+                        assert_eq!(batch.to_bits(), expected.to_bits());
+                    }
+                }
+            }
+        }
+    }
+    assert!(gaussian(inf, 0., inf).is_nan());
+    assert!(gaussian(inf, inf, 0.75).is_nan());
+    assert_eq!(gaussian(0., 0., -inf).to_bits(), (-0.0f64).to_bits());
 }
 
 #[cfg(feature = "rand")]
