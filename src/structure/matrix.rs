@@ -2102,6 +2102,54 @@ where
     (data, rows, cols, shape)
 }
 
+fn hadamard_mixed(lhs: &Matrix, rhs: &Matrix) -> Vec<f64> {
+    let (outer, inner) = storage_dims(rhs);
+    // Small operands or a short output stride favor reading RHS sequentially.
+    if lhs.data.len() < 256 || outer < 4 {
+        let mut out = vec![0.0; lhs.data.len()];
+        for (i, src) in rhs.data.chunks_exact(inner).enumerate() {
+            for (j, &y) in src.iter().enumerate() {
+                let k = j * outer + i;
+                out[k] = lhs.data[k] * y;
+            }
+        }
+        return out;
+    }
+
+    // For inputs larger than L1, strides of four 64-byte cache lines or
+    // multiples of that stride can concentrate reads in fewer sets. Reuse
+    // adjacent RHS values on the same visit in that case.
+    const WIDTH: usize = 4;
+    if lhs.data.len() >= 8192 && inner % (WIDTH * 8) == 0 {
+        return hadamard_grouped::<WIDTH>(&lhs.data, &rhs.data, outer, inner);
+    }
+    zip_new(&lhs.data, rhs, false, |x, y| x * y)
+}
+
+fn hadamard_grouped<const WIDTH: usize>(
+    lhs: &[f64],
+    rhs: &[f64],
+    outer: usize,
+    inner: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0; lhs.len()];
+    let group = WIDTH * outer;
+    for (block, (dst, lhs)) in out
+        .chunks_exact_mut(group)
+        .zip(lhs.chunks_exact(group))
+        .enumerate()
+    {
+        let first = block * WIDTH;
+        for (i, src) in rhs.chunks_exact(inner).enumerate() {
+            for (j, &y) in src[first..][..WIDTH].iter().enumerate() {
+                let k = j * outer + i;
+                dst[k] = lhs[k] * y;
+            }
+        }
+    }
+    out
+}
+
 impl MatrixProduct for Matrix {
     fn kronecker(&self, other: &Self) -> Self {
         let (data, row, col, shape) = kron_data(self, other, other.shape);
@@ -2114,7 +2162,22 @@ impl MatrixProduct for Matrix {
     }
 
     fn hadamard(&self, other: &Self) -> Matrix {
-        zip_ref(self, other, |x, y| x * y)
+        if self.shape == other.shape {
+            return zip_ref(self, other, |x, y| x * y);
+        }
+        assert_eq!(self.row, other.row);
+        assert_eq!(self.col, other.col);
+        let data = if self.row <= 1 || self.col <= 1 {
+            zip_new(&self.data, other, true, |x, y| x * y)
+        } else {
+            hadamard_mixed(self, other)
+        };
+        Matrix {
+            data,
+            row: self.row,
+            col: self.col,
+            shape: self.shape,
+        }
     }
 }
 
