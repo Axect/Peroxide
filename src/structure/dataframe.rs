@@ -65,13 +65,14 @@
 //!
 //!     * `at` is simple getter for `Series`. It returns `Scalar`.
 //!     * `as_type` is a method for mutable type casting.
-//!         * All types can be changed to `Str`.
+//!         * Numeric types and `Char` can be changed to `Str`.
 //!         * All integer & float types can be exchanged.
-//!         * `Bool, Char` can be changed to `Str` or `U8` only.
+//!         * `Bool` and `Char` can be changed to `U8`.
 //!         * `U8` can be changed to all types.
 //!     * `select_indices` selects elements by indices, returning a new Series.
 //!     * `to_f64_vec` converts numeric Series to `Vec<f64>` (bridge for statistics).
-//!     * `sum`, `mean`, `var`, `sd` convert to `f64` internally via `to_f64_vec`.
+//!     * `sum` converts each numeric element to `f64` as it accumulates.
+//!       `mean`, `var`, `sd` and `describe` borrow `F64` columns and convert other numeric columns once.
 //!     * `min`, `max` preserve the original type and return `Scalar`. Works on all ordered types including `Char` and `String`.
 //!
 //! ### 3. Example
@@ -958,9 +959,6 @@ fn vtype_to_dtype(dv: netcdf::types::BasicType) -> DType {
         netcdf::types::BasicType::Char => Char,
     }
 }
-
-#[cfg(any(feature = "csv", feature = "nc"))]
-type ColumnSlice<'a, T> = &'a [T];
 
 #[cfg(feature = "nc")]
 fn nc_read_value<T: Numeric + Default + Clone>(
@@ -1956,10 +1954,11 @@ impl DataFrame {
         self.select_range(nrow.saturating_sub(n), nrow)
     }
 
-    /// Return a slice of rows starting at `offset` with the given `length`
+    /// Select up to `length` rows from `offset`, clipped to the frame's row count.
+    /// A nonempty selection must fit every column.
     pub fn slice(&self, offset: usize, length: usize) -> DataFrame {
         let nrow = self.nrow();
-        let end = (offset + length).min(nrow);
+        let end = offset.saturating_add(length).min(nrow);
         self.select_range(offset, end)
     }
 
@@ -2054,10 +2053,11 @@ impl DataFrame {
                 let count = v.len() as f64;
                 let mean = v.mean();
                 let sd = if v.len() > 1 { v.sd() } else { 0.0 };
-                let (min_val, max_val) = v.iter().fold(
-                    (f64::INFINITY, f64::NEG_INFINITY),
-                    |(lo, hi), &x| (lo.min(x), hi.max(x)),
-                );
+                let (min_val, max_val) = v
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
+                        (lo.min(x), hi.max(x))
+                    });
                 result.push(
                     &self.ics[i],
                     Series::new(vec![count, mean, sd, min_val, max_val]),
@@ -2156,7 +2156,7 @@ impl WithCSV for DataFrame {
                         if let Some(value) = values.get(i) {
                             write!(scratch, "{}", value).unwrap();
                         }
-                    }; ColumnSlice);
+                    }; Slice);
                     wtr.write_field(&scratch)?;
                 }
             }
@@ -2220,7 +2220,7 @@ impl WithNetCDF for DataFrame {
                     )?;
                     dtype_match!(N; dtype, v.as_slice(), |values| {
                         var.put_values(values, None, None)
-                    }; ColumnSlice)?;
+                    }; Slice)?;
                 }
                 Str => {
                     let var = &mut f.add_string_variable(h, &[&dim_name])?;

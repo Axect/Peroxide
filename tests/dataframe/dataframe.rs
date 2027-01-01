@@ -166,6 +166,8 @@ fn test_slice_beyond_end() {
     let s = df.slice(2, 100);
     assert_eq!(s.nrow(), 2);
     assert_eq!(s["x"], Series::new(vec![3, 4]));
+    assert_eq!(df.slice(2, usize::MAX), s);
+    assert_eq!(df.slice(usize::MAX, 1), df.head(0));
 }
 
 // =========================================================================
@@ -325,7 +327,10 @@ fn test_stats_empty_and_singleton() {
     let mut df = DataFrame::new(vec![]);
     df.push("one", one);
     df.push("flag", Series::new(vec![false]));
-    assert_eq!(df.describe()["one"], Series::new(vec![1., 42., 0., 42., 42.]));
+    assert_eq!(
+        df.describe()["one"],
+        Series::new(vec![1., 42., 0., 42., 42.])
+    );
     assert_eq!(df.mean().column_names(), vec!["one"]);
 }
 
