@@ -306,9 +306,20 @@ fn sin_pi(x: f64) -> f64 {
 }
 
 /// ln Gamma(2 + e) for |e| <= 1/2.
+///
+/// The even and odd coefficients run as two independent Horner chains in `e^2`,
+/// which halves the dependent latency of the 28-term sum.
 #[inline]
 fn ln_gamma_2(e: f64) -> f64 {
-    e * horner(&LN_GAMMA_2_SERIES, e)
+    let c = &LN_GAMMA_2_SERIES;
+    let e2 = e * e;
+    let mut even = c[26];
+    let mut odd = c[27];
+    for j in (0..13).rev() {
+        even = even * e2 + c[2 * j];
+        odd = odd * e2 + c[2 * j + 1];
+    }
+    e * (even + e * odd)
 }
 
 /// ln Gamma(x) for `x >= 0.5`.
@@ -319,13 +330,18 @@ fn ln_gamma_pos(x: f64) -> f64 {
         ln_gamma_2(e) - e.ln_1p()
     } else if x < 2.5 {
         ln_gamma_2(x - 2.0)
-    } else if x < 3.5 {
-        // x - 1 and x - 3 are exact.
-        (x - 1.0).ln() + ln_gamma_2(x - 3.0)
+    } else if x < 8.0 {
+        // Gamma(x) = (x - 1) ... (y) Gamma(y) with y in [1.5, 2.5); the shifts are
+        // exact and the product of at most six factors is rounded once per factor.
+        let mut y = x - 1.0;
+        let mut p = y;
+        while y >= 2.5 {
+            y -= 1.0;
+            p *= y;
+        }
+        p.ln() + ln_gamma_2(y - 2.0)
     } else if x <= 171.0 && x.fract() == 0.0 {
         FACTORIAL[x as usize - 1].ln()
-    } else if x < 20.0 {
-        gamma_pos(x).ln()
     } else {
         let t = x + LANCZOS_G_MINUS_HALF;
         let l = if x < 1e15 {
@@ -353,8 +369,9 @@ pub fn ln_gamma_approx(z: f64) -> f64 {
         return ln_gamma_pos(z);
     }
     if z > -0.5 {
-        // Gamma(z) = Gamma(2 + z) / (z (1 + z)) without forming 1 + z or 2 + z.
-        return ln_gamma_2(z) - z.ln_1p() - z.abs().ln();
+        // Gamma(z) = Gamma(2 + z) / (z (1 + z)). Rounding 1 + z costs at most
+        // 1.2e-16 absolute against |ln Gamma(z)| > 0.57 here.
+        return ln_gamma_2(z) - (z * (1.0 + z)).abs().ln();
     }
     // Reflection with Gamma(1 - z) = -z Gamma(-z), where -z is exact.
     LN_PI - (z * sin_pi(z)).abs().ln() - ln_gamma_pos(-z)
