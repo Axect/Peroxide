@@ -215,7 +215,7 @@
 use anyhow::{bail, Result};
 
 use crate::traits::math::{LinearOp, Norm, Normed};
-use crate::traits::sugar::{ConvToMat, VecOps};
+use crate::traits::sugar::ConvToMat;
 use crate::util::non_macro::zeros;
 
 // ┌─────────────────────────────────────────────────────────┐
@@ -779,8 +779,12 @@ impl RootFinder<1, 1, (f64, f64)> for FalsePositionMethod {
 ///
 /// # Arguments
 ///
-/// - `max_iter`: Maximum number of iterations
-/// - `tol`: Absolute tolerance
+/// - `max_iter`: Maximum number of updates. Both starting points and the
+///   last update are checked for convergence.
+/// - `tol`: Absolute tolerance on the Euclidean residual norm. Only a
+///   residual below this threshold or an exact zero is success.
+/// - `rtol`: Absolute step threshold for detecting stagnation. A step
+///   below this threshold without convergence returns `NotConverge`.
 ///
 /// # Caution
 ///
@@ -835,10 +839,22 @@ impl<const I: usize, const O: usize> RootFinder<I, O, Intv<I>> for BroydenMethod
         self.tol
     }
     fn find<P: RootFindingProblem<I, O, Intv<I>>>(&self, problem: &P) -> Result<Pt<I>> {
-        // Init state
-        let state = problem.initial_guess();
-        let (mut x0, mut x1) = state;
+        let (mut x0, mut x1) = problem.initial_guess();
+        let check = |x: &Pt<I>, fx: &[f64]| -> Result<bool> {
+            if !x.iter().chain(fx).all(|v| v.is_finite()) {
+                bail!(RootError::NotConverge(*x));
+            }
+            let residual = crate::structure::vector::euclidean_norm(fx);
+            Ok(residual == 0. || residual < self.tol)
+        };
         let mut fx0 = problem.function(x0)?.to_vec();
+        if check(&x0, &fx0)? {
+            return Ok(x0);
+        }
+        let mut fx1 = problem.function(x1)?.to_vec();
+        if check(&x1, &fx1)? {
+            return Ok(x1);
+        }
 
         // Initialize negative inverse jacobian as identity
         // H = -J^{-1}
@@ -848,37 +864,85 @@ impl<const I: usize, const O: usize> RootFinder<I, O, Intv<I>> for BroydenMethod
         }
 
         for _ in 0..self.max_iter {
-            let fx1 = problem.function(x1)?.to_vec();
-            if fx1.norm(Norm::L2) < self.tol {
-                return Ok(x1);
+            let mut dx: Vec<_> = x1.iter().zip(&x0).map(|(a, b)| a - b).collect();
+            let step = dx.norm(Norm::L2);
+            if step == 0. || step < self.rtol || dx.iter().any(|d| !d.is_finite()) {
+                bail!(RootError::NotConverge(x1));
             }
-            let dx = x1
-                .iter()
-                .zip(x0.iter())
-                .map(|(x1, x0)| x1 - x0)
-                .collect::<Vec<_>>();
-            if dx.norm(Norm::L2) < self.rtol {
-                return Ok(x1);
+            let mut df: Vec<_> = fx1.iter().zip(&fx0).map(|(a, b)| a - b).collect();
+            // Start in original units: normalizing each direction by
+            // its largest element can erase their only overlapping terms.
+            let mut right = (&dx.to_row() * &H).data;
+            let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
+            let mut denom = dot(&right, &df);
+            let mut product = H.apply(&df);
+            let mut scale = 1.;
+            // A nonzero subnormal denominator may still give a finite
+            // update, particularly for systems with disparate output units.
+            if denom == 0. || !denom.is_finite() || !product.iter().all(|v| v.is_finite()) {
+                // Both scale factors cancel algebraically from the
+                // rank-one correction, except for dx / scale below.
+                let sx = dx.norm(Norm::LInf);
+                scale = df.norm(Norm::LInf);
+                if scale == 0. || !scale.is_finite() {
+                    bail!(RootError::ZeroSecant(x0, x1));
+                }
+                for v in &mut dx {
+                    *v /= sx;
+                }
+                for v in &mut df {
+                    *v /= scale;
+                }
+                right = (&dx.to_row() * &H).data;
+                denom = dot(&right, &df);
+                product = H.apply(&df);
             }
-            let df = fx1
-                .iter()
-                .zip(fx0.iter())
-                .map(|(fx1, fx0)| fx1 - fx0)
-                .collect::<Vec<_>>();
-
-            let denom = dx.add_v(&H.apply(&df));
-            let right = &dx.to_row() * &H;
-            let num = right.apply(&df)[0];
-
-            let left = denom.div_s(num);
-
-            H = H - left.to_col() * right;
+            if denom == 0. || !denom.is_finite() {
+                bail!(RootError::ZeroSecant(x0, x1));
+            }
+            // Combine the secant terms before multiplying by the row.
+            // Keep the addition error as a second correction: even a
+            // tiny displacement can determine the entire inverse in 1D.
+            for i in 0..I {
+                let s = (x1[i] - x0[i]) / scale;
+                let p = product[i];
+                let sum = s + p;
+                let (hi, lo) = if !sum.is_finite() {
+                    (p, s)
+                } else if p.abs() >= s.abs() {
+                    (sum, (p - sum) + s)
+                } else {
+                    (sum, (s - sum) + p)
+                };
+                let factor = hi / denom;
+                let low = lo / denom;
+                for j in 0..O {
+                    if right[j] == 0. {
+                        continue;
+                    }
+                    let correction = |v: f64, q: f64| {
+                        if q.is_normal() || v == 0. {
+                            q * right[j]
+                        } else {
+                            v * (right[j] / denom)
+                        }
+                    };
+                    H[(i, j)] = (H[(i, j)] - correction(hi, factor)) - correction(lo, low);
+                }
+            }
 
             x0 = x1;
-            fx0 = fx1.clone();
-            let dx_new = H.apply(&fx1);
+            fx0 = fx1;
+            let dx_new = H.apply(&fx0);
             for i in 0..I {
                 x1[i] += dx_new[i];
+            }
+            if !x1.iter().all(|v| v.is_finite()) {
+                bail!(RootError::NotConverge(x0));
+            }
+            fx1 = problem.function(x1)?.to_vec();
+            if check(&x1, &fx1)? {
+                return Ok(x1);
             }
         }
         bail!(RootError::NotConverge(x1));
