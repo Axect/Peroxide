@@ -57,7 +57,9 @@ fn signed_zero_is_a_distinct_trial() -> Result<()> {
             }
         },
     };
-    assert_eq!(bisect(1, 0.).find(&p)?[0].to_bits(), 0);
+    for tol in [0.0, f64::from_bits(1), 1e-12] {
+        assert_eq!(bisect(1, tol).find(&p)?[0].to_bits(), 0);
+    }
     assert_eq!(falsepos(1, 0.).find(&p)?[0].to_bits(), 0);
     Ok(())
 }
@@ -83,6 +85,40 @@ fn bisection_can_replace_an_unordered_endpoint() -> Result<()> {
 
         assert_eq!(bisect(2, 0.0).find(&p)?, [1.5]);
         assert_eq!(*trials.borrow(), [a, b, 1.0, 1.5]);
+    }
+    Ok(())
+}
+
+#[test]
+fn bisection_treats_infinite_trials_as_ordered_with_an_unordered_endpoint() -> Result<()> {
+    for fc in [f64::NEG_INFINITY, f64::INFINITY] {
+        let trials = std::cell::RefCell::new(Vec::new());
+        let p = Bracket {
+            a: 0.0,
+            b: 2.0,
+            f: |x| {
+                trials.borrow_mut().push(x);
+                match x {
+                    0.0 => f64::NAN,
+                    2.0 => 1.0,
+                    1.0 => fc,
+                    1.5 => 0.0,
+                    _ => panic!("unexpected trial {}", x),
+                }
+            },
+        };
+
+        if fc.is_sign_negative() {
+            assert_eq!(bisect(2, 1e-12).find(&p)?, [1.5]);
+            assert_eq!(*trials.borrow(), [0.0, 2.0, 1.0, 1.5]);
+        } else {
+            let err = bisect(2, 1e-12).find(&p).unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<RootError<1>>(),
+                Some(RootError::NoRoot)
+            ));
+            assert_eq!(*trials.borrow(), [0.0, 2.0, 1.0]);
+        }
     }
     Ok(())
 }
