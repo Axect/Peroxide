@@ -7,6 +7,7 @@
 //!   Package for Automatic Integration*, Springer (1983)
 
 use crate::numerical::integral::{gauss_legendre_table, kronrod_table, GKIntegrable};
+use std::convert::TryFrom;
 
 const EPS: f64 = f64::EPSILON;
 
@@ -39,7 +40,8 @@ where
     let center = midpoint(a, b);
     let half = midpoint(-a, b);
 
-    let mut ys: Vec<Y> = nodes.iter().map(|&x| f(center + half * x)).collect();
+    let nodes = <&[f64; 21]>::try_from(nodes).unwrap();
+    let mut ys: [Y; 21] = std::array::from_fn(|i| f(center + half * nodes[i]));
     let result = estimate_from_values(&ys, half);
     let is_finite = result.value.is_finite()
         && [result.error, result.abs, result.asc]

@@ -489,6 +489,7 @@ where
     }
 
     let (g, k) = method.get_gauss_kronrod_order();
+    let rule = GaussKronrodRule::new(g as usize, k as usize);
     let tol = method.get_tol();
     let max_iter = method.get_max_iter();
     let mut I = Y::ZERO;
@@ -496,10 +497,11 @@ where
     S.push((a, b, tol, max_iter));
 
     while let Some((a, b, tol, max_iter)) = S.pop() {
-        let G = gauss_legendre_quadrature(f, g as usize, (a, b));
-        let K = kronrod_quadrature(f, k as usize, (a, b));
+        // The Gauss nodes are Kronrod nodes, so both sums share the evaluations
+        let (G, K, _) = rule.sums(&f, (a, b));
         // The same midpoint as for the nodes, since a + b can overflow
-        let c = center_and_half_width(a, b).0;
+        let (c, half) = center_and_half_width(a, b);
+        let (G, K): (Y, Y) = (G * half, K * half);
         let tol_curr = if method.is_relative() {
             tol * G.gk_norm()
         } else {
@@ -824,11 +826,7 @@ where
     Y: GLKIntegrable,
 {
     let (a, x) = gauss_legendre_table(n);
-    let mut s = Y::ZERO;
-    for i in 0..a.len() {
-        s = s + f(x[i]) * a[i];
-    }
-    s
+    x.iter().zip(a).fold(Y::ZERO, |s, (&x, &a)| s + f(x) * a)
 }
 
 pub(crate) fn gauss_legendre_table(n: usize) -> (&'static [f64], &'static [f64]) {
@@ -911,11 +909,7 @@ where
     Y: GLKIntegrable,
 {
     let (a, x) = kronrod_table(n);
-    let mut s = Y::ZERO;
-    for i in 0..a.len() {
-        s = s + f(x[i]) * a[i];
-    }
-    s
+    x.iter().zip(a).fold(Y::ZERO, |s, (&x, &a)| s + f(x) * a)
 }
 
 pub(crate) fn kronrod_table(n: usize) -> (&'static [f64], &'static [f64]) {
