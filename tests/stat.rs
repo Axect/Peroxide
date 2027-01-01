@@ -162,6 +162,28 @@ fn test_lm_underdetermined_min_norm() {
     assert!(coef[(1, 0)].abs() < 1e-150, "{:?}", coef);
     assert_eq!(coef[(2, 0)], 0.0, "{:?}", coef);
 
+    // Constant column next to a large one: its null-space component is small relative to
+    // the largest mean but must be kept. y = 2: intercept = slope_2 = 1
+    let x = matrix(vec![1e16, 1e16 + 2.0, 1e16 + 4.0, 1.0, 1.0, 1.0], 3, 2, Col);
+    for input in [x.clone(), x.change_shape()] {
+        let coef = lm(&input, &matrix(vec![2.0; 3], 3, 1, Col));
+        for (i, c) in [1.0, 0.0, 1.0].iter().enumerate() {
+            assert!((coef[(i, 0)] - c).abs() < 1e-12, "{:?}", coef);
+        }
+    }
+    // Same with 1024 rows alternating 0 and 2^40: minimum norm (0.5, 0, 0.5)
+    let h = 2f64.powi(39);
+    let data: Vec<f64> = (0..1024)
+        .flat_map(|i| [if i % 2 == 0 { 0.0 } else { 2.0 * h }, 1.0])
+        .collect();
+    let x = matrix(data, 1024, 2, Row);
+    for input in [x.clone(), x.change_shape()] {
+        let coef = lm(&input, &matrix(vec![1.0; 1024], 1024, 1, Col));
+        for (i, c) in [0.5, 0.0, 0.5].iter().enumerate() {
+            assert!((coef[(i, 0)] - c).abs() < 1e-12, "{:?}", coef);
+        }
+    }
+
     // Duplicated huge column: the mean lies in the row space, so no correction and no 0/0
     let xs = [1e200, 2e200, 3e200];
     let mut dup = xs.to_vec();

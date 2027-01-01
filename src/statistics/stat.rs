@@ -815,7 +815,16 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         for g_j in g.iter_mut() {
             *g_j /= h;
         }
-        let g_max_before = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
+        // Componentwise magnitude of the projection, |g_j| + sum_i |v_ij| (|v_i^T g| +
+        // |v_i|^T |g|), which bounds the rounding error of each projected component
+        let mut bound: Vec<f64> = g.iter().map(|g_j| g_j.abs()).collect();
+        for v in &v_kept {
+            let proj = dot_f64_unrolled(v, &g).abs()
+                + v.iter().zip(&g).map(|(v_j, g_j)| (v_j * g_j).abs()).sum::<f64>();
+            for (b_j, v_j) in bound.iter_mut().zip(v) {
+                *b_j += v_j.abs() * proj;
+            }
+        }
         // Project twice, since a large mean leaves a small remainder after one pass
         for _ in 0..2 {
             for v in &v_kept {
@@ -825,13 +834,16 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
                 }
             }
         }
-        let mut g_max = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
-        // A remainder at the rounding level of the projection means mean(x) lies in the
-        // kept subspace: the centered coefficients are already the minimum-norm solution
-        if g_max <= 16f64 * m.max(n) as f64 * f64::EPSILON * g_max_before {
-            g.iter_mut().for_each(|g_j| *g_j = 0f64);
-            g_max = 0f64;
+        // A component within the rounding level of its projection is zero: a mean lying in
+        // the kept subspace needs no correction. A component that is small only relative
+        // to the largest mean can still be significant, so the screen is componentwise.
+        let eps_level = 16f64 * m.max(n) as f64 * f64::EPSILON;
+        for (g_j, b_j) in g.iter_mut().zip(&bound) {
+            if g_j.abs() <= eps_level * b_j {
+                *g_j = 0f64;
+            }
         }
+        let g_max = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
         // max |w| = h g_max, compared without forming the product
         let large = g_max > 1f64 / h;
         let u: Vec<f64> = if large {
@@ -864,7 +876,8 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
     coef
 }
 
-/// `x * 2^e` for `|e| <= 1023` in two exact steps, so that no factor is subnormal or infinite
+/// `x * 2^e` for `|e| <= 1023`, applied in two steps to keep both factors finite and normal.
+/// The result remains subject to the floating-point range.
 fn lm_scale2(x: f64, e: i32) -> f64 {
     let half = e / 2;
     x * 2f64.powi(half) * 2f64.powi(e - half)
