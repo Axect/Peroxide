@@ -2862,3 +2862,6 @@ impl WithParquet for DataFrame {
         Ok(DataFrame { data, ics })
     }
 }
+
+#[cfg(feature = "fits")]
+mod fits_io;

@@ -119,6 +119,7 @@ O3-mkl        = ["O3", "blas-src/intel-mkl-dynamic-parallel", "lapack-src/intel-
 O3-netlib     = ["O3", "blas-src/netlib",     "lapack-src/netlib"]
 plot = ["pyo3"]
 nc = ["netcdf"]
+fits = []
 parquet = ["dep:parquet", "arrow", "indexmap"]
 num-complex = ["num-complex/std"]
 rustfft = ["dep:rustfft", "complex"]
