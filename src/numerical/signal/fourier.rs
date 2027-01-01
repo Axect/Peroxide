@@ -4,25 +4,44 @@ use num_complex::Complex64 as C;
 
 // Keep the last two axis lengths per thread so rectangular transforms reuse
 // both plans. Don't retain large work buffers after an occasional long FFT.
-fn with_plan(n: usize, run: impl FnOnce(&mut Plan)) {
+const CACHE_LIMIT: usize = 16384;
+
+struct Workspace {
+    n: usize,
+    plan: Plan,
+    // Shared by column gathers and packed 1D products, never both at once.
+    buffer: Vec<C>,
+}
+
+impl Workspace {
+    fn new(n: usize) -> Self {
+        Self {
+            n,
+            plan: Plan::new(n),
+            buffer: Vec::new(),
+        }
+    }
+}
+
+fn with_plan<R>(n: usize, run: impl FnOnce(&mut Workspace) -> R) -> R {
     thread_local! {
-        static PLANS: std::cell::RefCell<Vec<(usize, Plan)>> = const {
+        static PLANS: std::cell::RefCell<Vec<Workspace>> = const {
             std::cell::RefCell::new(Vec::new())
         };
     }
-    if n > 16384 {
-        return run(&mut Plan::new(n));
+    if n > CACHE_LIMIT {
+        return run(&mut Workspace::new(n));
     }
     PLANS.with(|cache| {
         let mut plans = cache.borrow_mut();
-        if let Some(i) = plans.iter().position(|(size, _)| *size == n) {
+        if let Some(i) = plans.iter().position(|w| w.n == n) {
             plans.swap(0, i);
         } else {
             plans.truncate(1);
-            plans.insert(0, (n, Plan::new(n)));
+            plans.insert(0, Workspace::new(n));
         }
-        run(&mut plans[0].1);
-    });
+        run(&mut plans[0])
+    })
 }
 #[cfg(feature = "rustfft")]
 struct Plan {
@@ -46,6 +65,7 @@ impl Plan {
 #[cfg(not(feature = "rustfft"))]
 struct Plan {
     roots: Vec<C>,
+    swaps: Option<Vec<(u16, u16)>>,
     #[cfg(feature = "num-complex")]
     chirp: Option<Chirp>,
 }
@@ -74,6 +94,15 @@ impl Plan {
         let roots: Vec<_> = (0..size / 2)
             .map(|k| phase(-std::f64::consts::TAU * k as f64 / size as f64))
             .collect();
+        // Cached Bluestein transforms pad to at most twice CACHE_LIMIT.
+        let swaps = (n <= CACHE_LIMIT).then(|| {
+            debug_assert!(size <= u16::MAX as usize);
+            let mut pairs = Vec::with_capacity(size / 2);
+            for (i, j) in bit_reversals(size) {
+                pairs.push((i as u16, j as u16));
+            }
+            pairs
+        });
         // Bluestein: exp(-2πijk/n) = c[j] c[k] conj(c[j-k]). Reduce
         // squares modulo 2n before converting to floating point.
         #[cfg(feature = "num-complex")]
@@ -90,7 +119,7 @@ impl Plan {
                 kernel[k] = factors[k].conj();
                 kernel[size - k] = kernel[k];
             }
-            radix2(&mut kernel, &roots);
+            radix2(&mut kernel, &roots, swaps.as_deref());
             Chirp {
                 factors,
                 kernel,
@@ -99,6 +128,7 @@ impl Plan {
         });
         Self {
             roots,
+            swaps,
             #[cfg(feature = "num-complex")]
             chirp,
         }
@@ -116,31 +146,47 @@ impl Plan {
                 work[i] = data[i] * factors[i];
             }
             work[data.len()..].fill(C::default());
-            radix2(work, &self.roots);
+            radix2(work, &self.roots, self.swaps.as_deref());
             for (x, y) in work.iter_mut().zip(kernel) {
                 *x = (*x * *y).conj();
             }
-            radix2(work, &self.roots);
+            radix2(work, &self.roots, self.swaps.as_deref());
             for i in 0..data.len() {
                 data[i] = factors[i] * work[i].conj() / work.len() as f64;
             }
             return;
         }
-        radix2(data, &self.roots);
+        radix2(data, &self.roots, self.swaps.as_deref());
     }
 }
 
 #[cfg(not(feature = "rustfft"))]
-fn radix2(data: &mut [C], roots: &[C]) {
+fn bit_reversals(n: usize) -> impl Iterator<Item = (usize, usize)> {
+    (1..n).filter_map(move |i| {
+        let j = i.reverse_bits() >> (usize::BITS - n.trailing_zeros());
+        (i < j).then_some((i, j))
+    })
+}
+
+#[cfg(not(feature = "rustfft"))]
+fn radix2(data: &mut [C], roots: &[C], swaps: Option<&[(u16, u16)]>) {
     let n = data.len();
     debug_assert!(n.is_power_of_two());
-    for i in 1..n {
-        let j = i.reverse_bits() >> (usize::BITS - n.trailing_zeros());
-        if i < j {
+    if let Some(pairs) = swaps {
+        for &(i, j) in pairs {
+            data.swap(i as usize, j as usize);
+        }
+    } else {
+        for (i, j) in bit_reversals(n) {
             data.swap(i, j);
         }
     }
-    for level in 1..=n.trailing_zeros() {
+    for pair in data.chunks_exact_mut(2) {
+        let t = pair[1] * roots[0];
+        pair[1] = pair[0] - t;
+        pair[0] += t;
+    }
+    for level in 2..=n.trailing_zeros() {
         let width = 1 << level;
         for block in data.chunks_exact_mut(width) {
             let (left, right) = block.split_at_mut(width / 2);
@@ -213,7 +259,7 @@ impl Plan {
 pub fn fft<T: Copy + Into<C>>(samples: &[T]) -> Vec<C> {
     let mut out: Vec<_> = samples.iter().copied().map(Into::into).collect();
     if out.len() > 1 {
-        with_plan(out.len(), |plan| plan.forward(&mut out));
+        with_plan(out.len(), |w| w.plan.forward(&mut out));
     }
     out
 }
@@ -223,7 +269,7 @@ pub fn fft<T: Copy + Into<C>>(samples: &[T]) -> Vec<C> {
 pub fn ifft(spectrum: &[C]) -> Vec<C> {
     let mut out = spectrum.to_vec();
     if out.len() > 1 {
-        with_plan(out.len(), |plan| plan.inverse(&mut out));
+        with_plan(out.len(), |w| w.plan.inverse(&mut out));
     }
     out
 }
@@ -250,26 +296,36 @@ fn transform2(input: &ComplexMatrix, transform: fn(&mut Plan, &mut [C])) -> Comp
         crate::structure::matrix::Shape::Row => (input.row, input.col),
         crate::structure::matrix::Shape::Col => (input.col, input.row),
     };
-    axes(&mut out.data, rows, cols, transform);
+    axes(&mut out.data, rows, cols, rows, transform);
     out
 }
 
-fn axes(data: &mut [C], rows: usize, cols: usize, transform: fn(&mut Plan, &mut [C])) {
+fn axes(
+    data: &mut [C],
+    rows: usize,
+    cols: usize,
+    active_rows: usize,
+    transform: fn(&mut Plan, &mut [C]),
+) {
     if cols > 1 {
-        with_plan(cols, |plan| {
-            for row in data.chunks_exact_mut(cols) {
-                transform(plan, row);
+        with_plan(cols, |w| {
+            for row in data[..active_rows * cols].chunks_exact_mut(cols) {
+                transform(&mut w.plan, row);
             }
         });
     }
     if rows > 1 {
-        with_plan(rows, |plan| {
-            let mut line = vec![C::default(); rows];
+        with_plan(rows, |w| {
+            if cols == 1 {
+                return transform(&mut w.plan, data);
+            }
+            let line = &mut w.buffer;
+            line.resize(rows, C::default());
             for j in 0..cols {
                 for (i, z) in line.iter_mut().enumerate() {
                     *z = data[i * cols + j];
                 }
-                transform(plan, &mut line);
+                transform(&mut w.plan, line);
                 for (i, &z) in line.iter().enumerate() {
                     data[i * cols + j] = z;
                 }
@@ -366,31 +422,52 @@ pub(super) fn packed(
     if f64::EPSILON * levels * ra * rb > 1e-3 {
         return None;
     }
-    let mut z = Vec::new();
-    z.try_reserve_exact(size).ok()?;
-    z.resize(size, C::default());
-    for (row, input) in z.chunks_exact_mut(cols).zip(a.chunks_exact(ac)) {
-        for (v, &x) in row.iter_mut().zip(input) {
-            v.re = x * sa.recip();
-        }
-    }
-    for (row, input) in z.chunks_exact_mut(cols).zip(b.chunks_exact(bc)) {
-        for (v, &x) in row.iter_mut().zip(input) {
-            v.im = x * sb.recip();
-        }
-    }
-    if rows == 1 {
-        with_plan(cols, |plan| {
-            plan.forward(&mut z);
-            multiply_spectra(&mut z, rows, cols);
-            plan.forward(&mut z);
-        });
-    } else {
-        axes(&mut z, rows, cols, Plan::forward);
-        multiply_spectra(&mut z, rows, cols);
-        axes(&mut z, rows, cols, Plan::forward);
-    }
     let restore = sa * sb / size as f64;
+    let pack = |z: &mut Vec<C>| {
+        z.clear();
+        z.try_reserve_exact(size).ok()?;
+        z.resize(size, C::default());
+        for (row, input) in z.chunks_exact_mut(cols).zip(a.chunks_exact(ac)) {
+            for (v, &x) in row.iter_mut().zip(input) {
+                v.re = x * sa.recip();
+            }
+        }
+        for (row, input) in z.chunks_exact_mut(cols).zip(b.chunks_exact(bc)) {
+            for (v, &x) in row.iter_mut().zip(input) {
+                v.im = x * sb.recip();
+            }
+        }
+        Some(())
+    };
+    let mut z = Vec::new();
+    if rows == 1 {
+        // Reserve oversized buffers before constructing an uncached plan.
+        if cols > CACHE_LIMIT {
+            z.try_reserve_exact(size).ok()?;
+        }
+        return with_plan(cols, |w| {
+            let z = if cols > CACHE_LIMIT {
+                &mut z
+            } else {
+                &mut w.buffer
+            };
+            pack(z)?;
+            w.plan.forward(z);
+            multiply_spectra(z, rows, cols);
+            w.plan.forward(z);
+            Some(
+                z[left..left + width]
+                    .iter()
+                    .map(|v| v.re * restore)
+                    .collect(),
+            )
+        });
+    }
+    pack(&mut z)?;
+    // Padded rows are zero only before the first transform.
+    axes(&mut z, rows, cols, ar.max(br), Plan::forward);
+    multiply_spectra(&mut z, rows, cols);
+    axes(&mut z, rows, cols, rows, Plan::forward);
     let mut result = Vec::with_capacity(height * width);
     for row in z.chunks_exact(cols).skip(top).take(height) {
         result.extend(row[left..left + width].iter().map(|v| v.re * restore));
