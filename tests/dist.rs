@@ -551,6 +551,64 @@ fn student_t_cdf_large_nu() {
 }
 
 #[test]
+fn pdf_vec_cdf_vec_match_scalar() {
+    // pdf_vec hoists the normalizing constants; the values must stay bit for bit
+    // those of pdf, on and off the support and for non-finite points
+    let xs = [
+        f64::NEG_INFINITY,
+        -1e300,
+        -3.0,
+        -1.0,
+        -0.0,
+        0.0,
+        5e-324,
+        0.25,
+        1.0,
+        2.0,
+        7.0,
+        1e300,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    let same = |a: &[f64], b: &[f64]| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(p, q)| p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan()))
+    };
+    for d in [
+        Uniform(0.0, 2.0),
+        Binomial(10, 0.3),
+        Binomial(5, 0.0),
+        Normal(1.0, 2.0),
+        Beta(0.5, 3.0),
+        Beta(1.0, 1.0),
+        Gamma(3.0, 0.5),
+        Gamma(0.5, 2.0),
+        LogNormal(0.0, 1.0),
+    ] {
+        let pdf: Vec<f64> = xs.iter().map(|&x| d.pdf(x)).collect();
+        let cdf: Vec<f64> = xs.iter().map(|&x| d.cdf(x)).collect();
+        assert!(same(&d.pdf_vec(&xs), &pdf), "{d:?}");
+        assert!(same(&d.cdf_vec(&xs), &cdf), "{d:?}");
+    }
+    for d in [
+        Bernoulli(0.3),
+        StudentT(3.0),
+        StudentT(1e-4),
+        StudentT(2f64.powi(56)),
+        StudentT(f64::INFINITY),
+        StudentT(-1.0),
+    ] {
+        let pdf: Vec<f64> = xs.iter().map(|&x| d.pdf(x)).collect();
+        let cdf: Vec<f64> = xs.iter().map(|&x| d.cdf(x)).collect();
+        assert!(same(&d.pdf_vec(&xs), &pdf), "{d:?}");
+        assert!(same(&d.cdf_vec(&xs), &cdf), "{d:?}");
+    }
+    assert!(Normal(0.0, 1.0).pdf_vec(&[]).is_empty());
+}
+
+#[test]
 fn normal_lognormal_lower_tail() {
     // Reference: mpmath at 50 digits. 0.5 (1 + erf) rounded these to 0
     let rel = |p: f64, e: f64| (p / e - 1f64).abs();
