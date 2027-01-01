@@ -82,7 +82,15 @@ fn hadamard_mixed_layout_preserves_ieee_values() {
         f64::NEG_INFINITY,
         f64::from_bits(1),
     ];
-    for (r, c) in [(7, 11), (96, 128), (35, 37)] {
+    for (r, c) in [
+        (7, 11),
+        (96, 128),
+        (35, 37),
+        (3, 513),
+        (513, 3),
+        (1, 513),
+        (513, 1),
+    ] {
         let a = matrix(
             (0..r * c).map(|i| values[i % values.len()]).collect(),
             r,
@@ -104,9 +112,17 @@ fn hadamard_mixed_layout_preserves_ieee_values() {
                     let expected = lhs[(i, j)] * rhs[(i, j)];
                     let actual = got[(i, j)];
                     if expected.is_nan() {
-                        assert!(actual.is_nan(), "{r}x{c} ({i}, {j})");
+                        assert!(actual.is_nan(), "{}x{} ({}, {})", r, c, i, j);
                     } else {
-                        assert_eq!(actual.to_bits(), expected.to_bits(), "{r}x{c} ({i}, {j})");
+                        assert_eq!(
+                            actual.to_bits(),
+                            expected.to_bits(),
+                            "{}x{} ({}, {})",
+                            r,
+                            c,
+                            i,
+                            j
+                        );
                     }
                 }
             }
