@@ -31,6 +31,45 @@ fn beta_avoids_cancelling_large_log_gamma_terms() {
 }
 
 #[test]
+fn small_noninteger_shapes_keep_full_precision() {
+    // mpmath, 50 decimal digits.
+    for (a, b, reference) in [
+        (1.5, 2.25, 0.2270179700685818),
+        (0.1, 0.2, 14.59937149276483),
+        (0.5, 0.5, std::f64::consts::PI),
+        (2.5, 7.5, 0.006854976645863959),
+        (7.9, 7.99, 2.1044452817242284e-05),
+        (1e-3, 7.5, 997.4799582627887),
+        (1e-8, 0.3, 100000002.92530854),
+        (1e-300, 1e-300, 1.9999999999999998e300),
+        (1e-300, 2.5, 9.999999999999999e299),
+        (0.25, 8f64.next_down(), 2.1814656472668643),
+        (3.75, 6.125, 0.002400194318932302),
+    ] {
+        let v = beta(a, b);
+        assert_eq!(v, beta(b, a));
+        assert!(
+            (v / reference - 1.).abs() < 1e-14,
+            "B({}, {}) = {}",
+            a,
+            b,
+            v
+        );
+    }
+    // Individual Lanczos sums overflow here even when B is finite.
+    for (x, y, want) in [
+        (1e-308, 2.5, 1e308),
+        (1e-308, 2e-308, 1.5e308),
+        (1e-305, 1e-305, 2e305),
+    ] {
+        assert!((beta(x, y) / want - 1.).abs() < 1e-14);
+        assert_eq!(beta(x, y), beta(y, x));
+    }
+    assert_eq!(beta(1e-308, 1e-308), f64::INFINITY);
+    assert_eq!(beta(5e-324, 2.5), f64::INFINITY);
+}
+
+#[test]
 fn short_integer_shapes_match_the_factorial_identity() {
     // (k-1)! 19! / (k+19)! from exact integer factorials.
     for (k, expected) in [
