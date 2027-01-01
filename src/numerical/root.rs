@@ -548,13 +548,38 @@ fn bisection_midpoint(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Regula falsi point `(a fb - b fa) / (fb - fa)` written as a convex
-/// combination of `a` and `b`, which avoids overflow of `a fb`, `b fa` and `fb - fa`
+/// `f0 / (f0 - f1)` without overflow of the difference
+#[inline]
+fn secant_weight(f0: f64, f1: f64) -> f64 {
+    let d = f0 - f1;
+    if d.is_finite() {
+        f0 / d
+    } else {
+        1.0 / (1.0 - f1 / f0)
+    }
+}
+
+/// `x0 + (x1 - x0) * s` without overflow of the difference
+#[inline]
+fn secant_step(x0: f64, x1: f64, s: f64) -> f64 {
+    let d = x1 - x0;
+    if d.is_finite() {
+        x0 + d * s
+    } else {
+        x0 + (x1 * s - x0 * s)
+    }
+}
+
+/// Regula falsi point `(a fb - b fa) / (fb - fa)` written as a step from the
+/// endpoint with the smaller residual, so the small weight is never rounded away
+/// and `a fb`, `b fa`, `fb - fa`, `b - a` cannot overflow
 #[inline]
 fn false_position_point(a: f64, b: f64, fa: f64, fb: f64) -> f64 {
-    // weight on `a`: fb / (fb - fa) = 1 / (1 - fa / fb), in [0, 1] for opposite signs
-    let t = 1.0 / (1.0 - fa / fb);
-    a * t + b * (1.0 - t)
+    if fa.abs() <= fb.abs() {
+        secant_step(a, b, secant_weight(fa, fb))
+    } else {
+        secant_step(b, a, secant_weight(fb, fa))
+    }
 }
 
 // ┌─────────────────────────────────────────────────────────┐
@@ -661,21 +686,26 @@ impl RootFinder<1, 1, f64> for NewtonMethod {
     }
     fn find<P: RootFindingProblem<1, 1, f64>>(&self, problem: &P) -> Result<[f64; 1]> {
         let mut x = problem.initial_guess();
+        let mut f = single_function!(problem, x);
 
         for _ in 0..self.max_iter {
-            let f = single_function!(problem, x);
-            let df = single_derivative!(problem, x);
-
             if is_scalar_root(f, self.tol) {
                 return Ok([x]);
-            } else if df == 0.0 {
-                bail!(RootError::ZeroDerivative([x]));
-            } else {
-                x -= f / df;
             }
+            // The derivative is only needed when an update is taken
+            let df = single_derivative!(problem, x);
+            if df == 0.0 {
+                bail!(RootError::ZeroDerivative([x]));
+            }
+            x -= f / df;
+            if !x.is_finite() {
+                // A non-finite iterate is never a root and cannot recover
+                bail!(RootError::NotConverge([x]));
+            }
+            f = single_function!(problem, x);
         }
-        // Test the iterate produced by the last update
-        if is_scalar_root(single_function!(problem, x), self.tol) {
+        // `f` belongs to the iterate produced by the last update
+        if is_scalar_root(f, self.tol) {
             return Ok([x]);
         }
         bail!(RootError::NotConverge([x]));
@@ -736,7 +766,11 @@ impl RootFinder<1, 1, (f64, f64)> for SecantMethod {
 
             let f0_old = f0;
             f0 = f1;
-            (x0, x1) = (x1, x1 - f1 * (x1 - x0) / (f1 - f0_old))
+            (x0, x1) = (x1, secant_step(x1, x0, secant_weight(f1, f0_old)));
+            if !x1.is_finite() {
+                // A non-finite iterate is never a root and cannot recover
+                bail!(RootError::NotConverge([x1]));
+            }
         }
         // Test the iterate produced by the last update
         if is_scalar_root(single_function!(problem, x1), self.tol) {

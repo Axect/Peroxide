@@ -101,6 +101,127 @@ fn false_position_point_does_not_overflow() -> Result<()> {
     };
     let x = falsepos(200, 1e294).find(&p)?[0];
     assert!(x.is_finite() && ((x - root) / root).abs() < 1e-13, "{}", x);
+    // fb - fa and b - a both overflow
+    let q = Bracket {
+        f: |x: f64| x - 1.0,
+        a: -1.7e308,
+        b: 1e308,
+    };
+    let x = falsepos(200, 1e-9).find(&q)?[0];
+    assert!((x - 1.0).abs() < 1e-9, "{}", x);
+    Ok(())
+}
+
+// A tiny residual at one endpoint and a huge one at the other: the small
+// weight on the far endpoint must not be rounded away.
+#[test]
+fn false_position_keeps_small_weight_on_far_endpoint() -> Result<()> {
+    let p = Bracket {
+        f: |x: f64| x - 1.0,
+        a: 0.0,
+        b: 1e100,
+    };
+    let x = falsepos(100, 1e-9).find(&p)?[0];
+    assert!((x - 1.0).abs() < 1e-9, "{}", x);
+    let q = Bracket {
+        f: |x: f64| x - 1.0,
+        a: 1e100,
+        b: 0.0,
+    };
+    let x = falsepos(100, 1e-9).find(&q)?[0];
+    assert!((x - 1.0).abs() < 1e-9, "{}", x);
+    Ok(())
+}
+
+// f1 * (x1 - x0) and x1 - x0 overflowed for a start pair spanning the f64 range.
+#[test]
+fn secant_step_does_not_overflow() -> Result<()> {
+    let p = Bracket {
+        f: |x: f64| x - 1.0,
+        a: -1e308,
+        b: 1e308,
+    };
+    let x = SecantMethod {
+        max_iter: 100,
+        tol: 1e-9,
+    }
+    .find(&p)?[0];
+    assert!((x - 1.0).abs() < 1e-9, "{}", x);
+    Ok(())
+}
+
+// Exact review counterexample: the first interpolation point is the root 1.
+#[test]
+fn false_position_first_point_exact_for_linear() -> Result<()> {
+    let f = |x: f64| x - 1.0;
+    let big = 2f64.powi(60);
+    for (a, b) in [(0.0, big), (big, 0.0)] {
+        assert_eq!(falsepos(1, 1e-12).find(&Bracket { f, a, b })?, [1.0]);
+    }
+    Ok(())
+}
+
+fn is_not_converge(r: Result<[f64; 1]>) -> bool {
+    matches!(
+        r.unwrap_err().downcast_ref::<RootError<1>>(),
+        Some(RootError::NotConverge(_))
+    )
+}
+
+// f(inf) = 0, but an infinite iterate must never be returned as a root.
+#[test]
+fn open_methods_reject_infinite_iterates() {
+    let recip = |x: f64| 1.0 / x;
+    for max_iter in [1, 10] {
+        let secant = SecantMethod { max_iter, tol: 0.0 };
+        let p = Bracket {
+            f: |x: f64| 2.0 / (1.0 + x / 1e308),
+            a: 1e308,
+            b: 0.0,
+        };
+        assert!(is_not_converge(secant.find(&p)));
+        let p = Bracket {
+            f: recip,
+            a: 2f64.powi(600),
+            b: 2f64.powi(-600),
+        };
+        assert!(secant.find(&p).is_err());
+        let q = Start {
+            f: |x: f64| 2.0 / (1.0 + x / 1e308),
+            df: |_| -1e-308,
+            x0: 0.0,
+        };
+        assert!(is_not_converge(
+            NewtonMethod { max_iter, tol: 0.0 }.find(&q)
+        ));
+    }
+}
+
+// The derivative is not needed (and may fail) at a point that already is a root.
+#[test]
+fn newton_skips_derivative_at_root() -> Result<()> {
+    struct AtRoot;
+    impl RootFindingProblem<1, 1, f64> for AtRoot {
+        fn function(&self, x: [f64; 1]) -> Result<[f64; 1]> {
+            Ok([x[0] - 0.5])
+        }
+        fn initial_guess(&self) -> f64 {
+            0.5
+        }
+        fn derivative(&self, _x: [f64; 1]) -> Result<Jaco<1, 1>> {
+            anyhow::bail!("derivative unavailable")
+        }
+    }
+    for max_iter in [0, 1, 100] {
+        assert_eq!(
+            NewtonMethod {
+                max_iter,
+                tol: 1e-12
+            }
+            .find(&AtRoot)?,
+            [0.5]
+        );
+    }
     Ok(())
 }
 
