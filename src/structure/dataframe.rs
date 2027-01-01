@@ -332,8 +332,6 @@ use arrow::datatypes::{
 #[cfg(feature = "parquet")]
 use indexmap::IndexMap;
 use std::cmp::{max, min};
-#[cfg(feature = "csv")]
-use std::collections::HashMap;
 #[cfg(any(feature = "csv", feature = "nc", feature = "parquet"))]
 use std::error::Error;
 use std::fmt;
@@ -344,23 +342,20 @@ use DType::{Bool, Char, Str, F32, F64, I16, I32, I64, I8, ISIZE, U16, U32, U64, 
 
 #[cfg(feature = "parquet")]
 use arrow::{
-    array::{Array, BooleanArray, PrimitiveArray, StringArray},
+    array::{
+        Array, ArrayBuilder, ArrayRef, BooleanArray, PrimitiveArray, StringArray, StringBuilder,
+    },
     datatypes::{DataType, Field, Schema},
 };
 #[cfg(feature = "csv")]
 use csv::{ReaderBuilder, WriterBuilder};
 #[cfg(feature = "nc")]
-use netcdf::{
-    types::VariableType,
-    variable::{Variable, VariableMut},
-    Numeric,
-};
+use netcdf::{types::VariableType, variable::Variable, Numeric};
 #[cfg(feature = "parquet")]
 use parquet::{
     arrow::arrow_reader::ParquetRecordBatchReaderBuilder,
     arrow::arrow_writer::compute_leaves,
     arrow::arrow_writer::get_column_writers,
-    arrow::arrow_writer::ArrowLeafColumn,
     arrow::ArrowSchemaConverter,
     basic::Compression,
     file::properties::WriterProperties,
@@ -964,10 +959,8 @@ fn vtype_to_dtype(dv: netcdf::types::BasicType) -> DType {
     }
 }
 
-#[cfg(feature = "nc")]
-fn nc_put_value<T: Numeric>(var: &mut VariableMut, v: Vec<T>) -> Result<(), netcdf::error::Error> {
-    var.put_values(&v, None, None)
-}
+#[cfg(any(feature = "csv", feature = "nc"))]
+type ColumnSlice<'a, T> = &'a [T];
 
 #[cfg(feature = "nc")]
 fn nc_read_value<T: Numeric + Default + Clone>(
@@ -980,18 +973,32 @@ where
     let mut v = v;
     v.resize_with(val.len(), Default::default);
     val.values_to(&mut v, None, None)?;
-    Ok(Series::new(v.clone()))
+    Ok(Series::new(v))
+}
+
+#[cfg(feature = "nc")]
+fn nc_read_column(v: &Variable) -> Result<Series, netcdf::error::Error> {
+    let kind = v.vartype();
+    if kind.is_string() {
+        let data = (0..v.len())
+            .map(|i| v.string_value(Some(&[i])))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Series::new(data))
+    } else {
+        let dtype = vtype_to_dtype(kind.as_basic().unwrap());
+        dtype_match!(N; dtype, vec![], |vec| nc_read_value(v, vec); Vec)
+    }
 }
 
 #[cfg(feature = "parquet")]
 fn dtype_to_arrow(dt: DType) -> DataType {
     match dt {
-        USIZE => DataType::UInt64,
+        USIZE => panic!("Can't convert to U64 vector"),
         U8 => DataType::UInt8,
         U16 => DataType::UInt16,
         U32 => DataType::UInt32,
         U64 => DataType::UInt64,
-        ISIZE => DataType::Int64,
+        ISIZE => panic!("Can't convert to I64 vector"),
         I8 => DataType::Int8,
         I16 => DataType::Int16,
         I32 => DataType::Int32,
@@ -1005,68 +1012,60 @@ fn dtype_to_arrow(dt: DType) -> DataType {
 }
 
 #[cfg(feature = "parquet")]
-fn arrow_to_dtype(dt: DataType) -> DType {
-    match dt {
-        DataType::Boolean => Bool,
-        DataType::Int8 => I8,
-        DataType::Int16 => I16,
-        DataType::Int32 => I32,
-        DataType::Int64 => I64,
-        DataType::UInt8 => U8,
-        DataType::UInt16 => U16,
-        DataType::UInt32 => U32,
-        DataType::UInt64 => U64,
-        // DataType::Float16 => DType::F16,
-        DataType::Float32 => F32,
-        DataType::Float64 => F64,
-        DataType::Utf8 => Str,
-        _ => unimplemented!(),
+fn arrow_column(series: &Series, rows: usize) -> ArrayRef {
+    macro_rules! primitive {
+        ($ty:ty) => {{
+            let values: &[_] = series.as_slice();
+            let mut data = Vec::with_capacity(rows);
+            data.extend_from_slice(values);
+            data.resize(rows, Default::default());
+            Arc::new(PrimitiveArray::<$ty>::new(data.into(), None))
+        }};
     }
-}
 
-#[cfg(feature = "parquet")]
-macro_rules! dtype_case_to_arrow {
-    ($ty:ty, $to_arr:expr, $value:expr, $chunk_vec:expr; $length:expr) => {{
-        let v: Vec<$ty> = $value;
-        let v_wrap = (0usize..$length)
-            .map(|i| {
-                if i < v.len() {
-                    Some(v[i].clone())
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        let arr = $to_arr(v_wrap);
-        $chunk_vec.push(Arc::from(arr) as Arc<dyn Array>);
-    }};
-}
-
-#[cfg(feature = "parquet")]
-macro_rules! dtype_match_to_arrow {
-    ($dtype:expr, $value:expr, $chunk_vec:expr; $length:expr) => {{
-        match $dtype {
-            Bool => dtype_case_to_arrow!(bool, BooleanArray::from, $value, $chunk_vec; $length),
-            Str => dtype_case_to_arrow!(String, StringArray::from, $value, $chunk_vec; $length),
-            Char => {
-                let v: Vec<char> = $value;
-                let v = v.into_iter().map(|t| t.to_string()).collect::<Vec<_>>();
-                dtype_case_to_arrow!(String, StringArray::from, v, $chunk_vec; $length)
-            }
-            USIZE => dtype_case_to_arrow!(u64, PrimitiveArray::<UInt64Type>::from, $value, $chunk_vec; $length),
-            U8 => dtype_case_to_arrow!(u8, PrimitiveArray::<UInt8Type>::from, $value, $chunk_vec; $length),
-            U16 => dtype_case_to_arrow!(u16, PrimitiveArray::<UInt16Type>::from, $value, $chunk_vec; $length),
-            U32 => dtype_case_to_arrow!(u32, PrimitiveArray::<UInt32Type>::from, $value, $chunk_vec; $length),
-            U64 => dtype_case_to_arrow!(u64, PrimitiveArray::<UInt64Type>::from, $value, $chunk_vec; $length),
-            ISIZE => dtype_case_to_arrow!(i64, PrimitiveArray::<Int64Type>::from, $value, $chunk_vec; $length),
-            I8 => dtype_case_to_arrow!(i8, PrimitiveArray::<Int8Type>::from, $value, $chunk_vec; $length),
-            I16 => dtype_case_to_arrow!(i16, PrimitiveArray::<Int16Type>::from, $value, $chunk_vec; $length),
-            I32 => dtype_case_to_arrow!(i32, PrimitiveArray::<Int32Type>::from, $value, $chunk_vec; $length),
-            I64 => dtype_case_to_arrow!(i64, PrimitiveArray::<Int64Type>::from, $value, $chunk_vec; $length),
-            F32 => dtype_case_to_arrow!(f32, PrimitiveArray::<Float32Type>::from, $value, $chunk_vec; $length),
-            F64 => dtype_case_to_arrow!(f64, PrimitiveArray::<Float64Type>::from, $value, $chunk_vec; $length),
+    // The file schema is required, so padded slots are written as the
+    // underlying default values, not as nullable Parquet fields.
+    match series.dtype {
+        U8 => primitive!(UInt8Type),
+        U16 => primitive!(UInt16Type),
+        U32 => primitive!(UInt32Type),
+        U64 => primitive!(UInt64Type),
+        I8 => primitive!(Int8Type),
+        I16 => primitive!(Int16Type),
+        I32 => primitive!(Int32Type),
+        I64 => primitive!(Int64Type),
+        USIZE | ISIZE => unreachable!(),
+        F32 => primitive!(Float32Type),
+        F64 => primitive!(Float64Type),
+        Bool => {
+            let values: &[bool] = series.as_slice();
+            Arc::new(
+                (0..rows)
+                    .map(|i| values.get(i).copied())
+                    .collect::<BooleanArray>(),
+            )
         }
-    }};
+        Str | Char => {
+            let mut builder = StringBuilder::with_capacity(rows, rows);
+            match &series.values {
+                DTypeArray::Str(v) => {
+                    for s in v {
+                        builder.append_value(s);
+                    }
+                }
+                DTypeArray::Char(v) => {
+                    for c in v {
+                        builder.append_value(c.encode_utf8(&mut [0; 4]));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            for _ in builder.len()..rows {
+                builder.append_value("");
+            }
+            Arc::new(builder.finish())
+        }
+    }
 }
 
 fn add_vec<T: std::ops::Add<T, Output = T> + Clone>(v: Vec<T>, w: Vec<T>) -> Series
@@ -2143,22 +2142,25 @@ pub trait WithCSV: Sized {
 impl WithCSV for DataFrame {
     /// Write csv file
     fn write_csv(&self, file_path: &str) -> Result<(), Box<dyn Error>> {
+        use std::fmt::Write;
         let mut wtr = WriterBuilder::new().from_path(file_path)?;
-        let r: usize = self
-            .data
-            .iter()
-            .fold(0, |max_len, column| max(max_len, column.len()));
-        let c: usize = self.data.len();
-        wtr.write_record(self.header().clone())?;
-
-        for i in 0..r {
-            let mut record: Vec<String> = vec!["".to_string(); c];
-            for (j, v) in self.data.iter().enumerate() {
-                if i < v.len() {
-                    record[j] = v.at(i).to_string();
+        wtr.write_record(self.header())?;
+        let mut scratch = String::new();
+        for i in 0..self.nrow() {
+            for column in &self.data {
+                if let DTypeArray::Str(strings) = &column.values {
+                    wtr.write_field(strings.get(i).map_or("", String::as_str))?;
+                } else {
+                    scratch.clear();
+                    dtype_match!(column.dtype, column.as_slice(), |values: &[_]| {
+                        if let Some(value) = values.get(i) {
+                            write!(scratch, "{}", value).unwrap();
+                        }
+                    }; ColumnSlice);
+                    wtr.write_field(&scratch)?;
                 }
             }
-            wtr.write_record(record)?;
+            wtr.write_record(None::<&str>)?;
         }
         wtr.flush()?;
         Ok(())
@@ -2171,19 +2173,16 @@ impl WithCSV for DataFrame {
             .delimiter(delimiter as u8)
             .from_path(file_path)?;
 
-        let headers_vec = rdr.headers()?;
-        let headers = headers_vec.iter().collect::<Vec<&str>>();
         let mut result = DataFrame::new(vec![]);
-        for h in headers.iter() {
+        for h in rdr.headers()? {
             result.push(h, Series::new(Vec::<String>::new()));
         }
 
-        for rec in rdr.deserialize() {
-            let record: HashMap<String, String> = rec?;
-            for head in record.keys() {
-                let value = &record[head];
+        let mut record = csv::StringRecord::new();
+        while rdr.read_record(&mut record)? {
+            for (column, value) in result.data.iter_mut().zip(&record) {
                 if !value.is_empty() {
-                    result[head.as_str()].push(value.to_string());
+                    column.push(value.to_owned());
                 }
             }
         }
@@ -2219,7 +2218,9 @@ impl WithNetCDF for DataFrame {
                         &[&dim_name],
                         &VariableType::Basic(vtype),
                     )?;
-                    dtype_match!(N; dtype, v.to_vec(), |v| nc_put_value(var, v); Vec)?;
+                    dtype_match!(N; dtype, v.as_slice(), |values| {
+                        var.put_values(values, None, None)
+                    }; ColumnSlice)?;
                 }
                 Str => {
                     let var = &mut f.add_string_variable(h, &[&dim_name])?;
@@ -2228,29 +2229,22 @@ impl WithNetCDF for DataFrame {
                         var.put_string(s, Some(&[i]))?;
                     }
                 }
-                USIZE => {
-                    let v = v.to_type(U64);
-                    let var = &mut f.add_variable::<u64>(h, &[&dim_name])?;
-                    let v_slice: &[u64] = v.as_slice();
-                    var.put_values(v_slice, None, None)?;
-                }
-                ISIZE => {
-                    let v = v.to_type(I64);
-                    let var = &mut f.add_variable::<i64>(h, &[&dim_name])?;
-                    let v_slice: &[i64] = v.as_slice();
-                    var.put_values(v_slice, None, None)?;
-                }
-                Bool => {
-                    let v = v.to_type(U8);
-                    let var = &mut f.add_variable::<u8>(h, &[&dim_name])?;
-                    let v_slice: &[u8] = v.as_slice();
-                    var.put_values(v_slice, None, None)?;
-                }
-                Char => {
-                    let v = v.to_type(U8);
-                    let var = &mut f.add_variable::<u8>(h, &[&dim_name])?;
-                    let v_slice: &[u8] = v.as_slice();
-                    var.put_values(v_slice, None, None)?;
+                USIZE | ISIZE | Bool | Char => {
+                    macro_rules! put_cast {
+                        ($from:ty, $to:ty) => {{
+                            let values: &[$from] = v.as_slice();
+                            let data: Vec<_> = values.iter().map(|&x| x as $to).collect();
+                            f.add_variable::<$to>(h, &[&dim_name])?
+                                .put_values(&data, None, None)?;
+                        }};
+                    }
+                    match v.dtype {
+                        USIZE => put_cast!(usize, u64),
+                        ISIZE => put_cast!(isize, i64),
+                        Bool => put_cast!(bool, u8),
+                        Char => put_cast!(char, u8),
+                        _ => unreachable!(),
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -2265,17 +2259,7 @@ impl WithNetCDF for DataFrame {
         let mut df = DataFrame::new(vec![]);
         for v in f.variables() {
             let h = v.name();
-            if v.vartype().is_string() {
-                let mut data: Vec<String> = vec![Default::default(); v.len()];
-                for i in 0..v.len() {
-                    data[i] = v.string_value(Some(&[i]))?;
-                }
-                df.push(&h, Series::new(data));
-            } else {
-                let dtype = vtype_to_dtype(v.vartype().as_basic().unwrap());
-                let series = dtype_match!(N; dtype, vec![], |vec| nc_read_value(&v, vec); Vec)?;
-                df.push(&h, series);
-            }
+            df.push(&h, nc_read_column(&v)?);
         }
         Ok(df)
     }
@@ -2313,17 +2297,7 @@ impl WithNetCDF for DataFrame {
                 Some(val) => val,
                 None => panic!("There are no corresponding values"),
             };
-            if v.vartype().is_string() {
-                let mut data: Vec<String> = vec![Default::default(); v.len()];
-                for i in 0..v.len() {
-                    data[i] = v.string_value(Some(&[i]))?;
-                }
-                df.push(&h, Series::new(data));
-            } else {
-                let dtype = vtype_to_dtype(v.vartype().as_basic().unwrap());
-                let series = dtype_match!(N; dtype, vec![], |vec| nc_read_value(&v, vec); Vec)?;
-                df.push(&h, series);
-            }
+            df.push(&h, nc_read_column(&v)?);
         }
         Ok(df)
     }
@@ -2343,36 +2317,52 @@ pub trait WithParquet {
     // fn read_parquet_by_header(file_path: &str, header: Vec<&str>) -> Result<Self, Box<dyn Error>> where Self: Sized;
 }
 
-/// This macro handles the repetitive logic of processing a column from an Arrow array,
-/// converting it to a `Vec<T>`, and then inserting or updating it in the provided HashMap.
-///
-/// # Arguments
-/// - `$hash_map`: The mutable HashMap storing the column series.
-/// - `$h`: The column name (header).
-/// - `$arr`: The `ArrayRef` (the raw column data from Arrow).
-/// - `$arrow_type`: The concrete Arrow array type to downcast to (e.g., `BooleanArray`).
-/// - `$rust_type`: The target Rust type for the `Vec` (e.g., `bool`).
-/// - `|$concrete_array:ident| $extract_body:expr`: A closure-like expression that defines
-///   how to extract the data from the downcasted array into a `Vec<$rust_type>`.
 #[cfg(feature = "parquet")]
-macro_rules! process_column {
-    ($hash_map:expr, $h:expr, $arr:expr, $arrow_type:ty, $rust_type:ty, |$concrete_array:ident| $extract_body:expr) => {{
-        // Downcast the generic array to the specific Arrow array type.
-        let $concrete_array = $arr.as_any().downcast_ref::<$arrow_type>().unwrap();
-        // Apply the provided logic to extract data into a Vec.
-        let data: Vec<$rust_type> = $extract_body;
+fn append_arrow_column(columns: &mut IndexMap<String, Series>, name: &str, array: &ArrayRef) {
+    macro_rules! append {
+        ($variant:ident, $ty:ty, |$src:ident, $dst:ident| $body:expr) => {{
+            let $src = array.as_any().downcast_ref::<$ty>().unwrap();
+            let column = match columns.get_mut(name) {
+                Some(column) => column,
+                None => columns.entry(name.to_owned()).or_insert_with(|| Series {
+                    dtype: $variant,
+                    values: DTypeArray::$variant(Vec::with_capacity(array.len())),
+                }),
+            };
+            let DTypeArray::$variant($dst) = &mut column.values else {
+                panic!("Can't convert to {:?} vector", $variant);
+            };
+            $body
+        }};
+    }
+    macro_rules! primitive {
+        ($variant:ident, $ty:ty) => {
+            append!($variant, PrimitiveArray<$ty>, |src, dst| dst
+                .extend_from_slice(src.values()))
+        };
+    }
 
-        // Check if the column already exists in the map.
-        if let Some(existing_data) = $hash_map.get_mut($h) {
-            // If it exists, extend the existing vector with the new data.
-            let mut vec_data: Vec<$rust_type> = existing_data.to_vec();
-            vec_data.extend(data.iter().cloned());
-            $hash_map.insert($h.clone(), Series::new(vec_data));
-        } else {
-            // If it's a new column, insert a new Series.
-            $hash_map.insert($h.clone(), Series::new(data));
-        }
-    }};
+    // As before, numeric and boolean columns retain physical null slots;
+    // strings skip nulls but retain empty strings.
+    match array.data_type() {
+        DataType::UInt8 => primitive!(U8, UInt8Type),
+        DataType::UInt16 => primitive!(U16, UInt16Type),
+        DataType::UInt32 => primitive!(U32, UInt32Type),
+        DataType::UInt64 => primitive!(U64, UInt64Type),
+        DataType::Int8 => primitive!(I8, Int8Type),
+        DataType::Int16 => primitive!(I16, Int16Type),
+        DataType::Int32 => primitive!(I32, Int32Type),
+        DataType::Int64 => primitive!(I64, Int64Type),
+        DataType::Float32 => primitive!(F32, Float32Type),
+        DataType::Float64 => primitive!(F64, Float64Type),
+        DataType::Boolean => append!(Bool, BooleanArray, |src, dst| dst
+            .extend(src.values().iter())),
+        DataType::Utf8 => append!(Str, StringArray, |src, dst| {
+            dst.reserve(src.len() - src.null_count());
+            dst.extend(src.iter().flatten().map(str::to_owned));
+        }),
+        _ => unimplemented!(),
+    }
 }
 
 #[cfg(feature = "parquet")]
@@ -2383,20 +2373,15 @@ impl WithParquet for DataFrame {
         file_path: &str,
         compression: Compression,
     ) -> Result<(), Box<dyn Error>> {
-        let mut schema_vec = vec![];
-        let mut arr_vec = vec![];
-
-        let max_length = self.data.iter().fold(0usize, |acc, x| acc.max(x.len()));
-
-        for h in self.header().iter() {
-            let v = &self[h.as_str()];
-            let field = Field::new(h.as_str(), dtype_to_arrow(v.dtype), false);
-
-            dtype_match_to_arrow!(v.dtype, v.to_vec(), arr_vec; max_length);
-            schema_vec.push(field);
-        }
-
-        let schema = Arc::new(Schema::new(schema_vec));
+        let rows = self.nrow();
+        let columns: Vec<_> = self.header().iter().map(|h| &self[h.as_str()]).collect();
+        let fields = self
+            .header()
+            .iter()
+            .zip(&columns)
+            .map(|(h, v)| Field::new(h, dtype_to_arrow(v.dtype), false))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(fields));
         let parquet_schema = ArrowSchemaConverter::new()
             .convert(&schema)
             .map_err(|e| format!("Failed to convert schema: {}", e))?;
@@ -2406,39 +2391,42 @@ impl WithParquet for DataFrame {
         let props = Arc::new(writer_properties);
 
         let col_writers = get_column_writers(&parquet_schema, &props, &schema)?;
-        let mut workers: Vec<_> = col_writers
-            .into_iter()
-            .map(|mut col_writer| {
-                let (send, recv) = std::sync::mpsc::channel::<ArrowLeafColumn>();
-                let handle = std::thread::spawn(move || {
-                    for col in recv {
-                        col_writer.write(&col)?;
-                    }
-                    col_writer.close()
-                });
-                (handle, send)
-            })
-            .collect();
-
         let root_schema = parquet_schema.root_schema_ptr();
-        let mut output_file = std::fs::File::create(file_path)?;
-        let mut writer = SerializedFileWriter::new(&mut output_file, root_schema, props.clone())?;
-
+        let output_file = std::fs::File::create(file_path)?;
+        let mut writer = SerializedFileWriter::new(output_file, root_schema, props)?;
         let mut row_group_writer: SerializedRowGroupWriter<'_, _> = writer.next_row_group()?;
 
-        let mut worker_iter = workers.iter_mut();
-        for (arr, field) in arr_vec.iter().zip(&schema.fields) {
-            for leaves in compute_leaves(field, &Arc::new(arr))? {
-                worker_iter.next().unwrap().1.send(leaves)?;
+        // All supported fields are flat. Bound concurrent Arrow buffers and
+        // compressed chunks, and append in schema order regardless of completion.
+        let mut jobs = col_writers
+            .into_iter()
+            .zip(&schema.fields)
+            .zip(columns)
+            .map(|((mut writer, field), series)| {
+                move || {
+                    let array = arrow_column(series, rows);
+                    for leaf in compute_leaves(field, &array)? {
+                        writer.write(&leaf)?;
+                    }
+                    writer.close()
+                }
+            });
+        while let Some(first) = jobs.next() {
+            if rows < 8192 || jobs.len() == 0 {
+                first()?.append_to_row_group(&mut row_group_writer)?;
+                continue;
             }
-        }
-
-        for (handle, send) in workers {
-            use parquet::arrow::arrow_writer::ArrowColumnChunk;
-
-            drop(send);
-            let chunk: ArrowColumnChunk = handle.join().unwrap().unwrap();
-            chunk.append_to_row_group(&mut row_group_writer)?;
+            std::thread::scope(|scope| -> parquet::errors::Result<()> {
+                let handles: Vec<_> = jobs.by_ref().take(3).map(|job| scope.spawn(job)).collect();
+                first()?.append_to_row_group(&mut row_group_writer)?;
+                for handle in handles {
+                    handle
+                        .join()
+                        .unwrap()?
+                        .append_to_row_group(&mut row_group_writer)?;
+                }
+                Ok(())
+            })?;
         }
         row_group_writer.close()?;
         writer.close()?;
@@ -2451,118 +2439,18 @@ impl WithParquet for DataFrame {
     where
         Self: Sized,
     {
-        use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
-
-        let mut df = DataFrame::new(vec![]);
-
         let file = std::fs::File::open(file_path)?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file.try_clone()?)?;
-        let schema = builder.schema();
-        let fields = schema.fields.clone();
-        let mut batch_size = usize::MAX; // Use maximum batch size
-        let reader: ParquetRecordBatchReader = loop {
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file.try_clone()?)?;
-            let reader = builder.with_batch_size(batch_size).build();
-            match reader {
-                Ok(r) => break r,
-                Err(e) => {
-                    if batch_size > 0 {
-                        batch_size /= 10; // Reduce batch size if error occurs
-                    } else {
-                        println!(
-                            "Failed to read parquet file: {} with eventually batch size 1",
-                            e
-                        );
-                        return Err(Box::new(e));
-                    }
-                }
-            }
-        };
-        let all_batches: Vec<_> = reader.collect::<Result<Vec<_>, _>>()?;
-
-        let mut hash_map = IndexMap::<String, Series>::new();
-        for batch in all_batches {
-            let arrs = batch.columns();
-
-            for (field, arr) in fields.iter().zip(arrs) {
-                let h = field.name();
-                let dt = field.data_type();
-                let at = arrow_to_dtype(dt.clone());
-                match at {
-                    Bool => process_column!(hash_map, h, arr, BooleanArray, bool, |d| d
-                        .values()
-                        .iter()
-                        .collect()),
-                    Char => process_column!(hash_map, h, arr, StringArray, char, |d| d
-                        .iter()
-                        .filter_map(|opt_s| opt_s.and_then(|s| s.chars().next()))
-                        .collect()),
-                    Str => process_column!(hash_map, h, arr, StringArray, String, |d| d
-                        .iter()
-                        .filter_map(|opt_s| opt_s.map(String::from))
-                        .collect()),
-                    USIZE => {
-                        process_column!(hash_map, h, arr, PrimitiveArray<UInt64Type>, usize, |d| d
-                            .values()
-                            .iter()
-                            .map(|&x| x as usize)
-                            .collect())
-                    }
-                    U8 => process_column!(hash_map, h, arr, PrimitiveArray<UInt8Type>, u8, |d| d
-                        .values()
-                        .to_vec()),
-                    U16 => {
-                        process_column!(hash_map, h, arr, PrimitiveArray<UInt16Type>, u16, |d| d
-                            .values()
-                            .to_vec())
-                    }
-                    U32 => {
-                        process_column!(hash_map, h, arr, PrimitiveArray<UInt32Type>, u32, |d| d
-                            .values()
-                            .to_vec())
-                    }
-                    U64 => {
-                        process_column!(hash_map, h, arr, PrimitiveArray<UInt64Type>, u64, |d| d
-                            .values()
-                            .to_vec())
-                    }
-                    ISIZE => {
-                        process_column!(hash_map, h, arr, PrimitiveArray<Int64Type>, isize, |d| d
-                            .values()
-                            .iter()
-                            .map(|&x| x as isize)
-                            .collect())
-                    }
-                    I8 => process_column!(hash_map, h, arr, PrimitiveArray<Int8Type>, i8, |d| d
-                        .values()
-                        .to_vec()),
-                    I16 => process_column!(hash_map, h, arr, PrimitiveArray<Int16Type>, i16, |d| d
-                        .values()
-                        .to_vec()),
-                    I32 => process_column!(hash_map, h, arr, PrimitiveArray<Int32Type>, i32, |d| d
-                        .values()
-                        .to_vec()),
-                    I64 => process_column!(hash_map, h, arr, PrimitiveArray<Int64Type>, i64, |d| d
-                        .values()
-                        .to_vec()),
-                    F32 => {
-                        process_column!(hash_map, h, arr, PrimitiveArray<Float32Type>, f32, |d| d
-                            .values()
-                            .to_vec())
-                    }
-                    F64 => {
-                        process_column!(hash_map, h, arr, PrimitiveArray<Float64Type>, f64, |d| d
-                            .values()
-                            .to_vec())
-                    }
-                }
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        let fields = builder.schema().fields.clone();
+        let reader = builder.with_batch_size(16_384).build()?;
+        let mut columns = IndexMap::with_capacity(fields.len());
+        for batch in reader {
+            let batch = batch?;
+            for (field, array) in fields.iter().zip(batch.columns()) {
+                append_arrow_column(&mut columns, field.name(), array);
             }
         }
-
-        for (h, data) in hash_map {
-            df.push(&h, data);
-        }
-
-        Ok(df)
+        let (ics, data) = columns.into_iter().unzip();
+        Ok(DataFrame { data, ics })
     }
 }
