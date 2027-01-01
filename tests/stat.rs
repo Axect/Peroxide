@@ -184,6 +184,28 @@ fn test_lm_underdetermined_min_norm() {
         }
     }
 
+    // x2 = a x1 + 1 with x1 alternating 0 and 2^31: minimum norm (1 + a^2, -a, 1) / (2 + a^2),
+    // and the fitted values stay 1
+    let (h, a) = (2f64.powi(30), 2f64.powi(-12));
+    let data: Vec<f64> = (0..1024)
+        .flat_map(|i| {
+            let x = if i % 2 == 0 { 0.0 } else { 2.0 * h };
+            [x, a * x + 1.0]
+        })
+        .collect();
+    let x = matrix(data, 1024, 2, Row);
+    let expect = [1.0 + a * a, -a, 1.0].map(|c| c / (2.0 + a * a));
+    for input in [x.clone(), x.change_shape()] {
+        let coef = lm(&input, &matrix(vec![1.0; 1024], 1024, 1, Col));
+        for (i, c) in expect.iter().enumerate() {
+            assert!((coef[(i, 0)] - c).abs() < 1e-9, "{:?}", coef);
+        }
+        for i in 0..2 {
+            let fit = coef[(0, 0)] + coef[(1, 0)] * input[(i, 0)] + coef[(2, 0)] * input[(i, 1)];
+            assert!((fit - 1.0).abs() < 1e-6, "row {} fit {} {:?}", i, fit, coef);
+        }
+    }
+
     // Duplicated huge column: the mean lies in the row space, so no correction and no 0/0
     let xs = [1e200, 2e200, 3e200];
     let mut dup = xs.to_vec();

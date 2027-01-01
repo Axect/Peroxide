@@ -834,14 +834,13 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
                 }
             }
         }
-        // A component within the rounding level of its projection is zero: a mean lying in
-        // the kept subspace needs no correction. A component that is small only relative
-        // to the largest mean can still be significant, so the screen is componentwise.
+        // If every component is within the rounding level of its projection, the mean lies
+        // in the kept subspace and needs no correction. Otherwise the whole projected vector
+        // is kept: zeroing only some components would leave the null space and change the
+        // fitted values, and a component small relative to the largest mean can matter.
         let eps_level = 16f64 * m.max(n) as f64 * f64::EPSILON;
-        for (g_j, b_j) in g.iter_mut().zip(&bound) {
-            if g_j.abs() <= eps_level * b_j {
-                *g_j = 0f64;
-            }
+        if g.iter().zip(&bound).all(|(g_j, b_j)| g_j.abs() <= eps_level * b_j) {
+            g.iter_mut().for_each(|g_j| *g_j = 0f64);
         }
         let g_max = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
         // max |w| = h g_max, compared without forming the product
