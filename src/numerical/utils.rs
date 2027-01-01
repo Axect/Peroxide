@@ -1,15 +1,16 @@
 use crate::structure::ad::*;
 use crate::structure::matrix::*;
-use crate::traits::matrix::MatrixTrait;
 use crate::util::non_macro::zeros;
 
 /// Jacobian Matrix
 ///
 /// # Description
-/// : Exact jacobian matrix using Automatic Differenitation
+/// Forward-mode automatic differentiation. For nonempty input, `f` is
+/// evaluated once per input coordinate. Its output length must be fixed.
+/// For an empty input, one evaluation determines the number of rows.
 ///
 /// # Type
-/// `(F, &Vec<f64>) -> Matrix where F: Fn(&Vec<AD>) -> Vec<AD>`
+/// `(F, &[f64]) -> Matrix where F: Fn(&Vec<AD>) -> Vec<AD>`
 ///
 /// # Examples
 /// ```
@@ -37,21 +38,30 @@ use crate::util::non_macro::zeros;
 ///    ]
 /// }
 /// ```
-#[allow(non_snake_case)]
 pub fn jacobian<F: Fn(&Vec<AD>) -> Vec<AD>>(f: F, x: &[f64]) -> Matrix {
-    let l = x.len();
-    let mut x_ad: Vec<AD> = x.iter().map(|&x| AD1(x, 0f64)).collect();
-    let l2 = f(&x_ad).len();
-
-    let mut J = zeros(l2, l);
-
-    for i in 0..l {
-        x_ad[i][1] = 1f64;
-        let slopes: Vec<f64> = f(&x_ad).iter().map(|ad| ad.dx()).collect();
-        J.subs_col(i, &slopes);
-        x_ad[i][1] = 0f64;
+    let n = x.len();
+    let mut vars: Vec<_> = x.iter().copied().map(AD0).collect();
+    if n == 0 {
+        return zeros(f(&vars).len(), 0);
     }
-    J
+    // The first seeded evaluation also supplies the output dimension.
+    vars[0][1] = 1.;
+    let first = f(&vars);
+    let mut jac = zeros(first.len(), n);
+    for (row, value) in jac.data.chunks_exact_mut(n).zip(&first) {
+        row[0] = value.dx();
+    }
+    drop(first);
+    for j in 1..n {
+        vars[j - 1][1] = 0.;
+        vars[j][1] = 1.;
+        let values = f(&vars);
+        assert_eq!(values.len(), jac.row, "Jacobian output length changed");
+        for (row, value) in jac.data.chunks_exact_mut(n).zip(&values) {
+            row[j] = value.dx();
+        }
+    }
+    jac
 }
 
 /// Hessian Matrix
@@ -130,26 +140,6 @@ pub fn hessian<F: Fn(&Vec<AD>) -> AD>(f: F, x: &[f64]) -> Matrix {
     }
     H
 }
-
-//#[allow(non_snake_case)]
-//pub fn jacobian_ad<F: Fn(&Vec<AD>) -> Vec<AD>>(f: F, x: &Vec<AD>) -> Vec<Vec<AD>> {
-//    let l = x.len();
-//    let mut x_ad: Vec<AD> = x.clone().into_iter().map(|mut t| {
-//        t.iter_mut().skip(1).for_each(|k| *k = 0f64);
-//        t
-//    }).collect();
-//    let l2 = f(&x_ad).len();
-//
-//    let mut JT: Vec<Vec<AD>> = vec![vec![AD0(0f64); l2]; l];
-//
-//    for i in 0 .. l {
-//        x_ad[i][1] = 1f64;
-//        let ads = f(&x_ad);
-//        JT[i] = ads;
-//        x_ad[i][1] = 0f64;
-//    }
-//    JT
-//}
 
 /// TriDiagonal Matrix Algorithm (TDMA)
 ///
