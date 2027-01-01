@@ -383,9 +383,7 @@ impl FPVector for Vec<f64> {
     /// }
     /// ```
     fn take(&self, n: usize) -> Vec<f64> {
-        let mut v = vec![0f64; n];
-        v[..n].copy_from_slice(&self[..n]);
-        v
+        self[..n].to_vec()
     }
 
     /// Skip for `Vec<f64>`
@@ -789,8 +787,7 @@ impl Vector for Vec<f64> {
     }
 
     fn mul_scalar(&self, rhs: Self::Scalar) -> Self {
-        let alpha: f64 = rhs;
-        self.fmap(|x| x * alpha)
+        self.iter().map(|&x| x * rhs).collect()
     }
 }
 
@@ -926,7 +923,7 @@ impl Normed for Vec<f64> {
         Self: Sized,
     {
         let denom = self.norm(kind);
-        self.fmap(|x| x / denom)
+        self.iter().map(|&x| x / denom).collect()
     }
 }
 
