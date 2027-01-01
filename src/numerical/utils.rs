@@ -107,16 +107,26 @@ pub fn hessian<F: Fn(&Vec<AD>) -> AD>(f: F, x: &[f64]) -> Matrix {
 
     for i in 0..l {
         x_ad[i][1] = 1f64;
-        H[(i, i)] = f(&x_ad).ddx();
+        // Keep the Taylor coefficients until all mixed entries have
+        // been formed. Doubling a finite diagonal can overflow.
+        H[(i, i)] = f(&x_ad)[2];
         for j in 0..i {
             x_ad[j][1] = 1f64;
-            // The Taylor coefficient is half of the second derivative, which can overflow
-            let h = f(&x_ad)[2] - H[(i, i)] / 2f64 - H[(j, j)] / 2f64;
+            let mixed = f(&x_ad)[2];
+            let (a, b) = (H[(i, i)], H[(j, j)]);
+            let mut h = mixed - a - b;
+            if !h.is_finite() && mixed.is_finite() && a.is_finite() && b.is_finite() {
+                // Three finite terms can overflow before they cancel.
+                h = (mixed * 0.25 - a * 0.25 - b * 0.25) * 4.;
+            }
             H[(i, j)] = h;
             H[(j, i)] = h;
             x_ad[j][1] = 0f64;
         }
         x_ad[i][1] = 0f64;
+    }
+    for i in 0..l {
+        H[(i, i)] *= 2.;
     }
     H
 }
