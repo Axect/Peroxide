@@ -2865,3 +2865,5 @@ impl WithParquet for DataFrame {
 
 mod keys;
 pub use self::keys::RankMethod;
+mod reshape;
+pub use self::reshape::PivotAgg;
