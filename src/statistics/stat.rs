@@ -743,6 +743,10 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
 ///
 /// * `median`
 /// * `quantile`
+///
+/// Quantiles follow the nine sample quantile definitions of R (Hyndman & Fan, 1996).
+/// Probabilities must lie in `[0, 1]`; anything else panics. A `NaN` probability, an
+/// empty sample, or a sample containing `NaN` gives `NaN`.
 pub trait OrderedStat {
     type Array;
     type Value;
@@ -753,6 +757,10 @@ pub trait OrderedStat {
 }
 
 /// R Quantile Type enums
+///
+/// `Type1`-`Type3` are discontinuous (inverse of the empirical CDF, its averaged version,
+/// and the nearest even order statistic). `Type4`-`Type9` interpolate linearly between
+/// order statistics; `Type7` is the default of R and NumPy.
 #[derive(Debug, Copy, Clone)]
 pub enum QType {
     Type1,
@@ -775,55 +783,122 @@ impl OrderedStat for Vec<f64> {
     }
 
     fn quantile(&self, q: f64, qtype: QType) -> Self::Value {
+        let q = checked_prob(q);
+        if q.is_nan() || self.is_empty() || self.iter().any(|x| x.is_nan()) {
+            return f64::NAN;
+        }
+        let (lo, g) = quantile_position(q, self.len(), qtype);
         let mut m = self.clone();
-        quantile_mut(&mut m, q, qtype)
+        quantile_value(&mut m, lo, g)
     }
 
     fn quantiles(&self, q: Vec<f64>, qtype: QType) -> Self::Array {
-        let mut v = vec![0f64; q.len()];
-        let mut m = self.clone();
-        for i in 0..q.len() {
-            v[i] = quantile_mut(&mut m, q[i], qtype);
+        let q: Vec<f64> = q.into_iter().map(checked_prob).collect();
+        if self.is_empty() || self.iter().any(|x| x.is_nan()) {
+            return vec![f64::NAN; q.len()];
         }
-        v
+        let mut m = self.clone();
+        q.into_iter()
+            .map(|q| {
+                if q.is_nan() {
+                    return f64::NAN;
+                }
+                let (lo, g) = quantile_position(q, m.len(), qtype);
+                quantile_value(&mut m, lo, g)
+            })
+            .collect()
     }
 }
 
-fn quantile_mut(v: &mut [f64], q: f64, t: QType) -> f64 {
-    let l = v.len();
-    // Position of the quantile. The product may be slightly off a whole number.
-    let h = q * l as f64;
-    let is_whole = (h - h.round()).abs() <= 4f64 * f64::EPSILON * h;
-    let k = if is_whole { h.round() } else { h } as usize;
-    match t {
-        Type1 => {
-            let k = if q == 0f64 {
-                0
-            } else if k == l {
-                l - 1
-            } else if !is_whole {
-                k
+/// Validate a probability as R does: panic outside `[0, 1]` (up to a small tolerance),
+/// clamp into `[0, 1]` otherwise, and keep `NaN`.
+fn checked_prob(q: f64) -> f64 {
+    let eps = 100f64 * f64::EPSILON;
+    assert!(
+        q.is_nan() || (-eps..=1f64 + eps).contains(&q),
+        "quantile: probability {} is outside [0, 1]",
+        q
+    );
+    q.clamp(0f64, 1f64)
+}
+
+/// Is `h` a whole number up to rounding error? `q * n` may be slightly off a whole number.
+fn near_whole(h: f64) -> bool {
+    (h - h.round()).abs() <= 4f64 * f64::EPSILON * h.abs()
+}
+
+/// Order statistic position of the `q` quantile of `n > 0` values.
+///
+/// Returns the 0-based index `lo` and the weight `g` in `[0, 1)` such that the quantile is
+/// `(1 - g) * x[lo] + g * x[lo + 1]` over the sorted values `x`; `g` is `0` when `lo` is
+/// the last index.
+fn quantile_position(q: f64, n: usize, t: QType) -> (usize, f64) {
+    let nf = n as f64;
+    // 1-based order statistic `j` and weight `g` of `x_(j+1)`, with `x_(0) = x_(1)` and
+    // `x_(n+1) = x_(n)`.
+    let (j, g) = match t {
+        Type1 | Type2 => {
+            let h = q * nf;
+            if !near_whole(h) {
+                (h.floor() + 1f64, 0f64)
+            } else if let Type1 = t {
+                (h.round(), 0f64)
             } else {
-                k - 1
-            };
-            *kth_by(v, k, |x, y| x.partial_cmp(y).unwrap())
-        }
-        Type2 => {
-            if q == 0f64 {
-                let k = 0;
-                *kth_by(v, k, |x, y| x.partial_cmp(y).unwrap())
-            } else if k == l {
-                let k = l - 1;
-                *kth_by(v, k, |x, y| x.partial_cmp(y).unwrap())
-            } else if !is_whole {
-                *kth_by(v, k, |x, y| x.partial_cmp(y).unwrap())
-            } else {
-                let prev = *kth_by(v, k - 1, |x, y| x.partial_cmp(y).unwrap());
-                let next = *kth_by(v, k, |x, y| x.partial_cmp(y).unwrap());
-                (prev + next) / 2f64
+                (h.round(), 0.5)
             }
         }
-        _ => unimplemented!(),
+        Type3 => {
+            // Nearest order statistic; ties go to the even one.
+            let h = q * nf - 0.5;
+            if !near_whole(h) {
+                (h.floor() + 1f64, 0f64)
+            } else {
+                let j = h.round();
+                (if j % 2f64 == 0f64 { j } else { j + 1f64 }, 0f64)
+            }
+        }
+        _ => {
+            let (a, b) = match t {
+                Type4 => (0f64, 1f64),
+                Type5 => (0.5, 0.5),
+                Type6 => (0f64, 0f64),
+                Type7 => (1f64, 1f64),
+                Type8 => (1f64 / 3f64, 1f64 / 3f64),
+                _ => (3f64 / 8f64, 3f64 / 8f64),
+            };
+            let h = a + q * (nf + 1f64 - a - b);
+            if near_whole(h) {
+                (h.round(), 0f64)
+            } else {
+                let j = h.floor();
+                (j, h - j)
+            }
+        }
+    };
+    if j < 1f64 {
+        (0, 0f64)
+    } else if j >= nf {
+        (n - 1, 0f64)
+    } else {
+        (j as usize - 1, g)
+    }
+}
+
+/// `(1 - g) * x[lo] + g * x[lo + 1]` over the sorted values of `v` (no `NaN`).
+fn quantile_value(v: &mut [f64], lo: usize, g: f64) -> f64 {
+    let a = *kth_by(v, lo, |x, y| x.partial_cmp(y).unwrap());
+    if g == 0f64 {
+        return a;
+    }
+    let b = *kth_by(v, lo + 1, |x, y| x.partial_cmp(y).unwrap());
+    interpolate(a, b, g)
+}
+
+fn interpolate(a: f64, b: f64, g: f64) -> f64 {
+    if a == b {
+        a
+    } else {
+        (1f64 - g) * a + g * b
     }
 }
 
