@@ -743,12 +743,19 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
                 }
             }
             StudentT(nu) => {
-                let dof = (*nu).into();
-                let t = x.into();
+                let dof: f64 = (*nu).into();
+                let t: f64 = x.into();
+                // Same domain and nu = inf limit as cdf
+                if t.is_nan() || !(dof > 0f64) {
+                    return f64::NAN;
+                }
+                if dof == f64::INFINITY {
+                    return gaussian(t, 0f64, 1f64);
+                }
                 // log-space: beta(1/2, nu / 2) overflows for tiny nu
                 (-0.5 * dof.ln()
                     - ln_beta_half(dof / 2f64)
-                    - (dof + 1f64) / 2f64 * ln_1p_sq_ratio(t, dof))
+                    - (dof + 1f64) / 2f64 * ln_1p_sq(t.abs() / dof.sqrt()))
                 .exp()
             }
         }
@@ -783,6 +790,18 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
                 }
                 if x == 0f64 {
                     return 0.5;
+                }
+                // For large nu, inc_beta loses about 1e-15 nu: its ln_gamma
+                // differences cancel and 1 - z is lost (cdf(1) was 0.5 at nu = 2^56).
+                // Wallace's normal limit Phi(sign(x) sqrt((nu - 1/2) ln(1 + x^2 / nu)))
+                // is off by about 0.02 x^4 / nu^2 instead, so switch where that is
+                // smaller: nu^3 >= 2e13 max(|x|, 1)^4. Against mpmath the cdf is then
+                // within 2e-9 (far tail at the switch, nu ~ 3e6) and within 2e-10 for
+                // |x| <= 1, and the switch moves it by no more than that.
+                let t = x.abs().max(1f64);
+                if 3f64 * nu.ln() >= 2e13f64.ln() + 4f64 * t.ln() {
+                    let w2 = (nu - 0.5) * ln_1p_sq(x.abs() / nu.sqrt());
+                    return std_normal_cdf(w2.sqrt().copysign(x));
                 }
                 if x.abs() < 1f64 && x.abs() <= nu.sqrt() {
                     let r = x.abs() / nu.sqrt();
@@ -835,7 +854,7 @@ fn ln_beta_half(a: f64) -> f64 {
     const LN_SQRT_PI: f64 = 0.572_364_942_924_700_1;
     if a >= 20f64 {
         // ln Γ(a) - ln Γ(a + 1/2) cancels, and a + 1/2 rounds to a from 2^53.
-        // Its expansion in 1/a, truncated after a^-9, is off by < 2e-17 here.
+        // Its expansion in 1/a, truncated after a^-9, has truncation error < 2e-17 here.
         let w = a.recip();
         let w2 = w * w;
         let series = w
@@ -868,9 +887,8 @@ fn inc_beta_half_series(a: f64, z: f64, ln_z: f64) -> f64 {
     (a * ln_z - a.ln() - ln_beta_half(a)).exp() * (1f64 + a * sum)
 }
 
-/// `ln(1 + t^2 / nu)` without overflow of `t^2` and without cancellation near `t = 0`
-fn ln_1p_sq_ratio(t: f64, nu: f64) -> f64 {
-    let r = t.abs() / nu.sqrt();
+/// `ln(1 + r^2)` for `r >= 0` without overflow of `r^2` and without cancellation near `r = 0`
+fn ln_1p_sq(r: f64) -> f64 {
     if r <= 1f64 {
         (r * r).ln_1p()
     } else {

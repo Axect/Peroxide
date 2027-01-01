@@ -495,12 +495,52 @@ fn student_t_invalid_and_infinite_dof() {
         let d = StudentT(nu);
         for x in [-2f64, -0.5, 0.0, 0.5, 2.0, 1e300] {
             assert!(d.cdf(x).is_nan(), "nu={nu}, x={x}: {}", d.cdf(x));
+            assert!(d.pdf(x).is_nan(), "nu={nu}, x={x}: {}", d.pdf(x));
         }
     }
-    // nu = inf is the standard normal limit
+    // nu = inf is the standard normal limit for both pdf and cdf
     let d = StudentT(f64::INFINITY);
     for x in [-3f64, -0.5, 0.0, 1.0, 5.0] {
         assert_eq!(d.cdf(x), Normal(0.0, 1.0).cdf(x));
+        assert_eq!(d.pdf(x), Normal(0.0, 1.0).pdf(x));
+    }
+}
+
+#[test]
+fn student_t_cdf_large_nu() {
+    // inc_beta lost about 1e-15 nu; at nu = 2^56 cdf(1) was 0.5.
+    // Reference: mpmath at 60 digits
+    let rel = |p: f64, e: f64| (p / e - 1f64).abs();
+    let d = StudentT(2f64.powi(56));
+    assert!(
+        rel(d.cdf(1.0), 0.8413447460685429) < 1e-14,
+        "{}",
+        d.cdf(1.0)
+    );
+    assert!(
+        rel(d.cdf(-1.0), 0.15865525393145705) < 1e-14,
+        "{}",
+        d.cdf(-1.0)
+    );
+    for (nu, x, cdf) in [
+        (1e6, -1.0, 0.15865537491678906),
+        (1e8, -20.0, 2.7547312883288967e-89),
+        (1e8, 3.0, 0.99865010163598125),
+        (1e12, -5.0, 2.866515719275123e-7),
+    ] {
+        let p = StudentT(nu).cdf(x);
+        assert!(rel(p, cdf) < 1e-11, "nu={nu}, x={x}: {p}");
+    }
+    // Around the switch to the normal limit the cdf stays within 2e-9 of the
+    // reference (3e6 is next to the switch for x = -30, 3e4 for |x| = 1)
+    for (nu, x, cdf) in [
+        (3e6, -30.0, 5.2500670839651124e-198),
+        (3e6, -37.0, 6.6946114340796347e-300),
+        (3e4, -1.0, 0.15865928674325847),
+        (3e4, 1.0, 0.84134071325674153),
+    ] {
+        let p = StudentT(nu).cdf(x);
+        assert!(rel(p, cdf) < 3e-9, "nu={nu}, x={x}: {p}");
     }
 }
 
