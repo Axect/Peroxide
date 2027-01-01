@@ -921,26 +921,27 @@ fn lm_null_direction(x: &[f64], m: usize, v_kept: &[Vec<f64>], mut g: Vec<f64>) 
     let g_max = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
     // max |w| = h g_max, compared without forming the product
     let large = g_max > 1f64 / h;
-    // u = w / sigma and the scale of its rounding error
+    // u = w / sigma
     let u_scale = if large { 1f64 / g_max } else { h };
     let u: Vec<f64> = g.iter().map(|g_j| g_j * u_scale).collect();
-    let u_err: Vec<f64> = bound.iter().map(|b_j| b_j * u_scale).collect();
     let u_norm2 = dot_f64_unrolled(&u, &u);
-    // The correction keeps the fitted values when x_i^T u / sigma = |u|^2 for every row,
-    // checked against the rounding level of the terms of that row
+    // A projected row is only a candidate after numerical rank truncation. The correction
+    // keeps the fitted values when x_i^T u / sigma = |u|^2 for every row; this is checked
+    // against the rounding level of the products actually formed in that row, independent
+    // of the estimated uncertainty of the projection
     let mut residual = vec![-u_norm2; m];
     let mut level = vec![u_norm2; m];
-    for (col, (u_j, e_j)) in x.chunks_exact(m).zip(u.iter().zip(&u_err)) {
+    for (col, u_j) in x.chunks_exact(m).zip(&u) {
         for ((r, l), &x_ij) in residual.iter_mut().zip(level.iter_mut()).zip(col) {
             let xs = if large { x_ij / h / g_max } else { x_ij };
             *r += xs * u_j;
-            *l += xs.abs() * (u_j.abs() + e_j);
+            *l += (xs * u_j).abs();
         }
     }
     residual
         .iter()
         .zip(&level)
-        .all(|(r, l)| r.abs() <= eps_level * l)
+        .all(|(r, l)| r.is_finite() && l.is_finite() && r.abs() <= eps_level * l)
         .then_some(LmNullDirection { u, h, g_max, large })
 }
 
