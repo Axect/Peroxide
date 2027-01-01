@@ -4,6 +4,79 @@ use peroxide::{fuga::*, hstack};
 const P_TRUE: [f64; 3] = [1.0, 2.0, 3.0];
 
 #[test]
+fn rmse_and_damped_steps_survive_squared_residual_range_loss() {
+    for y in [1e-200, 1e200] {
+        let mut opt = Optimizer::new(matrix(vec![0., y], 1, 2, Row), |_, p| Some(vec![p[0]]));
+        opt.set_init_param(vec![0.])
+            .set_lambda_init(1.)
+            .set_max_iter(0)
+            .optimize();
+        assert_eq!(opt.get_error(), y);
+        let p = opt.set_max_iter(1).optimize();
+        assert_eq!(p, [y / 2.]);
+        assert_eq!(opt.get_error(), y / 2.);
+        let p = opt.set_max_iter(2).optimize();
+        assert!((p[0] / y - 0.875).abs() < 1e-14);
+        assert!((opt.get_error() / y - 0.125).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn predicted_reduction_survives_overflow_in_gradient_sum() {
+    let a = 1.375 * 2f64.powi(511);
+    let y = 1.96875 * 2f64.powi(511);
+    let mut opt = Optimizer::new(matrix(vec![0., y], 1, 2, Row), move |_, p| {
+        Some(vec![p[0] * a])
+    });
+    let p = opt
+        .set_init_param(vec![0.])
+        .set_lambda_init(1. / (a * a))
+        .set_max_iter(1)
+        .optimize();
+    assert!((p[0] / (y / (2. * a)) - 1.).abs() < 1e-14);
+    assert!((opt.get_error() / y - 0.5).abs() < 1e-14);
+}
+
+#[test]
+fn overflowing_step_does_not_reach_the_model() {
+    let mut opt = Optimizer::new(matrix(vec![0., 2.], 1, 2, Row), |_, p| {
+        assert!(p[0].x().is_finite());
+        Some(vec![p[0]])
+    });
+    let p = opt
+        .set_method(GradientDescent)
+        .set_init_param(vec![0.])
+        .set_lr(f64::MAX)
+        .set_max_iter(1)
+        .optimize();
+    assert_eq!(p, [0.]);
+    assert_eq!(opt.get_error(), 2.);
+}
+
+#[test]
+fn nonfinite_trials_leave_the_last_finite_fit_intact() {
+    for method in [GradientDescent, LevenbergMarquardt] {
+        let mut opt = Optimizer::new(matrix(vec![0., 2.], 1, 2, Row), |_, p| {
+            Some(vec![if p[0].x() > 1. { AD0(f64::NAN) } else { p[0] }])
+        });
+        let p = opt
+            .set_method(method)
+            .set_lr(1.)
+            .set_init_param(vec![0.])
+            .set_max_iter(1)
+            .optimize();
+        assert_eq!(p, [0.]);
+        assert_eq!(opt.get_error(), 2.);
+        let retry = opt.set_lambda_init(0.5).set_max_iter(2).optimize();
+        match method {
+            LevenbergMarquardt => assert_eq!(retry, [1.]),
+            GradientDescent => assert_eq!(retry, [0.]),
+            GaussNewton => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn lm_uses_the_accepted_point_for_the_next_jacobian() {
     // Undamped steps for p² = 4: 1 -> 2.5 -> 2.05.
     let mut opt = Optimizer::new(matrix(vec![0., 4.], 1, 2, Row), |_, p| {

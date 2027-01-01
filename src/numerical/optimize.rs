@@ -132,6 +132,31 @@ pub enum OptOption {
     MaxIter,
 }
 
+fn squared_norm(r: &[f64]) -> f64 {
+    r.iter().map(|x| x * x).sum()
+}
+
+fn peak_residual(r: &[f64]) -> f64 {
+    r.iter().fold(0., |m, x| m.max(x.abs()))
+}
+
+fn scaled_cost(r: &[f64], scale: f64) -> f64 {
+    r.iter().map(|v| (v / scale).powi(2)).sum()
+}
+
+fn rmse(r: &[f64], cost: f64) -> f64 {
+    let n = r.len() as f64;
+    let mean = cost / n;
+    if mean.is_normal() || mean.is_nan() {
+        return mean.sqrt();
+    }
+    let scale = peak_residual(r);
+    if scale == 0. || !scale.is_finite() {
+        return scale;
+    }
+    scale * (scaled_cost(r, scale) / n).sqrt()
+}
+
 /// Optimizer for optimization (non-linear regression)
 ///
 /// # Methods
@@ -241,7 +266,8 @@ where
 
     /// Main function for optimization
     ///
-    /// If the model returns `None` for a trial, gradient descent stops at
+    /// If a trial has nonfinite parameters or residuals, or the model
+    /// returns `None` for a trial, gradient descent stops at
     /// the last valid parameters. Levenberg-Marquardt increases damping
     /// and retries from the same accepted parameters. After a rejected
     /// undamped trial it starts with unit damping, capped by `lambda_max`.
@@ -260,10 +286,13 @@ where
                 .map(|(v, y)| y - v.x())
                 .collect::<Vec<_>>()
         };
-        let norm2 = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>();
         let mut p = self.param.to_f64_vec();
         let mut r = residual(evaluate(self.param.clone()).unwrap());
-        let mut chi2 = norm2(&r);
+        let mut chi2 = squared_norm(&r);
+        if self.max_iter == 0 || p.is_empty() || r.iter().all(|&x| x == 0.) {
+            self.error = rmse(&r, chi2);
+            return p;
+        }
         let mut gradient = vec![0.; p.len()];
         match self.method {
             GradientDescent => {
@@ -280,13 +309,20 @@ where
                     for i in 0..p.len() {
                         trial[i] = p[i] + gradient[i];
                     }
+                    if !trial.iter().all(|v| v.is_finite()) {
+                        break;
+                    }
                     let Some(value) = evaluate(trial.to_ad_vec()) else {
                         break;
                     };
+                    let candidate = residual(value);
+                    if !candidate.iter().all(|v| v.is_finite()) {
+                        break;
+                    }
                     std::mem::swap(&mut p, &mut trial);
-                    r = residual(value);
+                    r = candidate;
                 }
-                chi2 = norm2(&r);
+                chi2 = squared_norm(&r);
             }
 
             GaussNewton => unimplemented!(),
@@ -336,22 +372,43 @@ where
                     for j in 0..p.len() {
                         trial[j] = p[j] + h[j];
                     }
-                    if let Some(value) = evaluate(trial.to_ad_vec()) {
+                    let value = trial
+                        .iter()
+                        .all(|v| v.is_finite())
+                        .then(|| evaluate(trial.to_ad_vec()))
+                        .flatten();
+                    if let Some(value) = value {
                         let candidate = residual(value);
-                        let cost = norm2(&candidate);
-                        let predicted: f64 = (0..p.len())
-                            .map(|j| h[j] * (lambda * jtj[(j, j)] * h[j] + gradient[j]))
-                            .sum();
-                        let rho = (chi2 - cost) / predicted;
-                        if rho > 0. && cost < chi2 {
+                        let cost = squared_norm(&candidate);
+                        let damped = |j: usize| lambda * jtj[(j, j)] * h[j];
+                        let pred: f64 =
+                            (0..p.len()).map(|j| h[j] * (damped(j) + gradient[j])).sum();
+                        let (decrease, predicted) = if chi2.is_normal() && pred.is_normal() {
+                            (chi2 - cost, pred)
+                        } else {
+                            // Either sum can lose range independently. Normalize
+                            // both reductions before combining the gradient terms.
+                            let scale = peak_residual(&r);
+                            let pred: f64 = (0..p.len())
+                                .map(|j| (h[j] / scale) * (damped(j) / scale + gradient[j] / scale))
+                                .sum();
+                            (
+                                scaled_cost(&r, scale) - scaled_cost(&candidate, scale),
+                                pred,
+                            )
+                        };
+                        let rho = decrease / predicted;
+                        if predicted > 0. && rho > 0. && decrease > 0. {
                             std::mem::swap(&mut p, &mut trial);
                             chi2 = cost;
-                            if i + 1 == self.max_iter || cost == 0. {
+                            r = candidate;
+                            if i + 1 == self.max_iter || (cost == 0. && r.iter().all(|&v| v == 0.))
+                            {
                                 break;
                             }
                             let j = differentiate(&p);
                             jtj = &j.t() * &j;
-                            gevm(1., &candidate, &j, 0., &mut gradient);
+                            gevm(1., &r, &j, 0., &mut gradient);
                             lambda *= (1. / 3f64).max(1. - (2. * rho - 1.).powi(3));
                             nu = 2.;
                             continue;
@@ -369,7 +426,7 @@ where
                 }
             }
         }
-        self.error = (chi2 / self.observed.len() as f64).sqrt();
+        self.error = rmse(&r, chi2);
         p
     }
 }
