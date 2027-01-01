@@ -72,9 +72,9 @@ Peroxide provides various features.
 - `complex` - Complex vectors, matrices, integration and 1D/2D Fourier transforms
 - `rustfft` - Use RustFFT instead of the built-in FFT (enables `complex`)
 - `parallel` - With some parallel functions
-- `nc` - To handle netcdf file format with DataFrame
-- `csv` - To handle csv file format with Matrix or DataFrame
-- `parquet` - To handle parquet file format with DataFrame
+- `nc-native` - Pure Rust NetCDF Classic (CDF-1/2); `nc` adds system NetCDF-C and NetCDF-4
+- `csv`, `json`, `arrow-ipc`, `parquet-lite`, `parquet` - Tabular file formats
+- `npy`, `npz`, `fits`, `hdf5` - Scientific arrays and tables
 - `serde` - serialization with [Serde](https://serde.rs/).
 - `rkyv` - serialization with [rkyv](https://rkyv.org).
 
@@ -208,7 +208,11 @@ Peroxide can do many things.
 - Special functions: native Gamma, log-Gamma and Beta functions, plus functions from the pure-Rust `puruspe` crate. `ln_gamma(x)` returns the logarithm of the absolute value of Gamma. `phi(x)` uses the complementary error function to preserve small lower-tail probabilities.
 - Utils: R / MATLAB / NumPy / Julia style macros & functions
 - Plotting: matplotlib-based `Plot2D` via `pyo3` (`plot` feature)
-- DataFrame: mixed-type columns; CSV / NetCDF / Parquet I/O (`csv` / `nc` / `parquet` features); shape & info, row / column operations, series & frame statistics (`describe`, `mean`, ...)
+- DataFrame: nullable typed columns, sorting, grouping, joins, reshaping, rolling statistics, matrix conversion and [scientific file formats](#dataframe-io).
+  - Build a column with `Series::new` or `Series::from_options`, not a struct literal. The private bitmap is allocated only when a value is missing. `NaN` is a present value. Use `get` and `to_options` on nullable columns. Raw typed slices and `to_vec` require a dense column. Do not resize `Series::values` directly.
+  - `validate()` checks names, dtypes, bitmap lengths and equal row counts. Use `pad_nulls()` or `truncate_to_shortest()` to align ragged columns explicitly before relational operations.
+  - `sort_by("x", false)` is stable and ascending. Nulls sort last in both directions. Grouping treats null keys as equal; equality joins never match null keys. Both treat signed zeros as equal and group NaNs together.
+  - `group_by(&["model"])?.agg(&[Agg::Mean("loss"), Agg::Std("loss")])?` returns groups in first-seen order. `describe_with`, `pivot_table`, `melt`, `asof_join`, `rolling_mean` and `to_matrix` cover common analysis steps. `sample`, `shuffle` and `train_test_split` require `rand`.
 
 ### 6. Compatible with Mathematics
 
@@ -330,21 +334,23 @@ Python 3 with development headers is required at build time, and matplotlib is r
 If you use a virtual environment, activate it before building so that `pyo3` resolves to the intended interpreter (e.g. `source .venv/bin/activate`).
 The plain `pyo3` flag enables the Python interop layer without pulling in the `Plot2D` API.
 
-### `nc` / `netcdf`: HDF5 + netCDF-C
+### DataFrame I/O
 
-`nc` (alias `netcdf`) enables NetCDF I/O for `DataFrame` via the [`netcdf`](https://crates.io/crates/netcdf) crate, which links against the system HDF5 and netCDF-C libraries.
+The default build needs no external C libraries. Each format is opt-in. The following limits matter when exchanging data with other programs.
 
-| Platform              | Install                                              |
-| --------------------- | ---------------------------------------------------- |
-| Debian / Ubuntu       | `sudo apt install libnetcdf-dev libhdf5-dev`         |
-| Fedora / RHEL         | `sudo dnf install netcdf-devel hdf5-devel`           |
-| Arch Linux            | `sudo pacman -S netcdf hdf5`                         |
-| macOS (Homebrew)      | `brew install netcdf hdf5`                           |
+| Feature | API and representation |
+| --- | --- |
+| `csv` | `read_csv` returns string columns. Empty fields (even quoted) and absent trailing fields now become null instead of shifting later rows. Extra fields are errors. |
+| `json` | `read_json` accepts records or columns. `write_json_as` supports `JsonLayout::Rows` and `Columns`. `read_jsonl` and `write_jsonl` use one object per line. Use `read_json_with_schema` or `read_jsonl_with_schema` to override inference. Nested cells and nonfinite numbers are unsupported. |
+| `arrow-ipc` | Uncompressed Feather V2 files and IPC streams. `read_ipc`, `write_ipc`, `read_ipc_stream`, `write_ipc_stream`. |
+| `parquet-lite`, `parquet` | Flat tables. Lite supports uncompressed and Snappy, full adds the other codecs. Arrow and Parquet preserve null positions and pad short columns with nulls. Use fixed-width integers; characters become UTF-8 strings. |
+| `npy`, `npz` | Rank-one `Series`, rank-two `Matrix` (f64), and `ComplexMatrix` (complex128 with `complex`). No pickle. NPY rejects nulls. `write_npz` stores named columns and a `__peroxide_frame_v1__` sidecar for labels, types and masks. NumPy sees the physical arrays, not the masks. |
+| `fits` | Pure Rust. A 2D primary image or a scalar binary table after an empty primary HDU. Strings are printable ASCII without trailing spaces. Other readers must apply the `PER_VALID` column when `PERMASK` is true. |
+| `nc-native` | Pure Rust CDF-1 and CDF-2. `write_nc_classic`, `write_nc_classic_64` and `read_nc` support one-dimensional classic numeric and byte-character variables. |
+| `nc` / `netcdf` | Links system `libnetcdf` directly. `write_nc` defaults to NetCDF-4 with `nc`, CDF-1 with `nc-native` alone. With both, classic input uses the native reader. NetCDF reads raw values, not scale or fill attributes. Fill or drop nulls before writing. |
+| `hdf5` | System HDF5 1.10 or later. `write_hdf5` and `read_hdf5` use a versioned Peroxide frame schema with validity datasets or `/matrix` for a 2D f64 matrix. Not a generic HDF5 table reader. |
 
-> **Note:** Peroxide currently pins `netcdf = "0.7"`, which transitively uses `hdf5-sys 0.8.x`.
-> That `hdf5-sys` only recognizes the **HDF5 1.x** version string and rejects HDF5 2.x with `Invalid H5_VERSION`.
-> If your distribution ships HDF5 2.x (e.g. recent rolling-release Linux), install an HDF5 1.14.x package alongside (Debian/Ubuntu LTS releases still default to 1.10/1.14) or wait for the planned bump to `netcdf 0.12`.
-> The `nc` build will succeed against any HDF5 1.x.
+Only `nc` and `hdf5` in this table require system format libraries. For `nc` install the netCDF-C development library on the linker search path. For `hdf5` install a C compiler, `pkg-config` and HDF5 development headers (`hdf5.pc`). On Debian or Ubuntu, install `libnetcdf-dev libhdf5-dev pkg-config build-essential`. On Arch Linux, install `netcdf hdf5 pkgconf base-devel`. Both native backends serialize library access through one lock within Peroxide.
 
 ## Install
 
@@ -383,8 +389,14 @@ The remaining single-crate flags exist so advanced users can pull in just one op
 | `O3-mkl`         | Intel MKL               | Same, using Intel MKL                                         |
 | `O3-netlib`      | Netlib                  | Same, using the reference Netlib BLAS                         |
 | `plot`           | Python 3 + matplotlib   | High-level `Plot2D` API                                       |
-| `nc`             | HDF5 + netCDF-C         | NetCDF I/O for `DataFrame`                                    |
-| `parquet`        | (pure Rust)             | Parquet I/O for `DataFrame` (pulls in `arrow`, `indexmap`)    |
+| `nc`             | netCDF-C                | NetCDF-4 and classic files |
+| `nc-native`      | (pure Rust)             | Classic CDF-1 and CDF-2 |
+| `hdf5`           | HDF5, pkg-config, C compiler | Peroxide tables and matrices |
+| `fits`           | (pure Rust)             | FITS images and binary tables |
+| `npy` / `npz`    | (pure Rust)             | NumPy arrays and archives |
+| `arrow-ipc`      | (pure Rust)             | Arrow IPC files and streams |
+| `parquet-lite`   | (pure Rust)             | Parquet with Snappy |
+| `parquet`        | bundled codecs          | Parquet with all default codecs |
 | `complex`        | (pure Rust)             | Complex vectors / matrices + `cgemm` matmul                   |
 | `num-complex`    | (pure Rust)             | 1D `fft` and `ifft` without complex matrices. Core convolution already uses the underlying crate. |
 | `rustfft`        | (pure Rust)             | RustFFT for transforms and FFT convolution. Enables `complex`. |
@@ -407,10 +419,10 @@ Use them only if you want to depend on the underlying crate without the surround
 | `blas`        | `blas`           | Raw BLAS bindings only                                      |
 | `lapack`      | `lapack`         | Raw LAPACK bindings only                                    |
 | `pyo3`        | `pyo3`           | Python 3 interop without the `Plot2D` API                   |
-| `netcdf`      | `netcdf`         | Alias for `nc`                                              |
+| `netcdf`      | system libnetcdf | Alias for `nc`                                              |
 | `rayon`       | `rayon`          | Raw rayon dependency only                                   |
-| `arrow`       | `arrow`          | Raw arrow dependency only                                   |
-| `indexmap`    | `indexmap`       | Raw indexmap dependency only                                |
+| `arrow`       | `arrow-array`, `arrow-schema` | Shared Arrow types, without the umbrella crate |
+| `indexmap`    | `indexmap`       | Ordered JSON column storage, not required by Parquet |
 
 </details>
 
