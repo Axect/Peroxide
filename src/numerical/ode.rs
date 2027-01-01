@@ -203,6 +203,13 @@ pub trait ODESolver {
 
 /// A basic ODE solver using a specified integrator.
 ///
+/// Integrates forward over a finite, nondecreasing interval. For a nonempty
+/// interval the initial step must be positive and finite. The last trial is
+/// shortened if needed so the final sample is at the requested endpoint.
+/// A step that cannot advance the clock, or whose clock increment differs
+/// from the integration step by more than `sqrt(f64::EPSILON)` in relative
+/// terms, returns an error. Shift the time origin for very large timestamps.
+///
 /// # Example
 ///
 /// ```
@@ -242,6 +249,14 @@ impl<I: ODEIntegrator> BasicODESolver<I> {
     }
 }
 
+fn check_clock(t: f64, h: f64) -> Result<()> {
+    let elapsed = (t + h) - t;
+    if !elapsed.is_finite() || elapsed <= 0. || (elapsed - h).abs() > h * f64::EPSILON.sqrt() {
+        bail!("ODE clock cannot resolve step {} at t = {}", h, t);
+    }
+    Ok(())
+}
+
 impl<I: ODEIntegrator> ODESolver for BasicODESolver<I> {
     fn solve<P: ODEProblem>(
         &self,
@@ -250,14 +265,33 @@ impl<I: ODEIntegrator> ODESolver for BasicODESolver<I> {
         dt: f64,
         initial_conditions: &[f64],
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
-        let mut t = t_span.0;
+        let (mut t, end) = t_span;
+        if !t.is_finite() || !end.is_finite() || end < t {
+            bail!("BasicODESolver requires a finite forward interval");
+        }
         let mut dt = dt;
         let mut y = initial_conditions.to_vec();
         let mut t_vec = vec![t];
         let mut y_vec = vec![y.clone()];
 
-        while t < t_span.1 {
-            let (dt_used, dt_next) = self.integrator.step_with_size(problem, t, &mut y, dt)?;
+        while t < end {
+            if !dt.is_finite() || dt <= 0. {
+                bail!("ODE step size must be positive and finite");
+            }
+            let mut trial = dt.min(end - t);
+            // Subtraction across zero can round the remaining distance up.
+            // Reduce the positive trial by one ULP before evaluating the RHS.
+            if t + trial > end {
+                trial = f64::from_bits(trial.to_bits() - 1);
+            }
+            check_clock(t, trial)?;
+            let (dt_used, dt_next) = self.integrator.step_with_size(problem, t, &mut y, trial)?;
+            if !(dt_used > 0. && dt_used <= trial) {
+                bail!("invalid accepted step {} at t = {}", dt_used, t);
+            }
+            if dt_used != trial {
+                check_clock(t, dt_used)?;
+            }
             t += dt_used;
             t_vec.push(t);
             y_vec.push(y.clone());
@@ -334,6 +368,22 @@ impl<BU: ButcherTableau> ODEIntegrator for BU {
         let mut iter_count = 0usize;
         let mut dt = dt;
         let n_k = Self::C.len();
+        if !Self::BE.is_empty() {
+            if !(self.tol().is_finite()
+                && self.tol() > 0.
+                && self.safety_factor().is_finite()
+                && self.safety_factor() > 0.
+                && self.min_step_size() >= 0.
+                && self.max_step_size() > 0.
+                && self.min_step_size() <= self.max_step_size()
+                && self.max_step_size().is_finite()
+                && dt.is_finite()
+                && dt > 0.)
+            {
+                bail!("invalid adaptive step size or controller settings");
+            }
+            dt = dt.min(self.max_step_size());
+        }
 
         loop {
             let mut k_vec = vec![vec![0.0; n]; n_k];
@@ -361,13 +411,24 @@ impl<BU: ButcherTableau> ODEIntegrator for BU {
                     for (j, kj) in k_vec.iter().enumerate().take(n_k) {
                         s += (Self::BU[j] - Self::BE[j]) * kj[i];
                     }
-                    error = error.max(dt * s.abs())
+                    let estimate = dt * s.abs();
+                    if !estimate.is_finite() {
+                        bail!("non-finite Runge-Kutta error estimate at t = {}", t);
+                    }
+                    error = error.max(estimate);
                 }
 
-                let factor = (self.tol() / error).powf(1.0 / (self.order() as f64 + 1.0));
-                let new_dt = self.safety_factor() * dt * factor;
-                let new_dt = new_dt.clamp(self.min_step_size(), self.max_step_size());
+                let new_dt = if error == 0. {
+                    self.max_step_size()
+                } else {
+                    let factor = (self.tol() / error).powf(1.0 / (self.order() as f64 + 1.0));
+                    (self.safety_factor() * dt * factor)
+                        .clamp(self.min_step_size(), self.max_step_size())
+                };
 
+                if !new_dt.is_finite() || new_dt <= 0. {
+                    bail!("adaptive controller produced an invalid next step");
+                }
                 if error < self.tol() {
                     for i in 0..n {
                         let mut s = 0.0;
@@ -379,8 +440,13 @@ impl<BU: ButcherTableau> ODEIntegrator for BU {
                     return Ok((dt, new_dt));
                 } else {
                     iter_count += 1;
+                    // A final trial can already be shorter than min_step_size.
+                    // Never enlarge a rejected trial beyond the remaining span.
                     if iter_count >= self.max_step_iter() {
                         bail!(ODEError::ReachedMaxStepIter);
+                    }
+                    if new_dt >= dt {
+                        bail!("rejected ODE step cannot be reduced further");
                     }
                     dt = new_dt;
                 }
