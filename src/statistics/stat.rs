@@ -744,9 +744,11 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
 /// * `median`
 /// * `quantile`
 ///
-/// Quantiles follow the nine sample quantile definitions of R (Hyndman & Fan, 1996).
-/// Probabilities must lie in `[0, 1]`; anything else panics. A `NaN` probability, an
-/// empty sample, or a sample containing `NaN` gives `NaN`.
+/// Implements the nine Hyndman–Fan (1996) sample quantile definitions used by R, with
+/// explicit handling of empty samples and `NaN` values. Probabilities within
+/// `100 * f64::EPSILON` of the interval `[0, 1]` are clamped to its endpoints; other
+/// out-of-range probabilities panic. A `NaN` probability, an empty sample, or a sample
+/// containing `NaN` produces `NaN`.
 pub trait OrderedStat {
     type Array;
     type Value;
@@ -822,11 +824,6 @@ fn checked_prob(q: f64) -> f64 {
     q.clamp(0f64, 1f64)
 }
 
-/// Is `h` a whole number up to rounding error? `q * n` may be slightly off a whole number.
-fn near_whole(h: f64) -> bool {
-    (h - h.round()).abs() <= 4f64 * f64::EPSILON * h.abs()
-}
-
 /// Order statistic position of the `q` quantile of `n > 0` values.
 ///
 /// Returns the 0-based index `lo` and the weight `g` in `[0, 1)` such that the quantile is
@@ -834,27 +831,31 @@ fn near_whole(h: f64) -> bool {
 /// the last index.
 fn quantile_position(q: f64, n: usize, t: QType) -> (usize, f64) {
     let nf = n as f64;
+    // Position rules of R's `quantile.default`. `fuzz` absorbs a relative rounding error
+    // just below a whole position, as `q * n` may be slightly off a whole number.
+    let fuzz = 4f64 * f64::EPSILON;
     // 1-based order statistic `j` and weight `g` of `x_(j+1)`, with `x_(0) = x_(1)` and
     // `x_(n+1) = x_(n)`.
     let (j, g) = match t {
         Type1 | Type2 => {
             let h = q * nf;
-            if !near_whole(h) {
-                (h.floor() + 1f64, 0f64)
+            let j = (h * (1f64 + fuzz)).floor();
+            if h > j {
+                (j + 1f64, 0f64)
             } else if let Type1 = t {
-                (h.round(), 0f64)
+                (j, 0f64)
             } else {
-                (h.round(), 0.5)
+                (j, 0.5)
             }
         }
         Type3 => {
             // Nearest order statistic; ties go to the even one.
             let h = q * nf - 0.5;
-            if !near_whole(h) {
-                (h.floor() + 1f64, 0f64)
+            let j = (h * (1f64 + fuzz)).floor();
+            if h != j || j.rem_euclid(2f64) == 1f64 {
+                (j + 1f64, 0f64)
             } else {
-                let j = h.round();
-                (if j % 2f64 == 0f64 { j } else { j + 1f64 }, 0f64)
+                (j, 0f64)
             }
         }
         _ => {
@@ -866,13 +867,12 @@ fn quantile_position(q: f64, n: usize, t: QType) -> (usize, f64) {
                 Type8 => (1f64 / 3f64, 1f64 / 3f64),
                 _ => (3f64 / 8f64, 3f64 / 8f64),
             };
+            // Type7 uses the exact position; the others also drop a weight below `fuzz`.
+            let fuzz = if let Type7 = t { 0f64 } else { fuzz };
             let h = a + q * (nf + 1f64 - a - b);
-            if near_whole(h) {
-                (h.round(), 0f64)
-            } else {
-                let j = h.floor();
-                (j, h - j)
-            }
+            let j = (h * (1f64 + fuzz)).floor();
+            let g = h - j;
+            (j, if g < fuzz { 0f64 } else { g })
         }
     };
     if j < 1f64 {
@@ -897,6 +897,9 @@ fn quantile_value(v: &mut [f64], lo: usize, g: f64) -> f64 {
 fn interpolate(a: f64, b: f64, g: f64) -> f64 {
     if a == b {
         a
+    } else if g == 0.5 {
+        // Correctly rounded and free of overflow and underflow
+        a.midpoint(b)
     } else {
         (1f64 - g) * a + g * b
     }
