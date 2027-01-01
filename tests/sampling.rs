@@ -120,3 +120,33 @@ fn prs_zero_samples_still_validates_input() {
     let mut rng = smallrng_from_seed(42);
     assert!(prs_with_rng(|_| 0f64, 0, (0f64, 1f64), 10, 1e-4, &mut rng).is_err());
 }
+
+#[test]
+fn dirichlet_empty_shapes() {
+    let mut rng = smallrng_from_seed(1);
+    let s = Dirichlet(Vec::<f64>::new()).sample_with_rng(&mut rng, 3);
+    assert_eq!((s.nrow(), s.ncol()), (3, 0));
+    // No draw happens for n = 0, so invalid parameters are not reached.
+    let s = Dirichlet(vec![-1f64, 2f64]).sample_with_rng(&mut rng, 0);
+    assert_eq!((s.nrow(), s.ncol()), (0, 2));
+}
+
+#[test]
+fn dirichlet_rows_on_simplex() {
+    let mut rng = smallrng_from_seed(5);
+    let s = Dirichlet(vec![0.2, 1.0, 4.0]).sample_with_rng(&mut rng, 500);
+    for i in 0..s.nrow() {
+        let row = s.row(i);
+        assert!(row.iter().all(|&x| (0f64..=1f64).contains(&x)));
+        assert!((row.iter().sum::<f64>() - 1f64).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn prs_samples_stay_in_support() -> anyhow::Result<()> {
+    let mut rng = smallrng_from_seed(11);
+    let s = prs_with_rng(bump, 5000, (-1f64, 3f64), 7, 1e-3, &mut rng)?;
+    assert_eq!(s.len(), 5000);
+    assert!(s.iter().all(|&x| bump(x) > 0f64));
+    Ok(())
+}
