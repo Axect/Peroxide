@@ -191,7 +191,8 @@ Peroxide can do many things.
   - Interpolation & splines: Lagrange interpolation, Cubic / Cubic Hermite (Akima, quadratic slope estimation) / B-Spline
     - Cubic and cubic Hermite splines require at least three finite, strictly increasing node coordinates with matching values. Reversing the integration limits reverses the sign. B-splines use the left limit at the final parameter.
   - Non-linear regression: Gradient Descent, Levenberg-Marquardt
-    - If the model returns `None` for a trial, gradient descent stops at the last accepted parameters. Levenberg-Marquardt retains those parameters and increases damping for another trial when the iteration and damping limits permit.
+    - A trial is invalid if its parameters or residuals are nonfinite or the model returns `None`. Gradient descent stops at the last accepted parameters. Levenberg-Marquardt retains those parameters and increases damping for another trial when the iteration and damping limits permit.
+    - `get_error()` reports the root mean square residual at the returned parameters. It rescales finite residuals when squaring them would overflow or underflow.
   - ODE (trait-based since `v0.36.0`): explicit (Ralston 3rd & 4th, Runge-Kutta 4th & 5th), embedded (Bogacki-Shampine 3(2), Runge-Kutta-Fehlberg 5(4) & 8(7), Dormand-Prince 5(4), Tsitouras 5(4)), implicit (Gauss-Legendre 4th)
     - `BasicODESolver::solve` advances by the accepted step and clips the final trial to the endpoint. For manual integration, `step_with_size` returns `(accepted_dt, next_dt)` and `stepper` reuses scratch space across calls.
     - With a deterministic, side-effect-free RHS, `solve_with_fsal` reuses derivatives in RK5, BS23, DP45 and TSIT45. Ordinary `solve` keeps every RHS call, including retries.

@@ -139,6 +139,25 @@ fn gd_scales_before_contracting_the_residual() {
 }
 
 #[test]
+fn lm_refreshes_pivots_after_a_rejected_step_and_a_new_jacobian() {
+    // At p0 = 1 the largest derivative is 4 (last column). Reject the
+    // undamped p0 = 7; unit damping gives p0 = 4, now the first column
+    // has derivative 8. The next damping is 1/3.
+    let mut opt = Optimizer::new(
+        matrix(vec![0., 1., 2., 13., 3., 8.], 3, 2, Col),
+        |_, p| (p[0].x() <= 5.).then(|| vec![p[0] * p[0], 3. * p[1], 4. * p[2]]),
+    );
+    let p = opt
+        .set_init_param(vec![1., 0., 0.])
+        .set_lambda_init(0.)
+        .set_max_iter(3)
+        .optimize();
+    for (&actual, expected) in p.iter().zip([4. - 9. / 32., 0.875, 1.75]) {
+        assert!((actual - expected).abs() < 1e-14);
+    }
+}
+
+#[test]
 fn lm_permutations_preserve_parameter_order() {
     let mut opt = Optimizer::new(
         matrix(vec![0., 1., 2., 3., 20., -6., 1., 12.], 4, 2, Col),

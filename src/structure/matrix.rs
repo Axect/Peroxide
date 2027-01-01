@@ -5465,10 +5465,8 @@ fn swap_row_tail(data: &mut [f64], n: usize, a: usize, b: usize, from: usize) {
 ///
 /// Works in place on the native storage order of `m`, so every inner loop is contiguous.
 /// On return the strict lower part holds the negated multipliers and the upper part holds `U`.
-fn gecp(m: &mut Matrix) -> (Vec<usize>, Vec<usize>) {
+fn gecp(m: &mut Matrix, r: &mut [usize], s: &mut [usize]) {
     let n = m.col;
-    let mut r = vec![0usize; n - 1];
-    let mut s = vec![0usize; n - 1];
     let shape = m.shape;
     let a = &mut m.data[..n * n];
     for k in 0..n - 1 {
@@ -5554,7 +5552,6 @@ fn gecp(m: &mut Matrix) -> (Vec<usize>, Vec<usize>) {
             }
         }
     }
-    (r, s)
 }
 
 /// Packed complete-pivoting LU of a square matrix, in the storage order of `m`.
@@ -5565,7 +5562,9 @@ fn lu_packed(m: &Matrix) -> (Vec<usize>, Vec<usize>, Matrix) {
     assert_eq!(m.col, m.row);
     let n = m.row;
     let mut a = m.clone();
-    let (p, q) = gecp(&mut a);
+    let mut p = vec![0; n - 1];
+    let mut q = vec![0; n - 1];
+    gecp(&mut a, &mut p, &mut q);
     let (sr, sc) = match a.shape {
         Row => (n, 1),
         Col => (1, n),
@@ -5609,6 +5608,32 @@ fn full_l(packed: &Matrix, p: &[usize]) -> Vec<f64> {
     l
 }
 
+/// Reuse the damped normal matrix and both pivot buffers across LM trials.
+/// `a` is row-major and is overwritten with the packed factors.
+pub(crate) fn solve_normal_step(
+    a: &mut Matrix,
+    p: &mut [usize],
+    q: &mut [usize],
+    step: &mut [f64],
+) -> bool {
+    let n = step.len();
+    assert_eq!((a.row, a.col, a.shape), (n, n, Row));
+    gecp(a, p, q);
+    if (0..n).any(|i| a.data[i * n + i] == 0. || !a.data[i * n + i].is_finite())
+        || p.iter().enumerate().any(|(i, &r)| r < i)
+    {
+        return false;
+    }
+    for (i, row) in a.data.chunks_exact_mut(n).enumerate() {
+        for v in &mut row[..i] {
+            *v = -*v;
+        }
+    }
+    pivot_l(&mut a.data, n, n, 1, p);
+    lu_solve_rows(&a.data, None, n, p, q, step, 1);
+    true
+}
+
 /// Complete-pivoting solve of `self * X = W` in place, `W` being `n x k` row-major.
 #[cfg(not(feature = "O3"))]
 fn lu_solve_in_place(m: &Matrix, w: &mut [f64], k: usize) {
@@ -5633,7 +5658,6 @@ fn lu_solve_in_place(m: &Matrix, w: &mut [f64], k: usize) {
 ///
 /// Each column of `X` is bitwise identical to permuting the column, applying
 /// `forward_subs` on `L`, `back_subs` on `U` and the reverse column permutation.
-#[cfg(not(feature = "O3"))]
 fn lu_solve_rows(
     lu: &[f64],
     full_l: Option<&[f64]>,
@@ -5650,7 +5674,14 @@ fn lu_solve_rows(
             top[a * k..(a + 1) * k].swap_with_slice(&mut bottom[..k]);
         }
     }
-    let mut acc = vec![0f64; k];
+    let mut scalar = [0.];
+    let mut scratch;
+    let acc: &mut [f64] = if k == 1 {
+        &mut scalar
+    } else {
+        scratch = vec![0.; k];
+        &mut scratch
+    };
     // Forward substitution with L (a unit diagonal gives `1 / 1 * x == x` exactly)
     let l_mat = full_l.unwrap_or(lu);
     if let Some(l) = full_l {
@@ -5669,13 +5700,13 @@ fn lu_solve_rows(
         }
         match full_l {
             None => {
-                for (x, &s) in rest[..k].iter_mut().zip(&acc) {
+                for (x, &s) in rest[..k].iter_mut().zip(acc.iter()) {
                     *x -= s;
                 }
             }
             Some(l) => {
                 let inv = 1f64 / l[i * n + i];
-                for (x, &s) in rest[..k].iter_mut().zip(&acc) {
+                for (x, &s) in rest[..k].iter_mut().zip(acc.iter()) {
                     *x = inv * (*x - s);
                 }
             }
@@ -5700,7 +5731,7 @@ fn lu_solve_rows(
             }
         }
         let inv = 1f64 / lu[i * n + i];
-        for (x, &s) in head[i * k..].iter_mut().zip(&acc) {
+        for (x, &s) in head[i * k..].iter_mut().zip(acc.iter()) {
             *x = inv * (*x - s);
         }
     }
