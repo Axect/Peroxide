@@ -39,6 +39,45 @@ fn test_zero_weight_gap() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn cumulative_mass_tracks_gaps_and_mutations() -> Result<(), Box<dyn std::error::Error>> {
+    fn check(d: &WeightedUniform<f64>) {
+        for x in [
+            -1.,
+            0.,
+            0.4,
+            1.,
+            2.,
+            2.5,
+            3.,
+            4.,
+            5.,
+            8.,
+            12.,
+            f64::INFINITY,
+        ] {
+            let mass = d
+                .weights()
+                .iter()
+                .zip(d.intervals())
+                .fold(0., |s, (w, (a, b))| s + w * (x.max(*a).min(*b) - a));
+            assert_eq!(d.cdf(x), mass / d.sum());
+        }
+    }
+    let mut d = WeightedUniform::new(
+        vec![0., 2., 0., 0., 1., 3.],
+        vec![-1., 0., 1., 2., 3., 5., 8.],
+    )?;
+    check(&d);
+    d.update_weights(vec![1., 0., 4.]);
+    check(&d);
+    d.update_intervals(vec![0., 2., 4., 12.]);
+    check(&d);
+    d.update_intervals(vec![0., 3., 1., 5.]);
+    check(&d);
+    Ok(())
+}
+
+#[test]
 fn test_sample_unequal_widths() -> Result<(), Box<dyn std::error::Error>> {
     // Equal densities on [0, 1] and [1, 10] are the uniform distribution on [0, 10]
     let unif = WeightedUniform::new(vec![1f64, 1f64], vec![0f64, 1f64, 10f64])?;

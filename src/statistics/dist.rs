@@ -429,6 +429,8 @@ pub struct WeightedUniform<T: PartialOrd + SampleUniform + Copy + Into<f64>> {
     weights: Vec<T>,
     sum: T,
     intervals: Vec<(T, T)>,
+    // Unnormalized mass up to each right endpoint, for binary-search CDFs.
+    cumulative: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -482,29 +484,45 @@ impl WeightedUniform<f64> {
             bail!(LengthMismatchError);
         }
 
-        // Remove zero weights & corresponding intervals
-        let mut i = 0;
-        let mut j = weights.len();
-        while i < j {
-            if weights[i] == 0f64 {
-                weights.remove(i);
-                intervals.remove(i);
-                j -= 1;
-            } else {
-                i += 1;
+        // Compact both arrays together, preserving gaps and interval order.
+        let mut kept = 0;
+        for i in 0..weights.len() {
+            if weights[i] != 0. {
+                weights[kept] = weights[i];
+                intervals[kept] = intervals[i];
+                kept += 1;
             }
         }
+        weights.truncate(kept);
+        intervals.truncate(kept);
 
-        let sum = weights
-            .iter()
-            .zip(intervals.iter())
-            .fold(0f64, |acc, (w, (a, b))| acc + w * (b - a));
-
-        Ok(WeightedUniform {
+        let mut dist = Self {
             weights,
-            sum,
             intervals,
-        })
+            sum: 0.,
+            cumulative: Vec::new(),
+        };
+        dist.refresh_mass();
+        Ok(dist)
+    }
+
+    fn refresh_mass(&mut self) {
+        self.cumulative.clear();
+        self.cumulative.reserve(self.weights.len());
+        self.sum = 0.;
+        let mut end = f64::NEG_INFINITY;
+        let mut ordered = true;
+        for (&w, &(a, b)) in self.weights.iter().zip(&self.intervals) {
+            ordered &= end <= a && a <= b && a.is_finite() && b.is_finite() && w.is_finite();
+            self.sum += w * (b - a);
+            self.cumulative.push(self.sum);
+            end = b;
+        }
+        // Constructors historically accept unordered endpoints. Only use
+        // binary search when the intervals satisfy its partition invariant.
+        if !ordered {
+            self.cumulative.clear();
+        }
     }
 
     /// Create WeightedUniform from max pooling
@@ -598,21 +616,13 @@ impl WeightedUniform<f64> {
     pub fn update_weights(&mut self, weights: Vec<f64>) {
         assert_eq!(self.intervals.len(), weights.len());
         self.weights = weights;
-        self.sum = self
-            .weights
-            .iter()
-            .zip(self.intervals.iter())
-            .fold(0f64, |acc, (w, (a, b))| acc + w * (b - a));
+        self.refresh_mass();
     }
 
     pub fn update_intervals(&mut self, intervals: Vec<f64>) {
         assert_eq!(self.weights.len() + 1, intervals.len());
         self.intervals = auto_zip(&intervals);
-        self.sum = self
-            .weights
-            .iter()
-            .zip(self.intervals.iter())
-            .fold(0f64, |acc, (w, (a, b))| acc + w * (b - a));
+        self.refresh_mass();
     }
 
     pub fn weight_at(&self, x: f64) -> f64 {
@@ -1065,11 +1075,20 @@ impl RNG for WeightedUniform<f64> {
 
     fn cdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64 {
         let x: f64 = x.into();
-        self.weights
-            .iter()
-            .zip(self.intervals.iter())
-            .fold(0f64, |acc, (w, (a, b))| acc + w * (x.max(*a).min(*b) - a))
-            / self.sum
+        if self.cumulative.is_empty() {
+            return self
+                .weights
+                .iter()
+                .zip(&self.intervals)
+                .fold(0., |acc, (w, (a, b))| acc + w * (x.max(*a).min(*b) - a))
+                / self.sum;
+        }
+        let i = self.intervals.partition_point(|&(_, end)| end <= x);
+        let mut mass = if i == 0 { 0. } else { self.cumulative[i - 1] };
+        if let Some(&(start, _)) = self.intervals.get(i) {
+            mass += self.weights[i] * (x.max(start) - start);
+        }
+        mass / self.sum
     }
 }
 
