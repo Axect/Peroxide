@@ -50,9 +50,41 @@ pub fn poch(x: f64, n: usize) -> f64 {
 
 /// Regularized incomplete gamma integral (Lower)
 ///
-/// Wrapper of `gammp` function of `puruspe` crate
+/// Uses a positive series at least five standard deviations below the
+/// mean for shapes from 100 to 10^7, and `puruspe::gammp` elsewhere.
 pub fn inc_gamma(a: f64, x: f64) -> f64 {
-    puruspe::gammp(a, x)
+    // A fixed x/a threshold can cut through a representable tail
+    // truncated to zero by the quadrature backend. Bound the shape too:
+    // near the mean the cost of the series grows as sqrt(a).
+    if !((100.0..=1e7).contains(&a) && x >= 0. && x <= a - 5. * a.sqrt()) {
+        return puruspe::gammp(a, x);
+    }
+    if x == 0. {
+        return 0.;
+    }
+    // P(a,x) = exp(-x) x^a / Gamma(a+1) times
+    // 1 + x/(a+1) + x^2/((a+1)(a+2)) + ...
+    // Use Stirling's expansion for the log prefactor, cancelling the
+    // a*ln(a) terms analytically. The next term is 1/(1188 a^9).
+    let inv = a.recip();
+    let z = inv * inv;
+    let correction = inv * (1. / 12. + z * (-1. / 360. + z * (1. / 1260. - z / 1680.)));
+    let delta = (x - a) / a;
+    let log_prefactor = a * (delta.ln_1p() - delta)
+        - 0.5 * (a.ln() + (2. * std::f64::consts::PI).ln())
+        - correction;
+    // Every successive ratio is bounded by x/a. The unsummed tail
+    // after each term is therefore at most term * x/(a-x).
+    let bound = x / (a - x);
+    let mut sum = 1.;
+    let mut term = 1.;
+    let mut k = 1.;
+    while bound * term > f64::EPSILON * sum {
+        term *= x / (a + k);
+        sum += term;
+        k += 1.;
+    }
+    (log_prefactor + sum.ln()).exp()
 }
 
 /// Inverse of regularized incomplete gamma integral (Lower)

@@ -99,6 +99,12 @@ fn test_beta_gamma_lognormal_off_support() {
 }
 
 #[test]
+fn gamma_cdf_preserves_deep_lower_tail() {
+    let p = Gamma(1000., 0.5).cdf(500.);
+    assert!((p / 7.699989995931592e-279 - 1.).abs() < 1e-12);
+}
+
+#[test]
 fn test_beta_gamma_pdf_large_parameters() {
     // Reference values from scipy.stats. Gamma was inf or NaN, Beta was inf.
     assert!(nearly_eq(Gamma(150.0, 1.0).pdf(150.0), 0.03255540945683455));
