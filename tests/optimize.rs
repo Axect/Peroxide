@@ -91,3 +91,34 @@ fn test_LM_exponential_recovers_parameters() {
     assert!((p[0] - amp).abs() < 1e-6);
     assert!((p[1] - rate).abs() < 1e-6);
 }
+
+// y = p[0] / (1 + exp(-p[1] * (t - p[2])))
+#[allow(clippy::ptr_arg)]
+fn logistic(x: &Vec<f64>, p: Vec<AD>) -> Option<Vec<AD>> {
+    Some(
+        x.iter()
+            .map(|t| AD1(*t, 0f64))
+            .map(|t| p[0] / (1f64 + (-p[1] * (t - p[2])).exp()))
+            .collect(),
+    )
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn test_LM_logistic_recovers_parameters() {
+    let p_true = [4f64, 2f64, 5f64];
+    let x = seq(0, 10, 0.1);
+    let y = x.fmap(|t| p_true[0] / (1f64 + (-p_true[1] * (t - p_true[2])).exp()));
+    let data = hstack!(x, y);
+
+    let mut opt = Optimizer::new(data, logistic);
+    let p = opt
+        .set_init_param(vec![3f64, 2f64, 8f64])
+        .set_max_iter(100)
+        .set_method(LevenbergMarquardt)
+        .optimize();
+
+    for i in 0..3 {
+        assert!((p[i] - p_true[i]).abs() < 1e-6);
+    }
+}

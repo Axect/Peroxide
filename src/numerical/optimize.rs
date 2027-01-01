@@ -320,7 +320,6 @@ where
                     let p_temp = &p + &h;
                     match unsafe_f(p_temp.data.to_ad_vec()) {
                         Some(value) => {
-                            let j_temp = jacobian(safe_f, &p.data);
                             let y_hat_temp: Matrix = value.to_f64_vec().into();
                             let chi2_temp = ((&y - &y_hat_temp).t() * (&y - &y_hat_temp))[(0, 0)];
                             let rho = (chi2 - chi2_temp)
@@ -331,7 +330,7 @@ where
                                 p = p_temp;
                                 valid_p = p.clone();
                                 err_stack = 0;
-                                j = j_temp;
+                                j = jacobian(safe_f, &p.data);
                                 jtj = &j.t() * &j;
                                 y_hat = y_hat_temp;
                                 chi2 = chi2_temp;
