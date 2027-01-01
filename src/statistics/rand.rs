@@ -471,6 +471,9 @@ where
     let mut result = vec![0f64; n];
 
     let w = WeightedUniform::from_max_pool_1d(f, (a, b), m, eps)?;
+    if n == 0 {
+        return Ok(result);
+    }
 
     let mut initial_x = w.sample(n);
     let mut left_num = n;
@@ -540,6 +543,9 @@ where
     let mut result = vec![0f64; n];
 
     let w = WeightedUniform::from_max_pool_1d(f, (a, b), m, eps)?;
+    if n == 0 {
+        return Ok(result);
+    }
 
     let mut initial_x = w.sample_with_rng(rng, n);
     let mut left_num = n;

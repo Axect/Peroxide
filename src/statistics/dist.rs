@@ -704,19 +704,17 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
     fn sample_with_rng<R: Rng + Clone>(&self, rng: &mut R, n: usize) -> Vec<f64> {
         match self {
             Bernoulli(prob) => {
-                assert!(
-                    (*prob).into() <= 1f64,
-                    "Probability should be smaller than 1"
-                );
+                let p: f64 = (*prob).into();
+                assert!(p <= 1f64, "Probability should be smaller than 1");
 
                 let mut v = vec![0f64; n];
 
+                // `u < p` keeps Bernoulli(0) at 0 even when the draw is exactly 0;
+                // p = 1 is explicit so a closed-range draw of 1 cannot fail it.
                 for slot in v.iter_mut() {
                     let uniform = rng.random_range(0f64..=1f64);
-                    if uniform <= (*prob).into() {
+                    if p >= 1f64 || uniform < p {
                         *slot = 1f64;
-                    } else {
-                        *slot = 0f64;
                     }
                 }
                 v
