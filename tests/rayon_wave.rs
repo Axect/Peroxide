@@ -121,7 +121,7 @@ fn fixed_reductions_preserve_chunk_rounding_across_worker_counts() {
                 assert_eq!(a.par_norm(Norm::L1).to_bits(), l1.to_bits(), "n={n}");
                 assert_eq!(a.par_norm(Norm::Lp(1.5)).to_bits(), lp.to_bits(), "n={n}");
                 assert_eq!(special.par_norm(Norm::LInf).to_bits(), 0, "n={n}");
-                assert!(special.par_norm(Norm::L1).is_nan(), "n={n}");
+                assert!(special.par_norm(Norm::L1).is_nan(), "n={}", n);
                 #[cfg(not(feature = "O3"))]
                 {
                     assert_eq!(
@@ -138,6 +138,65 @@ fn fixed_reductions_preserve_chunk_rounding_across_worker_counts() {
             });
         }
     }
+}
+
+#[test]
+fn extreme_vector_norms_in_one_and_four_worker_pools() {
+    let n = 2 * 8192 + 5;
+    let mut linf = vec![-0.; n];
+    linf[1] = f64::NAN;
+    linf[n - 1] = -1e300;
+    for workers in [1, 4] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap()
+            .install(|| {
+                for scale in [1e200f64, -1e200, 1e-200, -1e-170] {
+                    let v = vec![scale; n];
+                    let expected = scale.abs() * (n as f64).sqrt();
+                    assert_close(v.par_norm(Norm::L2), expected, 1e-12);
+                }
+
+                let mut nonfinite = vec![1.; n];
+                nonfinite[n - 1] = f64::INFINITY;
+                assert_eq!(nonfinite.par_norm(Norm::L2), f64::INFINITY);
+                nonfinite[n - 1] = f64::NAN;
+                assert!(nonfinite.par_norm(Norm::L2).is_nan());
+                assert!(nonfinite.par_norm(Norm::Lp(2.5)).is_nan());
+                assert_eq!(linf.par_norm(Norm::LInf), 1e300);
+            });
+    }
+}
+
+#[cfg(not(feature = "O3"))]
+#[test]
+fn dot_retries_lane_overflow_and_truncates_in_one_and_four_worker_pools() {
+    let mut a = [1e308, -1e308].repeat(8200);
+    let b = vec![1.; a.len()];
+    a.push(f64::NAN);
+    for workers in [1, 4] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap()
+            .install(|| {
+                assert_eq!(a.par_dot(&b).to_bits(), 0f64.to_bits());
+                assert_eq!(b.par_dot(&a).to_bits(), 0f64.to_bits());
+            });
+    }
+}
+
+#[test]
+#[should_panic(expected = "assertion `left == right` failed")]
+fn par_cross_rejects_mismatched_lengths() {
+    vec![1., 2.].par_cross(&vec![1., 2., 3.]);
+}
+
+#[test]
+#[should_panic(expected = "Cross product can be defined only in 2 or 3 dimension")]
+fn par_cross_rejects_four_dimensions() {
+    vec![0.; 4].par_cross(&vec![0.; 4]);
 }
 
 #[test]
