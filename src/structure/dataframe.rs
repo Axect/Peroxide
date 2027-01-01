@@ -255,9 +255,8 @@
 //!     }
 //!     ```
 //!
-//!     * `nc` feature should be required
-//!     * `libnetcdf` dependency should be required
-//!     * `Char`, `Bool` are saved as `U8` type. Thus, for reading `Char` or `Bool` type nc file, explicit type casting is required.
+//!     * `nc-native` supports classic CDF-1/2 without external libraries.
+//!     * `nc` uses system libnetcdf for NetCDF-4 and saves byte-sized `Char` and `Bool` as `U8`.
 //!
 //!     ```
 //!     #[macro_use]
@@ -1087,72 +1086,6 @@ type Slice<'a, T> = &'a [T];
 
 fn to_string<T: fmt::Display>(x: T) -> String {
     x.to_string()
-}
-
-#[cfg(feature = "nc")]
-fn dtype_to_vtype(dt: DType) -> netcdf::types::BasicType {
-    match dt {
-        USIZE => netcdf::types::BasicType::Uint64,
-        U8 => netcdf::types::BasicType::Ubyte,
-        U16 => netcdf::types::BasicType::Ushort,
-        U32 => netcdf::types::BasicType::Uint,
-        U64 => netcdf::types::BasicType::Uint64,
-        ISIZE => netcdf::types::BasicType::Int64,
-        I8 => netcdf::types::BasicType::Byte,
-        I16 => netcdf::types::BasicType::Short,
-        I32 => netcdf::types::BasicType::Int,
-        I64 => netcdf::types::BasicType::Int64,
-        F32 => netcdf::types::BasicType::Float,
-        F64 => netcdf::types::BasicType::Double,
-        Bool => netcdf::types::BasicType::Ubyte,
-        Char => netcdf::types::BasicType::Ubyte,
-        _ => panic!("Can't convert type to netcdf::types::BasicType"),
-    }
-}
-
-#[cfg(feature = "nc")]
-fn vtype_to_dtype(dv: netcdf::types::BasicType) -> DType {
-    match dv {
-        netcdf::types::BasicType::Ubyte => U8,
-        netcdf::types::BasicType::Ushort => U16,
-        netcdf::types::BasicType::Uint => U32,
-        netcdf::types::BasicType::Uint64 => U64,
-        netcdf::types::BasicType::Byte => I8,
-        netcdf::types::BasicType::Short => I16,
-        netcdf::types::BasicType::Int => I32,
-        netcdf::types::BasicType::Int64 => I64,
-        netcdf::types::BasicType::Float => F32,
-        netcdf::types::BasicType::Double => F64,
-        netcdf::types::BasicType::Char => Char,
-    }
-}
-
-#[cfg(feature = "nc")]
-fn nc_read_value<T: Numeric + Default + Clone>(
-    val: &Variable,
-    v: Vec<T>,
-) -> Result<Series, netcdf::error::Error>
-where
-    Series: TypedVector<T>,
-{
-    let mut v = v;
-    v.resize_with(val.len(), Default::default);
-    val.values_to(&mut v, None, None)?;
-    Ok(Series::new(v))
-}
-
-#[cfg(feature = "nc")]
-fn nc_read_column(v: &Variable) -> Result<Series, netcdf::error::Error> {
-    let kind = v.vartype();
-    if kind.is_string() {
-        let data = (0..v.len())
-            .map(|i| v.string_value(Some(&[i])))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Series::new(data))
-    } else {
-        let dtype = vtype_to_dtype(kind.as_basic().unwrap());
-        dtype_match!(N; dtype, vec![], |vec| nc_read_value(v, vec); Vec)
-    }
 }
 
 #[cfg(feature = "parquet")]
@@ -2590,117 +2523,13 @@ impl WithCSV for DataFrame {
     }
 }
 
-/// To handle with NetCDF file format
-#[cfg(feature = "nc")]
-pub trait WithNetCDF: Sized {
-    fn write_nc(&self, file_path: &str) -> Result<(), Box<dyn Error>>;
-    fn read_nc(file_path: &str) -> Result<Self, Box<dyn Error>>;
-    fn read_nc_by_header(file_path: &str, header: Vec<&str>) -> Result<Self, Box<dyn Error>>;
-}
+#[cfg(any(feature = "nc", feature = "nc-native"))]
+mod netcdf;
+#[cfg(any(feature = "nc", feature = "nc-native"))]
+pub use self::netcdf::WithNetCDF;
 
 #[cfg(feature = "nc")]
-impl WithNetCDF for DataFrame {
-    /// write netcdf file
-    fn write_nc(&self, file_path: &str) -> Result<(), Box<dyn Error>> {
-        let mut f = netcdf::create(file_path)?;
-
-        for (i, h) in self.header().iter().enumerate() {
-            let dim_name = format!("{}th col", i);
-            let v = &self[h.as_str()];
-            let dim = v.len();
-            f.add_dimension(&dim_name, dim)?;
-            match v.dtype {
-                dtype if dtype.is_numeric() => {
-                    let vtype = dtype_to_vtype(dtype);
-                    let var = &mut f.add_variable_with_type(
-                        h,
-                        &[&dim_name],
-                        &VariableType::Basic(vtype),
-                    )?;
-                    dtype_match!(N; dtype, v.as_slice(), |values| {
-                        var.put_values(values, None, None)
-                    }; Slice)?;
-                }
-                Str => {
-                    let var = &mut f.add_string_variable(h, &[&dim_name])?;
-                    let v_s: &[String] = v.as_slice();
-                    for (i, s) in v_s.iter().enumerate() {
-                        var.put_string(s, Some(&[i]))?;
-                    }
-                }
-                USIZE | ISIZE | Bool | Char => {
-                    macro_rules! put_cast {
-                        ($from:ty, $to:ty) => {{
-                            let values: &[$from] = v.as_slice();
-                            let data: Vec<_> = values.iter().map(|&x| x as $to).collect();
-                            f.add_variable::<$to>(h, &[&dim_name])?
-                                .put_values(&data, None, None)?;
-                        }};
-                    }
-                    match v.dtype {
-                        USIZE => put_cast!(usize, u64),
-                        ISIZE => put_cast!(isize, i64),
-                        Bool => put_cast!(bool, u8),
-                        Char => put_cast!(char, u8),
-                        _ => unreachable!(),
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Read netcdf to DataFrame
-    fn read_nc(file_path: &str) -> Result<Self, Box<dyn Error>> {
-        let f = netcdf::open(file_path)?;
-        let mut df = DataFrame::new(vec![]);
-        for v in f.variables() {
-            let h = v.name();
-            df.push(&h, nc_read_column(&v)?);
-        }
-        Ok(df)
-    }
-
-    /// Read netcdf to DataFrame with specific header
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// #[macro_use]
-    /// extern crate peroxide;
-    /// use peroxide::fuga::*;
-    ///
-    /// fn main() -> Result<(), Box<dyn Error>> {
-    ///     let mut df = DataFrame::new(vec![]);
-    ///     df.push("a", Series::new(vec![1,2,3,4]));
-    ///     df.push("b", Series::new(vec!['a', 'b', 'c', 'd']));
-    ///     df.push("c", Series::new(c!(0.1, 0.2, 0.3, 0.4)));
-    ///     df.write_nc("example_data/doc_nc2.nc")?;
-    ///
-    ///     let dg = DataFrame::read_nc_by_header("example_data/doc_nc2.nc", vec!["a", "c"])?;
-    ///
-    ///     df.drop("b");
-    ///
-    ///     assert_eq!(df, dg);
-    ///     
-    ///     Ok(())
-    /// }
-    /// ```
-    fn read_nc_by_header(file_path: &str, header: Vec<&str>) -> Result<Self, Box<dyn Error>> {
-        let f = netcdf::open(file_path)?;
-        let mut df = DataFrame::new(vec![]);
-        for h in header {
-            let v = match f.variable(h) {
-                Some(val) => val,
-                None => panic!("There are no corresponding values"),
-            };
-            df.push(&h, nc_read_column(&v)?);
-        }
-        Ok(df)
-    }
-}
+pub(crate) static NETCDF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Flat Parquet I/O. `parquet-lite` supports uncompressed and Snappy files;
 /// `parquet` enables the remaining codecs. Ragged columns use trailing nulls.

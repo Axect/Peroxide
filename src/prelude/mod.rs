@@ -180,7 +180,7 @@ pub use crate::structure::{
     vector::*,
 };
 
-#[cfg(feature = "nc")]
+#[cfg(any(feature = "nc", feature = "nc-native"))]
 pub use crate::structure::dataframe::WithNetCDF;
 
 #[cfg(feature = "complex")]
