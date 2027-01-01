@@ -24,6 +24,10 @@ exclude = [
 [badges]
 maintenance = { status = "actively-developed" }
 
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
+
 [dev-dependencies]
 float-cmp = "0.10"
 criterion = { version = "0.5.1", features = ["html_reports"] }
@@ -119,6 +123,7 @@ O3-mkl        = ["O3", "blas-src/intel-mkl-dynamic-parallel", "lapack-src/intel-
 O3-netlib     = ["O3", "blas-src/netlib",     "lapack-src/netlib"]
 plot = ["pyo3"]
 nc = ["netcdf"]
+hdf5 = ["dep:cc", "dep:pkg-config"]
 parquet = ["dep:parquet", "arrow", "indexmap"]
 num-complex = ["num-complex/std"]
 rustfft = ["dep:rustfft", "complex"]

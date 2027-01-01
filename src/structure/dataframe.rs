@@ -2865,3 +2865,8 @@ impl WithParquet for DataFrame {
 
 mod keys;
 pub use self::keys::RankMethod;
+
+#[cfg(feature = "hdf5")]
+pub(crate) static NETCDF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(feature = "hdf5")]
+mod hdf5_io;
