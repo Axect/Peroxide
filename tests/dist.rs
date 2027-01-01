@@ -465,6 +465,46 @@ fn student_t_small_nu_and_branch_boundaries() {
 }
 
 #[test]
+fn student_t_pdf_large_nu() {
+    // ln Γ(a) - ln Γ(a + 1/2) cancelled: pdf(0) fell like nu^(-1/2) from 2^53.
+    // Reference: mpmath at 50 digits
+    let rel = |p: f64, e: f64| (p / e - 1f64).abs();
+    let phi0 = 1f64 / (2f64 * std::f64::consts::PI).sqrt();
+    let d = StudentT(2f64.powi(56));
+    assert!(rel(d.pdf(0.0), phi0) < 1e-12, "{}", d.pdf(0.0));
+    assert!(
+        rel(d.pdf(1.0), phi0 * (-0.5f64).exp()) < 1e-12,
+        "{}",
+        d.pdf(1.0)
+    );
+    for (nu, x, pdf) in [
+        (40f64, 0.0, 0.3964569246993439),
+        (40f64, 2.0, 0.05618830899970124),
+        (1e3, -3.0, 0.0045006246101398956),
+        (1e8, 1.0, 0.24197072330928973),
+    ] {
+        let p = StudentT(nu).pdf(x);
+        assert!(rel(p, pdf) < 1e-12, "nu={nu}, x={x}: {p}");
+    }
+}
+
+#[test]
+fn student_t_invalid_and_infinite_dof() {
+    // nu < 0 sent NaN into the series tail, whose loop never ended
+    for nu in [-1f64, 0f64, -1e-4, f64::NAN, f64::NEG_INFINITY] {
+        let d = StudentT(nu);
+        for x in [-2f64, -0.5, 0.0, 0.5, 2.0, 1e300] {
+            assert!(d.cdf(x).is_nan(), "nu={nu}, x={x}: {}", d.cdf(x));
+        }
+    }
+    // nu = inf is the standard normal limit
+    let d = StudentT(f64::INFINITY);
+    for x in [-3f64, -0.5, 0.0, 1.0, 5.0] {
+        assert_eq!(d.cdf(x), Normal(0.0, 1.0).cdf(x));
+    }
+}
+
+#[test]
 fn normal_lognormal_lower_tail() {
     // Reference: mpmath at 50 digits. 0.5 (1 + erf) rounded these to 0
     let rel = |p: f64, e: f64| (p / e - 1f64).abs();

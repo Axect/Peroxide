@@ -773,8 +773,13 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
                 let nu: f64 = (*nu).into();
                 let even_nu = nu / 2f64;
 
-                if x.is_nan() {
-                    return x;
+                // nu <= 0 or NaN is outside the domain; it would also feed NaN
+                // into the branches below
+                if x.is_nan() || !(nu > 0f64) {
+                    return f64::NAN;
+                }
+                if nu == f64::INFINITY {
+                    return std_normal_cdf(x);
                 }
                 if x == 0f64 {
                     return 0.5;
@@ -828,7 +833,19 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
 fn ln_beta_half(a: f64) -> f64 {
     // ln Γ(1/2) = ln √π
     const LN_SQRT_PI: f64 = 0.572_364_942_924_700_1;
-    ln_gamma(a) + LN_SQRT_PI - ln_gamma(a + 0.5)
+    if a >= 20f64 {
+        // ln Γ(a) - ln Γ(a + 1/2) cancels, and a + 1/2 rounds to a from 2^53.
+        // Its expansion in 1/a, truncated after a^-9, is off by < 2e-17 here.
+        let w = a.recip();
+        let w2 = w * w;
+        let series = w
+            * (1f64 / 8f64
+                + w2 * (-1f64 / 192f64
+                    + w2 * (1f64 / 640f64 + w2 * (-17f64 / 14336f64 + w2 * (31f64 / 18432f64)))));
+        LN_SQRT_PI - 0.5 * a.ln() + series
+    } else {
+        ln_gamma(a) + LN_SQRT_PI - ln_gamma(a + 0.5)
+    }
 }
 
 /// Regularized `I_z(a, 1/2)` for `0 <= z <= 1/2` from the series
@@ -838,15 +855,15 @@ fn inc_beta_half_series(a: f64, z: f64, ln_z: f64) -> f64 {
     // a Σ_n ... = 1 + a Σ_{n >= 1} t_n / (a + n), t_n = (1/2)_n z^n / n!
     let mut t = 1f64;
     let mut sum = 0f64;
-    let mut n = 1f64;
-    loop {
+    // z <= 1/2 shrinks t by at least half per term, so 200 terms reach 1e-60
+    for n in 1..=200 {
+        let n = n as f64;
         t *= (n - 0.5) / n * z;
         let d = t / (a + n);
         sum += d;
-        if d <= f64::EPSILON * 1e-2 * sum || t == 0f64 {
+        if !(d > f64::EPSILON * 1e-2 * sum) {
             break;
         }
-        n += 1f64;
     }
     (a * ln_z - a.ln() - ln_beta_half(a)).exp() * (1f64 + a * sum)
 }
