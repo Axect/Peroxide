@@ -188,12 +188,18 @@ pub fn beta(a: f64, b: f64) -> f64 {
         return x.recip();
     }
     if y < 8. {
+        // B(x,y) = (1/x + 1/y) B(1+x,1+y) (1+x+y).
+        // The last two factors together differ from 1 by O(x) uniformly
+        // for y < 8. Avoid overflowing the unnormalized Lanczos sums.
+        if x <= 1e-300 {
+            return x.recip() + y.recip();
+        }
         return small_beta(x, y);
     }
     log_beta(x, y).exp()
 }
 
-// B(x,y) for 0 < x <= y < 8 from the Lanczos form of the three Gamma values,
+// B(x,y) for 1e-300 < x <= y < 8 from the Lanczos form of the three Gamma values,
 // Gamma(z) = L(z) t^(z-1/2) e^(-t) with t = z + 8. The exponentials cancel to
 // e^-8 exactly, and the powers are regrouped into bases below one with
 // exponents below 8, so rounding each t costs only a few ulps.
@@ -202,7 +208,7 @@ fn small_beta(x: f64, y: f64) -> f64 {
     const EXP_MINUS_8: f64 = 3.3546262790251185e-4;
     let s = x + y;
     let (tx, ty, ts) = (x + 8., y + 8., s + 8.);
-    // Dividing first keeps L(x) L(y) finite when both shapes are tiny.
+    // Divide first to avoid forming L(x) L(y) when both shapes are tiny.
     let l = lanczos_sum(x) * (lanczos_sum(y) / lanczos_sum(s));
     l * EXP_MINUS_8 * (x * (tx / ts).ln() + (y - 0.5) * (ty / ts).ln()).exp() / tx.sqrt()
 }

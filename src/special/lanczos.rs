@@ -352,7 +352,7 @@ fn ln_gamma_pos(x: f64) -> f64 {
     } else {
         let t = x + LANCZOS_G_MINUS_HALF;
         let l = if x < 1e15 {
-            (horner(&LANCZOS_P, x) / horner(&LANCZOS_Q, x)).ln()
+            lanczos_sum(x).ln()
         } else {
             // The leading correction to ln(P/Q) is approximately 36.0833/x.
             // For x >= 1e15 it is negligible compared with one ulp of ln Gamma(x).

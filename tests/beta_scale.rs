@@ -56,7 +56,16 @@ fn small_noninteger_shapes_keep_full_precision() {
             v
         );
     }
-    // The true value exceeds f64::MAX.
+    // Individual Lanczos sums overflow here even when B is finite.
+    for (x, y, want) in [
+        (1e-308, 2.5, 1e308),
+        (1e-308, 2e-308, 1.5e308),
+        (1e-305, 1e-305, 2e305),
+    ] {
+        assert!((beta(x, y) / want - 1.).abs() < 1e-14);
+        assert_eq!(beta(x, y), beta(y, x));
+    }
+    assert_eq!(beta(1e-308, 1e-308), f64::INFINITY);
     assert_eq!(beta(5e-324, 2.5), f64::INFINITY);
 }
 
