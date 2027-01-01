@@ -455,6 +455,8 @@ where
 
 /// Gauss Kronrod Quadrature
 ///
+/// The Gauss estimate reuses values at the shared Kronrod nodes.
+/// The integrand should return the same value at a given point.
 /// # Type
 /// * `f, (a,b), method -> Y`
 ///     * `Y` implements [`GKIntegrable`], like `f64` or `C64` (`complex` feature
@@ -475,6 +477,9 @@ where
     Y: GKIntegrable,
 {
     let (a, b) = (a.into(), b.into());
+    if a == b {
+        return Y::ZERO;
+    }
     if a.is_infinite() || b.is_infinite() {
         return integrate_infinite(f, (a, b), |g| {
             gauss_kronrod_quadrature(g, (0f64, 1f64), method)
@@ -484,11 +489,8 @@ where
         return qags(f, (a, b), tol, method.is_relative(), limit);
     }
 
-    if a == b {
-        return Y::ZERO;
-    }
-
     let (g, k) = method.get_gauss_kronrod_order();
+    let rule = GaussKronrodRule::new(g as usize, k as usize);
     let tol = method.get_tol();
     let max_iter = method.get_max_iter();
     let mut I = Y::ZERO;
@@ -496,10 +498,11 @@ where
     S.push((a, b, tol, max_iter));
 
     while let Some((a, b, tol, max_iter)) = S.pop() {
-        let G = gauss_legendre_quadrature(f, g as usize, (a, b));
-        let K = kronrod_quadrature(f, k as usize, (a, b));
+        // The Gauss nodes are Kronrod nodes, so both sums share the evaluations
+        let (G, K, _) = rule.sums::<false, _, _>(&f, (a, b));
         // The same midpoint as for the nodes, since a + b can overflow
-        let c = center_and_half_width(a, b).0;
+        let (c, half) = center_and_half_width(a, b);
+        let (G, K): (Y, Y) = (G * half, K * half);
         let tol_curr = if method.is_relative() {
             tol * G.gk_norm()
         } else {
@@ -507,7 +510,14 @@ where
         };
         let error = G.clone() - K;
         // The error and a relative tolerance are both 0 where f is 0
-        if error.is_within_tol(tol_curr) || error.gk_norm() == 0f64 || a == b || max_iter == 0 {
+        // Splitting at a rounded endpoint produces an empty child and
+        // another copy of this panel, so further subdivision cannot help.
+        if error.is_within_tol(tol_curr)
+            || error.gk_norm() == 0f64
+            || c == a
+            || c == b
+            || max_iter == 0
+        {
             if !G.is_finite() {
                 return G;
             }
@@ -759,14 +769,14 @@ impl GaussKronrodRule {
         Y: GKIntegrable,
     {
         let (_, half) = center_and_half_width(a, b);
-        let (gauss, kronrod, norm) = self.sums(f, (a, b));
+        let (gauss, kronrod, norm) = self.sums::<true, _, _>(f, (a, b));
         let (mut gauss, mut kronrod) = (gauss * half, kronrod * half);
         let mut norm = norm * half.abs();
         let is_finite = gauss.is_finite() && kronrod.is_finite() && norm.is_finite();
         // A NaN stays a NaN
         if !is_finite && !norm.is_nan() {
             // The weights add up to 2, so the sums can overflow even if the integral doesn't
-            let sums = self.sums(&|x| f(x) * 0.0625, (a, b));
+            let sums = self.sums::<true, _, _>(&|x| f(x) * 0.0625, (a, b));
             gauss = sums.0 * half * 16f64;
             kronrod = sums.1 * half * 16f64;
             norm = sums.2 * half.abs() * 16f64;
@@ -793,7 +803,7 @@ impl GaussKronrodRule {
 
     /// Gauss sum, Kronrod sum, and Kronrod sum of the norms, for an interval of length 2
     #[inline]
-    fn sums<F, Y>(&self, f: &F, (a, b): (f64, f64)) -> (Y, Y, f64)
+    fn sums<const NEED_NORM: bool, F, Y>(&self, f: &F, (a, b): (f64, f64)) -> (Y, Y, f64)
     where
         F: Fn(f64) -> Y,
         Y: GKIntegrable,
@@ -804,7 +814,9 @@ impl GaussKronrodRule {
         let mut norm = 0f64;
         for (i, (node, weight)) in self.nodes.iter().zip(self.kronrod_weights).enumerate() {
             let y = f(center + half * node);
-            norm += y.gk_norm() * weight;
+            if NEED_NORM {
+                norm += y.gk_norm() * weight;
+            }
             // The Gauss nodes are every second Kronrod node
             if i % 2 == 1 {
                 gauss = gauss + y.clone() * self.gauss_weights[i / 2];
@@ -824,11 +836,7 @@ where
     Y: GLKIntegrable,
 {
     let (a, x) = gauss_legendre_table(n);
-    let mut s = Y::ZERO;
-    for i in 0..a.len() {
-        s = s + f(x[i]) * a[i];
-    }
-    s
+    x.iter().zip(a).fold(Y::ZERO, |s, (&x, &a)| s + f(x) * a)
 }
 
 pub(crate) fn gauss_legendre_table(n: usize) -> (&'static [f64], &'static [f64]) {
@@ -911,11 +919,7 @@ where
     Y: GLKIntegrable,
 {
     let (a, x) = kronrod_table(n);
-    let mut s = Y::ZERO;
-    for i in 0..a.len() {
-        s = s + f(x[i]) * a[i];
-    }
-    s
+    x.iter().zip(a).fold(Y::ZERO, |s, (&x, &a)| s + f(x) * a)
 }
 
 pub(crate) fn kronrod_table(n: usize) -> (&'static [f64], &'static [f64]) {
