@@ -809,54 +809,28 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         // Rank deficient: the slopes above are minimal only among the slopes. The full
         // minimum-norm solution adds t w to the slopes and sets the intercept to t, where
         // w is mean(x) projected onto the null space of the centered input and
-        // t = a / (1 + |w|^2). Every row x_i has the same projection as mean(x), since
-        // x_i - mean(x) is a row of the centered input, so the row of smallest magnitude
-        // is projected to limit cancellation. The projection runs on g = x_i / h for
-        // h = max(1, max |x_i|), so w = h g. With sigma = max(1, max |w|) and
-        // u = w / sigma, t w = (a / sigma) / d u and t = (a / sigma) / d / sigma for
-        // d = 1 / sigma^2 + |u|^2, where d >= 1 whenever sigma > 1.
-        let row_max = |i: usize| (0..n).fold(0f64, |a, j| a.max(input[(i, j)].abs()));
-        let smallest = (1..m).fold(0, |best, i| if row_max(i) < row_max(best) { i } else { best });
-        let mut g: Vec<f64> = (0..n).map(|j| input[(smallest, j)]).collect();
-        let h = g.iter().fold(1f64, |a, &b| a.max(b.abs()));
-        for g_j in g.iter_mut() {
-            *g_j /= h;
-        }
-        // Componentwise magnitude of the projection, |g_j| + sum_i |v_ij| (|v_i^T g| +
-        // |v_i|^T |g|), which bounds the rounding error of each projected component
-        let mut bound: Vec<f64> = g.iter().map(|g_j| g_j.abs()).collect();
-        for v in &v_kept {
-            let proj = dot_f64_unrolled(v, &g).abs()
-                + v.iter().zip(&g).map(|(v_j, g_j)| (v_j * g_j).abs()).sum::<f64>();
-            for (b_j, v_j) in bound.iter_mut().zip(v) {
-                *b_j += v_j.abs() * proj;
+        // t = a / (1 + |w|^2). On the exact null space every row x_i has the projection of
+        // mean(x), so the row of smallest magnitude is tried first to limit cancellation.
+        // After truncating nonzero singular values the identity need not hold, so each
+        // candidate is used only when the correction keeps the fitted values
+        // (x_i^T w = |w|^2 for every row), the mean is the fallback, and no correction is
+        // applied when both fail.
+        let x = lm_col_major(input);
+        let mut row_max = vec![0f64; m];
+        for col in x.chunks_exact(m) {
+            for (r, v) in row_max.iter_mut().zip(col) {
+                *r = r.max(v.abs());
             }
         }
-        // Project twice, since a large row leaves a small remainder after one pass
-        for _ in 0..2 {
-            for v in &v_kept {
-                let proj = dot_f64_unrolled(v, &g);
-                for (g_j, v_j) in g.iter_mut().zip(v) {
-                    *g_j -= proj * v_j;
-                }
-            }
-        }
-        // If every component is within the rounding level of its projection, the row lies
-        // in the kept subspace and needs no correction. Otherwise the whole projected vector
-        // is kept: zeroing only some components would leave the null space and change the
-        // fitted values, and a component small relative to the largest row can matter.
-        let eps_level = 16f64 * n as f64 * f64::EPSILON;
-        if g.iter().zip(&bound).all(|(g_j, b_j)| g_j.abs() <= eps_level * b_j) {
-            g.iter_mut().for_each(|g_j| *g_j = 0f64);
-        }
-        let g_max = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
-        // max |w| = h g_max, compared without forming the product
-        let large = g_max > 1f64 / h;
-        let u: Vec<f64> = if large {
-            g.iter().map(|g_j| g_j / g_max).collect()
-        } else {
-            g.iter().map(|g_j| g_j * h).collect()
+        let smallest = (1..m).fold(0, |best, i| if row_max[i] < row_max[best] { i } else { best });
+        let row: Vec<f64> = (0..n).map(|j| x[smallest + j * m]).collect();
+        let mean: Vec<f64> = (0..n).map(|j| x_origin[j] + x_mean[j]).collect();
+        let Some(dir) = lm_null_direction(&x, m, &v_kept, row)
+            .or_else(|| lm_null_direction(&x, m, &v_kept, mean))
+        else {
+            return lm_unscale(coef, &y_exp);
         };
+        let LmNullDirection { u, h, g_max, large } = dir;
         // 1 / sigma and d
         let inv_sigma = if large { 1f64 / h / g_max } else { 1f64 };
         let d = inv_sigma * inv_sigma + dot_f64_unrolled(&u, &u);
@@ -872,14 +846,102 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
             }
         }
     }
+    lm_unscale(coef, &y_exp)
+}
+
+/// Multiplies each coefficient column by `2^e` of its target scaling
+fn lm_unscale(mut coef: Matrix, y_exp: &[i32]) -> Matrix {
     for (c, &e) in y_exp.iter().enumerate() {
         if e != 0 {
-            for i in 0..=n {
+            for i in 0..coef.row {
                 coef[(i, c)] = lm_scale2(coef[(i, c)], e);
             }
         }
     }
     coef
+}
+
+/// Column-major data of `a`, borrowed when `a` is already column-major
+fn lm_col_major(a: &Matrix) -> std::borrow::Cow<'_, [f64]> {
+    match a.shape {
+        Col => std::borrow::Cow::Borrowed(&a.data),
+        Row => {
+            let mut data = Vec::with_capacity(a.row * a.col);
+            for j in 0..a.col {
+                data.extend(a.data.iter().skip(j).step_by(a.col));
+            }
+            std::borrow::Cow::Owned(data)
+        }
+    }
+}
+
+/// Null-space direction `w = h g_max u` (`large`) or `w = u` (not `large`) of the
+/// minimum-norm correction in `lm`, with `h = max(1, max |x_0|)` and `sigma = max(1, max |w|)`
+struct LmNullDirection {
+    u: Vec<f64>,
+    h: f64,
+    g_max: f64,
+    large: bool,
+}
+
+/// Projects `x_0` onto the orthogonal complement of `v_kept`, or `None` when the result
+/// does not keep the fitted values of the rows of the column-major `m x n` input `x`
+fn lm_null_direction(x: &[f64], m: usize, v_kept: &[Vec<f64>], mut g: Vec<f64>) -> Option<LmNullDirection> {
+    let n = g.len();
+    let h = g.iter().fold(1f64, |a, &b| a.max(b.abs()));
+    for g_j in g.iter_mut() {
+        *g_j /= h;
+    }
+    // Componentwise magnitude of the projection, |g_j| + sum_i |v_ij| (|v_i^T g| +
+    // |v_i|^T |g|), which bounds the rounding error of each projected component
+    let mut bound: Vec<f64> = g.iter().map(|g_j| g_j.abs()).collect();
+    for v in v_kept {
+        let proj = dot_f64_unrolled(v, &g).abs()
+            + v.iter().zip(&g).map(|(v_j, g_j)| (v_j * g_j).abs()).sum::<f64>();
+        for (b_j, v_j) in bound.iter_mut().zip(v) {
+            *b_j += v_j.abs() * proj;
+        }
+    }
+    // Project twice, since a large vector leaves a small remainder after one pass
+    for _ in 0..2 {
+        for v in v_kept {
+            let proj = dot_f64_unrolled(v, &g);
+            for (g_j, v_j) in g.iter_mut().zip(v) {
+                *g_j -= proj * v_j;
+            }
+        }
+    }
+    // If every component is within the rounding level of its projection, the vector lies
+    // in the kept subspace and needs no correction. Otherwise the whole projected vector
+    // is kept: zeroing only some components would leave the null space.
+    let eps_level = 16f64 * n as f64 * f64::EPSILON;
+    if g.iter().zip(&bound).all(|(g_j, b_j)| g_j.abs() <= eps_level * b_j) {
+        g.iter_mut().for_each(|g_j| *g_j = 0f64);
+    }
+    let g_max = g.iter().fold(0f64, |a, &b| a.max(b.abs()));
+    // max |w| = h g_max, compared without forming the product
+    let large = g_max > 1f64 / h;
+    // u = w / sigma and the scale of its rounding error
+    let u_scale = if large { 1f64 / g_max } else { h };
+    let u: Vec<f64> = g.iter().map(|g_j| g_j * u_scale).collect();
+    let u_err: Vec<f64> = bound.iter().map(|b_j| b_j * u_scale).collect();
+    let u_norm2 = dot_f64_unrolled(&u, &u);
+    // The correction keeps the fitted values when x_i^T u / sigma = |u|^2 for every row,
+    // checked against the rounding level of the terms of that row
+    let mut residual = vec![-u_norm2; m];
+    let mut level = vec![u_norm2; m];
+    for (col, (u_j, e_j)) in x.chunks_exact(m).zip(u.iter().zip(&u_err)) {
+        for ((r, l), &x_ij) in residual.iter_mut().zip(level.iter_mut()).zip(col) {
+            let xs = if large { x_ij / h / g_max } else { x_ij };
+            *r += xs * u_j;
+            *l += xs.abs() * (u_j.abs() + e_j);
+        }
+    }
+    residual
+        .iter()
+        .zip(&level)
+        .all(|(r, l)| r.abs() <= eps_level * l)
+        .then_some(LmNullDirection { u, h, g_max, large })
 }
 
 /// `x * 2^e` for `|e| <= 1023`, applied in two steps to keep both factors finite and normal.

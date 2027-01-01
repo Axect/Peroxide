@@ -227,6 +227,19 @@ fn test_lm_underdetermined_min_norm() {
         }
     }
 
+    // Truncated singular value 2 next to sqrt(2) 2^52: the smallest row (0, 1) projects
+    // onto the numerical null space while the mean (0, 0) does not. The correction must
+    // keep the exact fit of the constant target at every row
+    let h = 2f64.powi(52);
+    let x = matrix(vec![0.0, 1.0, h, -1.0, -h, -1.0, 0.0, 1.0], 4, 2, Row);
+    for input in [x.clone(), x.change_shape()] {
+        let coef = lm(&input, &matrix(vec![1.0; 4], 4, 1, Col));
+        for i in 0..4 {
+            let fit = coef[(0, 0)] + coef[(1, 0)] * input[(i, 0)] + coef[(2, 0)] * input[(i, 1)];
+            assert!((fit - 1.0).abs() < 1e-12, "row {} fit {} {:?}", i, fit, coef);
+        }
+    }
+
     // Duplicated huge column: the mean lies in the row space, so no correction and no 0/0
     let xs = [1e200, 2e200, 3e200];
     let mut dup = xs.to_vec();
