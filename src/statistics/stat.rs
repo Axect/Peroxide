@@ -712,7 +712,10 @@ pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
 /// # Description
 /// Least-squares coefficients `$X^+ Y$` of `target` on the design matrix `$X$`, a column of
 /// ones followed by the columns of `input`, one column of coefficients per column of
-/// `target`. A rank deficient or underdetermined design gives the minimum-norm solution.
+/// `target`. For a rank deficient or underdetermined design, a null-space correction
+/// minimizes the coefficient norm including the intercept. The correction is omitted when
+/// the projection of the input rows onto that null space is indistinguishable from rounding
+/// error, which can happen when every row of the input is large.
 ///
 /// The fit uses the thin SVD of the input shifted by its first row and then centered, with
 /// singular values at or below `$\max(m, n)\, \epsilon\, \sigma_{\max}$` treated as zero,
@@ -806,11 +809,15 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         // Rank deficient: the slopes above are minimal only among the slopes. The full
         // minimum-norm solution adds t w to the slopes and sets the intercept to t, where
         // w is mean(x) projected onto the null space of the centered input and
-        // t = a / (1 + |w|^2). The projection runs on g = mean(x) / h for
-        // h = max(1, max |mean(x)|), so w = h g. With sigma = max(1, max |w|) and
+        // t = a / (1 + |w|^2). Every row x_i has the same projection as mean(x), since
+        // x_i - mean(x) is a row of the centered input, so the row of smallest magnitude
+        // is projected to limit cancellation. The projection runs on g = x_i / h for
+        // h = max(1, max |x_i|), so w = h g. With sigma = max(1, max |w|) and
         // u = w / sigma, t w = (a / sigma) / d u and t = (a / sigma) / d / sigma for
         // d = 1 / sigma^2 + |u|^2, where d >= 1 whenever sigma > 1.
-        let mut g: Vec<f64> = (0..n).map(|j| x_origin[j] + x_mean[j]).collect();
+        let row_max = |i: usize| (0..n).fold(0f64, |a, j| a.max(input[(i, j)].abs()));
+        let smallest = (1..m).fold(0, |best, i| if row_max(i) < row_max(best) { i } else { best });
+        let mut g: Vec<f64> = (0..n).map(|j| input[(smallest, j)]).collect();
         let h = g.iter().fold(1f64, |a, &b| a.max(b.abs()));
         for g_j in g.iter_mut() {
             *g_j /= h;
@@ -825,7 +832,7 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
                 *b_j += v_j.abs() * proj;
             }
         }
-        // Project twice, since a large mean leaves a small remainder after one pass
+        // Project twice, since a large row leaves a small remainder after one pass
         for _ in 0..2 {
             for v in &v_kept {
                 let proj = dot_f64_unrolled(v, &g);
@@ -834,11 +841,11 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
                 }
             }
         }
-        // If every component is within the rounding level of its projection, the mean lies
+        // If every component is within the rounding level of its projection, the row lies
         // in the kept subspace and needs no correction. Otherwise the whole projected vector
         // is kept: zeroing only some components would leave the null space and change the
-        // fitted values, and a component small relative to the largest mean can matter.
-        let eps_level = 16f64 * m.max(n) as f64 * f64::EPSILON;
+        // fitted values, and a component small relative to the largest row can matter.
+        let eps_level = 16f64 * n as f64 * f64::EPSILON;
         if g.iter().zip(&bound).all(|(g_j, b_j)| g_j.abs() <= eps_level * b_j) {
             g.iter_mut().for_each(|g_j| *g_j = 0f64);
         }
