@@ -324,6 +324,8 @@
 //!     ```
 
 use crate::traits::math::Vector;
+#[cfg(feature = "npy")]
+mod numpy;
 use crate::util::{print::LowerExpWithPlus, useful::tab};
 #[cfg(feature = "parquet")]
 use arrow::datatypes::{

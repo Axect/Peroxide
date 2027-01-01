@@ -1,0 +1,194 @@
+#![cfg(feature = "npy")]
+use peroxide::fuga::*;
+use std::{fs, path::PathBuf};
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("peroxide-npy-{}-{name}", std::process::id()));
+        fs::create_dir(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn series_roundtrip() -> anyhow::Result<()> {
+    let dir = Scratch::new("series");
+    let p = dir.0.join("a.npy");
+    for s in [
+        Series::new(vec![true, false]),
+        Series::new(vec![0u8, 255]),
+        Series::new(vec![u16::MAX]),
+        Series::new(vec![u32::MAX]),
+        Series::new(vec![u64::MAX]),
+        Series::new(vec![i8::MIN]),
+        Series::new(vec![i16::MIN]),
+        Series::new(vec![i32::MIN]),
+        Series::new(vec![i64::MIN]),
+        Series::new(vec![f32::MIN]),
+        Series::new(vec![f64::MAX]),
+        Series::new(vec!["".to_owned(), "a\0λ𐀀".to_owned()]),
+        Series::new(Vec::<i32>::new()),
+    ] {
+        s.write_npy(&p)?;
+        assert_eq!(Series::read_npy(&p)?, s);
+        assert!(Matrix::read_npy(&p).is_err());
+    }
+    assert!(Series::new(vec!["a\0".to_owned()]).write_npy(&p).is_err());
+    Ok(())
+}
+
+fn fixture(version: u8, desc: &str, shape: &str, payload: &[u8]) -> Vec<u8> {
+    let mut b = b"\x93NUMPY".to_vec();
+    b.extend([version, 0]);
+    let h = format!("{{'shape': {shape}, 'descr': '{desc}', 'fortran_order': True, }}\n");
+    if version == 1 {
+        b.extend((h.len() as u16).to_le_bytes());
+    } else {
+        b.extend((h.len() as u32).to_le_bytes());
+    }
+    b.extend(h.as_bytes());
+    b.extend(payload);
+    b
+}
+#[test]
+fn versions_and_invalid_input() -> anyhow::Result<()> {
+    let dir = Scratch::new("invalid");
+    let p = dir.0.join("a.npy");
+    for version in 1..=3 {
+        fs::write(&p, fixture(version, ">i2", "(1,)", &[255, 254]))?;
+        assert_eq!(Series::read_npy(&p)?, Series::new(vec![-2i16]));
+    }
+    for bad in [
+        b"\x93NUMPY\x02\0\xff\xff\xff\xff".to_vec(),
+        fixture(4, "|u1", "(1,)", &[0]),
+        fixture(1, "|O", "(1,)", &[0]),
+        fixture(1, "<f8", "(18446744073709551615,2)", &[]),
+        fixture(1, "<f8", "(4294967296,4294967296)", &[]),
+        fixture(2, "<i4", "(1,)", &[0]),
+        fixture(3, "|u1", "(1,)", &[0, 1]),
+        fixture(1, "|b1", "(1,)", &[2]),
+        fixture(1, "<U1", "(1,)", &[0, 216, 0, 0]),
+        fixture(1, "|S1", "(1,)", &[255]),
+        fixture(1, "|u1", "(1,2,3)", &[]),
+        fixture(1, "|u1", "(1,), 'shape': (0,)", &[]),
+    ] {
+        fs::write(&p, bad)?;
+        assert!(Series::read_npy(&p).is_err());
+        assert!(Matrix::read_npy(&p).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn matrix_layouts() -> anyhow::Result<()> {
+    let dir = Scratch::new("layout");
+    let p = dir.0.join("a.npy");
+    for layout in [Row, Col] {
+        let m = matrix(vec![1., 2., 3., 4., 5., 6.], 2, 3, layout);
+        m.write_npy(&p)?;
+        let got = Matrix::read_npy(&p)?;
+        assert_eq!(got.layout(), layout);
+        assert_eq!(got, m);
+        assert!(Series::read_npy(&p).is_err());
+        #[cfg(feature = "complex")]
+        {
+            let z = cmatrix(
+                vec![
+                    num_complex::Complex64::new(1., -2.),
+                    num_complex::Complex64::new(3., 4.),
+                ],
+                1,
+                2,
+                layout,
+            );
+            z.write_npy(&p)?;
+            let got = ComplexMatrix::read_npy(&p)?;
+            assert_eq!(got.layout(), layout);
+            assert_eq!(got, z);
+        }
+    }
+    Ok(())
+}
+#[cfg(feature = "npz")]
+#[test]
+fn archive_names_types_and_ragged_lengths() -> anyhow::Result<()> {
+    let dir = Scratch::new("archive");
+    let p = dir.0.join("a.npz");
+    let mut df = DataFrame::new(vec![]);
+    df.push("../bad", Series::new(vec![usize::MAX, 0]));
+    df.push("__peroxide_0", Series::new(vec!['한']));
+    df.push("__peroxide_frame_v1__", Series::new(vec![isize::MIN]));
+    df.push("한.npy", Series::new(Vec::<bool>::new()));
+    df.push("", Series::new(vec![1.0, 2.0, 3.0]));
+    df.write_npz(&p)?;
+    assert_eq!(DataFrame::read_npz(&p)?, df);
+    df.ics[1] = df.ics[0].clone();
+    assert!(df.write_npz(&p).is_err());
+    use std::io::Write;
+    for names in [
+        ["x.npy", "x.npy"],
+        ["x.npy", "__peroxide_frame_v1__"],
+        ["x.npy", "bad.txt"],
+    ] {
+        let mut z = zip::ZipWriter::new(fs::File::create(&p)?);
+        for name in names {
+            z.start_file(name, zip::write::FileOptions::default())?;
+            z.write_all(&fixture(1, "|u1", "(1,)", &[1]))?;
+        }
+        z.finish()?;
+        assert!(DataFrame::read_npz(&p).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "npz", feature = "complex"))]
+#[test]
+#[ignore = "requires Python 3 and NumPy"]
+fn python_numpy() -> anyhow::Result<()> {
+    let dir = Scratch::new("python");
+    let run = |code: &str| {
+        assert!(std::process::Command::new("python3")
+            .current_dir(&dir.0)
+            .args(["-c", code])
+            .status()
+            .unwrap()
+            .success())
+    };
+    run(r#"import numpy as np
+for v in (1,2,3):
+    with open(f'{v}.npy','wb') as f: np.lib.format.write_array(f,np.array(['λ𐀀','a'],dtype='>U2'),version=(v,0))
+np.save('m.npy',np.asfortranarray(np.arange(6,dtype='>f8').reshape(2,3)))
+np.save('z.npy',np.array([[1+2j,3-4j]],dtype='>c16'))
+for f in (np.savez,np.savez_compressed): f(f.__name__,z=np.array([5,-2],dtype='>i8'),a=np.array([True]),s=np.array([b'abc']))"#);
+    let p = |name: &str| dir.0.join(name);
+    for v in 1..=3 {
+        let s = Series::read_npy(p(&format!("{v}.npy")))?;
+        assert_eq!(s, Series::new(vec!["λ𐀀".to_owned(), "a".to_owned()]));
+        s.write_npy(p("s.npy"))?;
+    }
+    let m = Matrix::read_npy(p("m.npy"))?;
+    assert_eq!(m.layout(), Col);
+    assert_eq!(m[(1, 2)], 5.);
+    m.write_npy(p("mr.npy"))?;
+    let z = ComplexMatrix::read_npy(p("z.npy"))?;
+    assert_eq!(z[(0, 1)].im, -4.);
+    z.write_npy(p("zr.npy"))?;
+    for name in ["savez.npz", "savez_compressed.npz"] {
+        let df = DataFrame::read_npz(p(name))?;
+        assert_eq!(df.column_names(), ["z", "a", "s"]);
+        assert_eq!(df["z"], Series::new(vec![5i64, -2]));
+        df.write_npz(p("r.npz"))?;
+    }
+    run(r#"import numpy as np
+assert np.load('s.npy').tolist()==['λ𐀀','a']
+for name in 'mz': np.testing.assert_array_equal(np.load(name+'.npy'), np.load(name+'r.npy'))
+assert np.load('mr.npy').flags.f_contiguous
+with np.load('r.npz',allow_pickle=False) as d:
+    assert d['z'].tolist()==[5,-2] and d['a'].tolist()==[True] and d['s'].tolist()==['abc']"#);
+    Ok(())
+}
