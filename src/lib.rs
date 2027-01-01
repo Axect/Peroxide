@@ -181,8 +181,6 @@ extern crate rand;
 
 // extern crate json;
 
-extern crate order_stat;
-
 extern crate puruspe;
 
 extern crate matrixmultiply;

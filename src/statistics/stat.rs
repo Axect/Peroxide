@@ -152,7 +152,6 @@ use crate::structure::matrix::*;
 use crate::structure::vector::dot_f64_unrolled;
 use crate::traits::matrix::MatrixTrait;
 use crate::util::non_macro::zeros;
-use order_stat::kth_by;
 
 /// Statistics Trait
 ///
@@ -1169,7 +1168,7 @@ fn lm_center(mut x: Vec<f64>) -> (f64, f64, Vec<f64>) {
 }
 
 // =============================================================================
-// Ordered Statistics (Use `order-stat`)
+// Ordered Statistics
 // =============================================================================
 /// Trait for Ordered Statistics
 ///
@@ -1218,30 +1217,100 @@ impl OrderedStat for Vec<f64> {
 
     fn quantile(&self, q: f64, qtype: QType) -> Self::Value {
         let q = checked_prob(q);
-        if q.is_nan() || self.is_empty() || self.iter().any(|x| x.is_nan()) {
+        if q.is_nan() {
             return f64::NAN;
         }
-        let (lo, g) = quantile_position(q, self.len(), qtype);
-        let mut m = self.clone();
-        quantile_value(&mut m, lo, g)
+        let Some(mut m) = order_keys(self) else {
+            return f64::NAN;
+        };
+        let (lo, g) = quantile_position(q, m.len(), qtype);
+        let (_, &mut a, right) = m.select_nth_unstable(lo);
+        let a = from_order_key(a);
+        if g == 0f64 {
+            return a;
+        }
+        // The next order statistic is the smallest value above the selected one.
+        interpolate(a, from_order_key(*right.iter().min().unwrap()), g)
     }
 
     fn quantiles(&self, q: Vec<f64>, qtype: QType) -> Self::Array {
-        let q: Vec<f64> = q.into_iter().map(checked_prob).collect();
-        if self.is_empty() || self.iter().any(|x| x.is_nan()) {
-            return vec![f64::NAN; q.len()];
+        if q.iter().all(|p| p.is_nan()) {
+            return q;
         }
-        let mut m = self.clone();
-        q.into_iter()
-            .map(|q| {
-                if q.is_nan() {
-                    return f64::NAN;
-                }
-                let (lo, g) = quantile_position(q, m.len(), qtype);
-                quantile_value(&mut m, lo, g)
-            })
-            .collect()
+        let mut q = q;
+        for p in &mut q {
+            *p = checked_prob(*p);
+        }
+        let Some(mut m) = order_keys(self) else {
+            q.fill(f64::NAN);
+            return q;
+        };
+        let n = m.len();
+        let pos: Vec<Option<(usize, f64)>> = q
+            .iter()
+            .map(|&q| (!q.is_nan()).then(|| quantile_position(q, n, qtype)))
+            .collect();
+        // Every order statistic the quantiles need, placed by one multi-selection.
+        let mut idx: Vec<usize> = Vec::with_capacity(2 * pos.len());
+        for &(lo, g) in pos.iter().flatten() {
+            idx.push(lo);
+            if g != 0f64 {
+                idx.push(lo + 1);
+            }
+        }
+        idx.sort_unstable();
+        idx.dedup();
+        if idx.len() > n / 8 {
+            // Dense requests: one sort is cheaper than many selections.
+            m.sort_unstable();
+        } else {
+            multiselect(&mut m, &idx, 0);
+        }
+        for (result, p) in q.iter_mut().zip(pos) {
+            if let Some((lo, g)) = p {
+                let a = from_order_key(m[lo]);
+                *result = if g == 0. {
+                    a
+                } else {
+                    interpolate(a, from_order_key(m[lo + 1]), g)
+                };
+            }
+        }
+        q
     }
+}
+
+/// Integer keys whose order is `f64::total_cmp`, so selection runs on plain integer
+/// comparisons. `None` for an empty sample or one containing `NaN`.
+fn order_keys(v: &[f64]) -> Option<Vec<i64>> {
+    let m: Vec<i64> = v.iter().map(|&x| order_key(x)).collect();
+    // `NaN` keys lie outside the keys of the infinities.
+    let (lo, hi) = (order_key(f64::NEG_INFINITY), order_key(f64::INFINITY));
+    let has_nan = m.iter().fold(false, |nan, &k| nan | (k < lo) | (k > hi));
+    (!m.is_empty() && !has_nan).then_some(m)
+}
+
+/// Flip the magnitude bits of negative values; this map is its own inverse.
+fn order_key(x: f64) -> i64 {
+    let b = x.to_bits() as i64;
+    b ^ (((b >> 63) as u64 >> 1) as i64)
+}
+
+fn from_order_key(k: i64) -> f64 {
+    f64::from_bits((k ^ (((k >> 63) as u64 >> 1) as i64)) as u64)
+}
+
+/// Reorder `v` so that `v[k - offset]` is its `(k - offset)`-th smallest value for every `k`
+/// in the sorted, distinct indices `idx`.
+fn multiselect(v: &mut [i64], idx: &[usize], offset: usize) {
+    if idx.is_empty() {
+        return;
+    }
+    let mid = idx.len() / 2;
+    let k = idx[mid];
+    let (left, _, right) = v.select_nth_unstable(k - offset);
+    multiselect(left, &idx[..mid], offset);
+    multiselect(right, &idx[mid + 1..], k + 1);
 }
 
 /// Validate a probability as R does: panic outside `[0, 1]` (up to a small tolerance),
@@ -1314,16 +1383,6 @@ fn quantile_position(q: f64, n: usize, t: QType) -> (usize, f64) {
     } else {
         (j as usize - 1, g)
     }
-}
-
-/// `(1 - g) * x[lo] + g * x[lo + 1]` over the sorted values of `v` (no `NaN`).
-fn quantile_value(v: &mut [f64], lo: usize, g: f64) -> f64 {
-    let a = *kth_by(v, lo, |x, y| x.partial_cmp(y).unwrap());
-    if g == 0f64 {
-        return a;
-    }
-    let b = *kth_by(v, lo + 1, |x, y| x.partial_cmp(y).unwrap());
-    interpolate(a, b, g)
 }
 
 fn interpolate(a: f64, b: f64, g: f64) -> f64 {

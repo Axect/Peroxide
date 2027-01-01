@@ -55,15 +55,35 @@ fn quantile_test() {
     );
 
     // R: quantile(x, type = 1) and quantile(x, type = 2)
-    let r_quant1 = c!(-1.91376887, -0.61781348, -0.35872557, 0.87758267, 3.42862409);
-    let r_quant2 = c!(-1.91376887, -0.61781348, -0.21796148, 0.87758267, 3.42862409);
+    let r_quant1 = c!(
+        -1.91376887,
+        -0.61781348,
+        -0.35872557,
+        0.87758267,
+        3.42862409
+    );
+    let r_quant2 = c!(
+        -1.91376887,
+        -0.61781348,
+        -0.21796148,
+        0.87758267,
+        3.42862409
+    );
 
     let quant1 = quantile(&x, Type1);
     let quant2 = quantile(&x, Type2);
 
     for i in 0..r_quant1.len() {
-        assert!(approx_eq!(f64, quant1[i], r_quant1[i], ulps = 7), "Type1 {}", i);
-        assert!(approx_eq!(f64, quant2[i], r_quant2[i], ulps = 7), "Type2 {}", i);
+        assert!(
+            approx_eq!(f64, quant1[i], r_quant1[i], ulps = 7),
+            "Type1 {}",
+            i
+        );
+        assert!(
+            approx_eq!(f64, quant2[i], r_quant2[i], ulps = 7),
+            "Type2 {}",
+            i
+        );
     }
 }
 
@@ -178,7 +198,10 @@ fn quantile_edge_cases_test() {
     assert_eq!(v[0], 4.0);
     assert!(v[1].is_nan());
     assert_eq!(v[2], 2.0);
-    assert!(Vec::<f64>::new().quantiles(vec![0.1, 0.9], Type7).iter().all(|x| x.is_nan()));
+    assert!(Vec::<f64>::new()
+        .quantiles(vec![0.1, 0.9], Type7)
+        .iter()
+        .all(|x| x.is_nan()));
 }
 
 #[test]
@@ -288,4 +311,53 @@ fn quantile_interpolation_extremes_test() {
         assert_eq!(vec![1., pinf].quantile(0.5, t), pinf, "{:?}", t);
         assert!(vec![ninf, pinf].quantile(0.5, t).is_nan(), "{:?}", t);
     }
+}
+
+#[test]
+fn empty_and_nan_requests() {
+    let x = vec![3., 1., 2.];
+    assert!(x.quantiles(vec![], Type7).is_empty());
+    assert!(x.quantiles(vec![f64::NAN], Type7)[0].is_nan());
+    let q = x.quantiles(vec![0.5, f64::NAN, 1.], Type7);
+    assert_eq!(q[0], 2.);
+    assert!(q[1].is_nan());
+    assert_eq!(q[2], 3.);
+}
+
+#[test]
+fn quantile_order_across_signs_test() {
+    let tiny = f64::from_bits(1);
+    let x = vec![
+        1.,
+        -tiny,
+        f64::INFINITY,
+        -1.,
+        0.,
+        f64::MAX,
+        -f64::MAX,
+        tiny,
+        f64::NEG_INFINITY,
+        0.5,
+    ];
+    let sorted = [
+        f64::NEG_INFINITY,
+        -f64::MAX,
+        -1.,
+        -tiny,
+        0.,
+        tiny,
+        0.5,
+        1.,
+        f64::MAX,
+        f64::INFINITY,
+    ];
+    let q: Vec<f64> = (1..=10).map(|k| k as f64 / 10.).collect();
+    let batch = x.quantiles(q.clone(), Type1);
+    for (k, &p) in q.iter().enumerate() {
+        assert_eq!(x.quantile(p, Type1), sorted[k], "p = {}", p);
+        assert_eq!(batch[k], sorted[k], "p = {}", p);
+    }
+    // A NaN of either sign gives NaN.
+    assert!(vec![1., -f64::NAN, 2.].quantile(0.5, Type7).is_nan());
+    assert!(vec![1., -f64::NAN, 2.].quantiles(vec![0.5], Type7)[0].is_nan());
 }
