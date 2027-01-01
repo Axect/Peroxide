@@ -153,9 +153,52 @@ pub fn inv_erfc(p: f64) -> f64 {
 
 /// Beta function
 ///
-/// Wrapper of `beta` function of `puruspe` crate
+/// Both shapes must be positive. The result is symmetric in `a` and `b`.
 pub fn beta(a: f64, b: f64) -> f64 {
-    puruspe::beta(a, b)
+    assert!(
+        a > 0. && b > 0.,
+        "Bad args in beta: z and w must be positive"
+    );
+    if a == 1. || b == 1. {
+        return 1. / (a * b);
+    }
+    log_beta(a, b).exp()
+}
+
+// Remainder of Stirling's log-gamma formula, through x^-11 for x >= 8.
+// The first omitted term is 1/(156 x^13).
+pub(crate) fn stirling_tail(x: f64) -> f64 {
+    let t = x.recip();
+    let z = t * t;
+    t * (1. / 12.
+        + z * (-1. / 360.
+            + z * (1. / 1260. + z * (-1. / 1680. + z * (1. / 1188. - z * 691. / 360360.)))))
+}
+
+pub(crate) fn log_beta(a: f64, b: f64) -> f64 {
+    if !(a > 0. && b > 0.) {
+        return f64::NAN;
+    }
+    let (x, y) = if a < b { (a, b) } else { (b, a) };
+    if x == 1. {
+        return -y.ln();
+    }
+    if y == 1. {
+        return -x.ln();
+    }
+    if y < 8. {
+        return ln_gamma(x) + ln_gamma(y) - ln_gamma(x + y);
+    }
+    // Cancel the large terms in log Gamma(y) - log Gamma(x+y)
+    // analytically. Even x+y == y in floating point is harmless here.
+    let r = x / y;
+    let l = r.ln_1p();
+    let tail = stirling_tail(y) - stirling_tail(x + y);
+    if x < 8. {
+        ln_gamma(x) - x * y.ln() + (x - y * l) - (x - 0.5) * l + tail
+    } else {
+        0.5 * ((2. * PI).ln() - y.ln()) + (x - 0.5) * (r.ln() - l) - y * l + stirling_tail(x) + tail
+    }
 }
 
 /// Regularized incomplete Beta function
