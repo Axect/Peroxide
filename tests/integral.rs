@@ -511,7 +511,7 @@ fn test_newton_cotes_stays_in_the_interval() {
 #[test]
 fn test_gauss_legendre_is_exact_to_rounding() {
     // The previous tables contained transcription errors in the 11- and 12-point rules, including a
-    // node error of about 1e-4, as well as rounding errors of up to 5e-15 in other rules
+    // node error of about 1e-4
     for n in 2..=30 {
         for d in 0..2 * n {
             let r: f64 = integrate(|x: f64| x.powi(d as i32), (0.0, 1.0), GaussLegendre(n));
