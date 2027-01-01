@@ -29,6 +29,9 @@
 //!     * `sample`: Extract samples
 //!     * `sample_with_rng`: Extract samples with specific rng
 //!     * `pdf` : Calculate pdf value at specific point
+//!     * `cdf` : Calculate cdf value at specific point
+//!     * `pdf_vec`, `cdf_vec` : Calculate pdf or cdf at every point of a slice.
+//!       `OPDist` and `TPDist` compute the normalizing constants once per call.
 //!     ```no_run
 //!     use rand::Rng;
 //!     use rand_distr::uniform::SampleUniform;
@@ -44,6 +47,15 @@
 //!         /// # Type
 //!         /// `f64 -> f64`
 //!         fn pdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64;
+//!
+//!         /// Cumulative Distribution Function
+//!         fn cdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64;
+//!
+//!         /// pdf at every point of `x` (provided method)
+//!         fn pdf_vec(&self, x: &[f64]) -> Vec<f64>;
+//!
+//!         /// cdf at every point of `x` (provided method)
+//!         fn cdf_vec(&self, x: &[f64]) -> Vec<f64>;
 //!     }
 //!     ```
 //!
@@ -697,6 +709,247 @@ pub trait RNG {
     /// # Type
     /// `f64` -> `f64`
     fn cdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64;
+
+    /// Probability Distribution Function at every point of `x`
+    ///
+    /// Gives the same values as calling `pdf` on each point. `OPDist` and `TPDist`
+    /// compute the parameter-only factors (normalizing constants) once per call
+    /// instead of once per point.
+    ///
+    /// # Type
+    /// `&[f64] -> Vec<f64>`
+    fn pdf_vec(&self, x: &[f64]) -> Vec<f64> {
+        x.iter().map(|&t| self.pdf(t)).collect()
+    }
+
+    /// Cumulative Distribution Function at every point of `x`
+    ///
+    /// Gives the same values as calling `cdf` on each point.
+    ///
+    /// # Type
+    /// `&[f64] -> Vec<f64>`
+    fn cdf_vec(&self, x: &[f64]) -> Vec<f64> {
+        x.iter().map(|&t| self.cdf(t)).collect()
+    }
+}
+
+/// Parameter-only factors of a 1D pdf, shared by `pdf` and `pdf_vec`
+enum PdfKernel {
+    /// Parameters outside the domain
+    Nan,
+    Bernoulli {
+        p: f64,
+    },
+    StudentT {
+        sqrt_nu: f64,
+        half_nu1: f64,
+        ln_norm: f64,
+    },
+    Uniform {
+        a: f64,
+        b: f64,
+        density: f64,
+    },
+    Binomial {
+        n: usize,
+        ln_n_fact: f64,
+        ln_mu: f64,
+        ln_1m_mu: f64,
+    },
+    Normal {
+        mu: f64,
+        sigma: f64,
+        norm: f64,
+    },
+    Beta {
+        am1: f64,
+        bm1: f64,
+        ln_beta: f64,
+    },
+    Gamma {
+        am1: f64,
+        b: f64,
+        ln_norm: f64,
+    },
+    LogNormal {
+        mu: f64,
+        sigma: f64,
+        ln_norm: f64,
+    },
+}
+
+impl PdfKernel {
+    #[inline(always)]
+    fn from_op<T: PartialOrd + SampleUniform + Copy + Into<f64>>(dist: &OPDist<T>) -> Self {
+        match dist {
+            Bernoulli(prob) => PdfKernel::Bernoulli { p: (*prob).into() },
+            StudentT(nu) => {
+                let nu: f64 = (*nu).into();
+                // Same domain and nu = inf limit as cdf
+                if !(nu > 0f64) {
+                    return PdfKernel::Nan;
+                }
+                if nu == f64::INFINITY {
+                    return PdfKernel::from_tp(&Normal(0f64, 1f64));
+                }
+                PdfKernel::StudentT {
+                    sqrt_nu: nu.sqrt(),
+                    half_nu1: (nu + 1f64) / 2f64,
+                    // log-space: beta(1/2, nu / 2) overflows for tiny nu
+                    ln_norm: -0.5 * nu.ln() - ln_beta_half(nu / 2f64),
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn from_tp<T: PartialOrd + SampleUniform + Copy + Into<f64>>(dist: &TPDist<T>) -> Self {
+        match dist {
+            Uniform(a, b) => {
+                let a: f64 = (*a).into();
+                let b: f64 = (*b).into();
+                PdfKernel::Uniform {
+                    a,
+                    b,
+                    density: 1f64 / (b - a),
+                }
+            }
+            Binomial(n, mu) => {
+                let mu: f64 = (*mu).into();
+                PdfKernel::Binomial {
+                    n: *n,
+                    ln_n_fact: ln_gamma(*n as f64 + 1f64),
+                    ln_mu: mu.ln(),
+                    ln_1m_mu: (1f64 - mu).ln(),
+                }
+            }
+            Normal(m, s) => {
+                let sigma: f64 = (*s).into();
+                PdfKernel::Normal {
+                    mu: (*m).into(),
+                    sigma,
+                    norm: 1f64 / ((2f64 * std::f64::consts::PI).sqrt() * sigma),
+                }
+            }
+            Beta(a, b) => {
+                let a: f64 = (*a).into();
+                let b: f64 = (*b).into();
+                PdfKernel::Beta {
+                    am1: a - 1f64,
+                    bm1: b - 1f64,
+                    // log-space: 1 / B(a, b) overflows for large a and b
+                    ln_beta: ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b),
+                }
+            }
+            Gamma(a, b) => {
+                let a: f64 = (*a).into();
+                let b: f64 = (*b).into();
+                PdfKernel::Gamma {
+                    am1: a - 1f64,
+                    b,
+                    // log-space: gamma(a) and x^(a - 1) overflow for large a
+                    ln_norm: a * b.ln() - ln_gamma(a),
+                }
+            }
+            LogNormal(mu, sigma) => {
+                let sigma: f64 = (*sigma).into();
+                PdfKernel::LogNormal {
+                    mu: (*mu).into(),
+                    sigma,
+                    ln_norm: sigma.ln() + 0.5 * (2f64 * std::f64::consts::PI).ln(),
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn eval(&self, x: f64) -> f64 {
+        match *self {
+            PdfKernel::Nan => f64::NAN,
+            PdfKernel::Bernoulli { p } => {
+                if x == 1f64 {
+                    p
+                } else if x == 0f64 {
+                    1f64 - p
+                } else if x.is_nan() {
+                    x
+                } else {
+                    0f64
+                }
+            }
+            PdfKernel::StudentT {
+                sqrt_nu,
+                half_nu1,
+                ln_norm,
+            } => (ln_norm - half_nu1 * ln_1p_sq(x.abs() / sqrt_nu)).exp(),
+            PdfKernel::Uniform { a, b, density } => {
+                if x >= a && x <= b {
+                    density
+                } else if x.is_nan() {
+                    x
+                } else {
+                    0f64
+                }
+            }
+            PdfKernel::Binomial {
+                n,
+                ln_n_fact,
+                ln_mu,
+                ln_1m_mu,
+            } => {
+                if x.is_nan() {
+                    return x;
+                }
+                if x < 0f64 || x > n as f64 || x.fract() != 0f64 {
+                    return 0f64;
+                }
+                let m = x as usize;
+                // log-space: C(n, m) as an integer overflows from n = 63
+                let ln_c = ln_n_fact - ln_gamma(m as f64 + 1f64) - ln_gamma((n - m) as f64 + 1f64);
+                let succ = if m == 0 { 0f64 } else { m as f64 * ln_mu };
+                let fail = if m == n {
+                    0f64
+                } else {
+                    (n - m) as f64 * ln_1m_mu
+                };
+                (ln_c + succ + fail).exp()
+            }
+            PdfKernel::Normal { mu, sigma, norm } => {
+                norm * (-0.5 * ((x - mu) / sigma).powi(2)).exp()
+            }
+            PdfKernel::Beta { am1, bm1, ln_beta } => {
+                // x_ln_y ignores x when a = 1 or b = 1
+                if x.is_nan() {
+                    return x;
+                }
+                if x < 0f64 || x > 1f64 {
+                    return 0f64;
+                }
+                (x_ln_y(am1, x) + x_ln_y(bm1, 1f64 - x) - ln_beta).exp()
+            }
+            PdfKernel::Gamma { am1, b, ln_norm } => {
+                // x = inf would give inf - inf below
+                if x < 0f64 || x == f64::INFINITY {
+                    return 0f64;
+                }
+                (ln_norm + x_ln_y(am1, x) - b * x).exp()
+            }
+            PdfKernel::LogNormal { mu, sigma, ln_norm } => {
+                if x <= 0f64 {
+                    return 0f64;
+                }
+                // 1 / (x sigma) is folded into the exponent: 1 / x overflows for
+                // subnormal x, and exp(-ln x) alone overflows before the 1 / sigma
+                let ln_x = x.ln();
+                let z = (ln_x - mu) / sigma;
+                (-0.5 * z * z - ln_x - ln_norm).exp()
+            }
+        }
+    }
+
+    fn eval_vec(&self, x: &[f64]) -> Vec<f64> {
+        x.iter().map(|&t| self.eval(t)).collect()
+    }
 }
 
 /// RNG for OPDist
@@ -729,121 +982,104 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for OPDist<T> {
     }
 
     fn pdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64 {
-        match self {
-            Bernoulli(prob) => {
-                let x: f64 = x.into();
-                if x.is_nan() {
-                    x
-                } else if x == 1f64 {
-                    (*prob).into()
-                } else if x == 0f64 {
-                    1f64 - (*prob).into()
-                } else {
-                    0f64
-                }
-            }
-            StudentT(nu) => {
-                let dof: f64 = (*nu).into();
-                let t: f64 = x.into();
-                // Same domain and nu = inf limit as cdf
-                if t.is_nan() || !(dof > 0f64) {
-                    return f64::NAN;
-                }
-                if dof == f64::INFINITY {
-                    return gaussian(t, 0f64, 1f64);
-                }
-                // log-space: beta(1/2, nu / 2) overflows for tiny nu
-                (-0.5 * dof.ln()
-                    - ln_beta_half(dof / 2f64)
-                    - (dof + 1f64) / 2f64 * ln_1p_sq(t.abs() / dof.sqrt()))
-                .exp()
-            }
-        }
+        PdfKernel::from_op(self).eval(x.into())
+    }
+
+    fn pdf_vec(&self, x: &[f64]) -> Vec<f64> {
+        PdfKernel::from_op(self).eval_vec(x)
     }
 
     fn cdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64 {
         match self {
             Bernoulli(prob) => {
                 let k: f64 = x.into();
-                if k.is_nan() {
-                    k
+                // NaN fails every comparison, so it is tested last
+                if k >= 1f64 {
+                    1f64
+                } else if k >= 0f64 {
+                    1f64 - (*prob).into()
                 } else if k < 0f64 {
                     0f64
-                } else if k < 1f64 {
-                    1f64 - (*prob).into()
                 } else {
-                    1f64
+                    k
                 }
             }
-            StudentT(nu) => {
-                let x: f64 = x.into();
-                let nu: f64 = (*nu).into();
-                let even_nu = nu / 2f64;
+            // Out of line: inlined here it made the generic cdf too large to inline
+            // at call sites, which slowed the cheap Bernoulli branch about fourfold
+            StudentT(nu) => student_t_cdf((*nu).into(), x.into()),
+        }
+    }
+}
 
-                // nu <= 0 or NaN is outside the domain; it would also feed NaN
-                // into the branches below
-                if x.is_nan() || !(nu > 0f64) {
-                    return f64::NAN;
-                }
-                if nu == f64::INFINITY {
-                    return std_normal_cdf(x);
-                }
-                if x == 0f64 {
-                    return 0.5;
-                }
-                // For large nu, inc_beta loses about 1e-15 nu: its ln_gamma
-                // differences cancel and 1 - z is lost (cdf(1) was 0.5 at nu = 2^56).
-                // Wallace's normal limit Phi(sign(x) sqrt((nu - 1/2) ln(1 + x^2 / nu)))
-                // is off by about 0.02 x^4 / nu^2 instead, so switch where that is
-                // smaller: nu^3 >= 2e13 max(|x|, 1)^4. Against mpmath the cdf is then
-                // within 2e-9 (far tail at the switch, nu ~ 3e6) and within 2e-10 for
-                // |x| <= 1, and the switch moves it by no more than that.
-                let t = x.abs().max(1f64);
-                if 3f64 * nu.ln() >= 2e13f64.ln() + 4f64 * t.ln() {
-                    let w2 = (nu - 0.5) * ln_1p_sq(x.abs() / nu.sqrt());
-                    return std_normal_cdf(w2.sqrt().copysign(x));
-                }
-                if x.abs() < 1f64 && x.abs() <= nu.sqrt() {
-                    let r = x.abs() / nu.sqrt();
-                    let r2 = r * r;
-                    // Near the centre nu / (x^2 + nu) rounds to 1, so use the
-                    // complementary argument x^2 / (x^2 + nu) instead. |x| < 1 keeps
-                    // cdf(x) away from 0, so 0.5 - half does not cancel, and
-                    // x^2 <= nu keeps the argument at most 1/2: for small nu it
-                    // would round to 1 even when |x| < 1.
-                    let half = 0.5 * inc_beta(0.5, even_nu, 1f64 / (1f64 + r2.recip()));
-                    if x > 0f64 {
-                        0.5 + half
-                    } else {
-                        0.5 - half
-                    }
-                } else {
-                    // ln(nu / x^2)
-                    let ln_s2 = nu.ln() - 2f64 * x.abs().ln();
-                    let tail = if ln_s2 < f64::EPSILON.ln() {
-                        // z = nu / (x^2 + nu) may underflow; ln z = ln(nu / x^2) - O(z)
-                        0.5 * inc_beta_half_series(even_nu, ln_s2.exp(), ln_s2)
-                    } else if even_nu < 1e-3 {
-                        // inc_beta loses accuracy for tiny a and returns 0 below about 1e-17.
-                        // Here x^2 >= nu, so z <= 1/2
-                        let s = nu.sqrt() / x.abs();
-                        let s2 = s * s;
-                        let z = s2 / (1f64 + s2);
-                        0.5 * inc_beta_half_series(even_nu, z, z.ln())
-                    } else {
-                        // nu / x^2, formed without squaring x so that it cannot overflow
-                        let s = nu.sqrt() / x.abs();
-                        let s2 = s * s;
-                        0.5 * inc_beta(even_nu, 0.5, s2 / (1f64 + s2))
-                    };
-                    // `1 - cdf(-x)` would round a small lower tail to zero
-                    if x > 0f64 {
-                        1f64 - tail
-                    } else {
-                        tail
-                    }
-                }
-            }
+/// Student's t cdf with `nu` degrees of freedom
+fn student_t_cdf(nu: f64, x: f64) -> f64 {
+    let even_nu = nu / 2f64;
+
+    // nu <= 0 or NaN is outside the domain; it would also feed NaN
+    // into the branches below
+    if x.is_nan() || !(nu > 0f64) {
+        return f64::NAN;
+    }
+    if nu == f64::INFINITY {
+        return std_normal_cdf(x);
+    }
+    if x == 0f64 {
+        return 0.5;
+    }
+    // For large nu, inc_beta loses about 1e-15 nu: its ln_gamma
+    // differences cancel and 1 - z is lost (cdf(1) was 0.5 at nu = 2^56).
+    // Wallace's normal limit Phi(sign(x) sqrt((nu - 1/2) ln(1 + x^2 / nu)))
+    // is off by about 0.02 x^4 / nu^2 instead, so switch where that is
+    // smaller: nu^3 >= 2e13 max(|x|, 1)^4. On the tested grid, the observed
+    // relative cdf error against mpmath was below 2e-9 near the switch and
+    // below 2e-10 for |x| <= 1. These are empirical observations, not
+    // uniform error bounds.
+    // Compared without logarithms, which cost more than the rest of the
+    // test; it differs from comparing logarithms only where nu^3 or x^4
+    // overflows
+    let t2 = x.abs().max(1f64).powi(2);
+    if nu * nu * nu >= 2e13 * t2 * t2 {
+        let w2 = (nu - 0.5) * ln_1p_sq(x.abs() / nu.sqrt());
+        return std_normal_cdf(w2.sqrt().copysign(x));
+    }
+    if x.abs() < 1f64 && x.abs() <= nu.sqrt() {
+        let r = x.abs() / nu.sqrt();
+        let r2 = r * r;
+        // Near the centre nu / (x^2 + nu) rounds to 1, so use the
+        // complementary argument x^2 / (x^2 + nu) instead. |x| < 1 keeps
+        // cdf(x) away from 0, so 0.5 - half does not cancel, and
+        // x^2 <= nu keeps the argument at most 1/2: for small nu it
+        // would round to 1 even when |x| < 1.
+        let half = 0.5 * inc_beta(0.5, even_nu, 1f64 / (1f64 + r2.recip()));
+        if x > 0f64 {
+            0.5 + half
+        } else {
+            0.5 - half
+        }
+    } else {
+        // ln(nu / x^2)
+        let ln_s2 = nu.ln() - 2f64 * x.abs().ln();
+        let tail = if ln_s2 < f64::EPSILON.ln() {
+            // z = nu / (x^2 + nu) may underflow; ln z = ln(nu / x^2) - O(z)
+            0.5 * inc_beta_half_series(even_nu, ln_s2.exp(), ln_s2)
+        } else if even_nu < 1e-3 {
+            // inc_beta loses accuracy for tiny a and returns 0 below about 1e-17.
+            // Here x^2 >= nu, so z <= 1/2
+            let s = nu.sqrt() / x.abs();
+            let s2 = s * s;
+            let z = s2 / (1f64 + s2);
+            0.5 * inc_beta_half_series(even_nu, z, z.ln())
+        } else {
+            // nu / x^2, formed without squaring x so that it cannot overflow
+            let s = nu.sqrt() / x.abs();
+            let s2 = s * s;
+            0.5 * inc_beta(even_nu, 0.5, s2 / (1f64 + s2))
+        };
+        // `1 - cdf(-x)` would round a small lower tail to zero
+        if x > 0f64 {
+            1f64 - tail
+        } else {
+            tail
         }
     }
 }
@@ -888,6 +1124,7 @@ fn inc_beta_half_series(a: f64, z: f64, ln_z: f64) -> f64 {
 }
 
 /// `ln(1 + r^2)` for `r >= 0` without overflow of `r^2` and without cancellation near `r = 0`
+#[inline]
 fn ln_1p_sq(r: f64) -> f64 {
     if r <= 1f64 {
         (r * r).ln_1p()
@@ -897,11 +1134,13 @@ fn ln_1p_sq(r: f64) -> f64 {
 }
 
 /// Standard normal cdf, through `erfc` so that the lower tail keeps its relative precision
+#[inline]
 fn std_normal_cdf(z: f64) -> f64 {
     0.5 * erfc(-z * std::f64::consts::FRAC_1_SQRT_2)
 }
 
 /// `x * ln(y)`, and 0 for `x = 0` even if `y = 0`
+#[inline]
 fn x_ln_y(x: f64, y: f64) -> f64 {
     if x == 0f64 {
         0f64
@@ -1009,90 +1248,11 @@ impl<T: PartialOrd + SampleUniform + Copy + Into<f64>> RNG for TPDist<T> {
     }
 
     fn pdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64 {
-        match self {
-            Uniform(a, b) => {
-                let val = x.into();
-                let a_f64 = (*a).into();
-                let b_f64 = (*b).into();
-                if val.is_nan() {
-                    val
-                } else if val >= a_f64 && val <= b_f64 {
-                    let length = b_f64 - a_f64;
-                    1f64 / length
-                } else {
-                    0f64
-                }
-            }
-            Binomial(n, mu) => {
-                let n = *n;
-                let mu = (*mu).into();
-                let x: f64 = x.into();
-                if x.is_nan() {
-                    return x;
-                }
-                if x < 0f64 || x > n as f64 || x.fract() != 0f64 {
-                    return 0f64;
-                }
-                let m = x as usize;
-                // log-space: C(n, m) as an integer overflows from n = 63
-                let ln_c = ln_gamma(n as f64 + 1f64)
-                    - ln_gamma(m as f64 + 1f64)
-                    - ln_gamma((n - m) as f64 + 1f64);
-                let succ = if m == 0 { 0f64 } else { m as f64 * mu.ln() };
-                let fail = if m == n {
-                    0f64
-                } else {
-                    (n - m) as f64 * (1f64 - mu).ln()
-                };
-                (ln_c + succ + fail).exp()
-            }
-            Normal(m, s) => {
-                let mean = (*m).into();
-                let std = (*s).into();
-                gaussian(x.into(), mean, std)
-            }
-            Beta(a, b) => {
-                let a_f64 = (*a).into();
-                let b_f64 = (*b).into();
-                let x: f64 = x.into();
-                // x_ln_y ignores x when a = 1 or b = 1
-                if x.is_nan() {
-                    return x;
-                }
-                if x < 0f64 || x > 1f64 {
-                    return 0f64;
-                }
-                // log-space: 1 / B(a, b) overflows for large a and b
-                let ln_beta = ln_gamma(a_f64) + ln_gamma(b_f64) - ln_gamma(a_f64 + b_f64);
-                (x_ln_y(a_f64 - 1f64, x) + x_ln_y(b_f64 - 1f64, 1f64 - x) - ln_beta).exp()
-            }
-            Gamma(a, b) => {
-                let a_f64 = (*a).into();
-                let b_f64 = (*b).into();
-                let x: f64 = x.into();
-                // x = inf would give inf - inf below
-                if x < 0f64 || x == f64::INFINITY {
-                    return 0f64;
-                }
-                // log-space: gamma(a) and x^(a - 1) overflow for large a
-                (a_f64 * b_f64.ln() + x_ln_y(a_f64 - 1f64, x) - b_f64 * x - ln_gamma(a_f64)).exp()
-            }
-            LogNormal(mu, sigma) => {
-                let mu_f64 = (*mu).into();
-                let sigma_f64 = (*sigma).into();
-                let x: f64 = x.into();
-                if x <= 0f64 {
-                    0f64
-                } else {
-                    // 1 / (x sigma) is folded into the exponent: 1 / x overflows for
-                    // subnormal x, and exp(-ln x) alone overflows before the 1 / sigma
-                    let ln_x = x.ln();
-                    let z = (ln_x - mu_f64) / sigma_f64;
-                    let ln_norm = sigma_f64.ln() + 0.5 * (2f64 * std::f64::consts::PI).ln();
-                    (-0.5 * z * z - ln_x - ln_norm).exp()
-                }
-            }
-        }
+        PdfKernel::from_tp(self).eval(x.into())
+    }
+
+    fn pdf_vec(&self, x: &[f64]) -> Vec<f64> {
+        PdfKernel::from_tp(self).eval_vec(x)
     }
 
     fn cdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64 {
