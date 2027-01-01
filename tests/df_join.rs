@@ -124,16 +124,35 @@ fn owned_string_composite_keys_keep_duplicate_and_unmatched_order() -> anyhow::R
     assert_eq!(
         full[3].to_options::<i32>(),
         [
-            Some(10), Some(10), Some(11), Some(11), Some(12), Some(13), Some(14), None, None
+            Some(10),
+            Some(10),
+            Some(11),
+            Some(11),
+            Some(12),
+            Some(13),
+            Some(14),
+            None,
+            None
         ]
     );
     assert_eq!(
         full["3_right"].to_options::<i32>(),
         [
-            Some(20), Some(21), Some(20), Some(21), None, None, Some(23), Some(22), Some(24)
+            Some(20),
+            Some(21),
+            Some(20),
+            Some(21),
+            None,
+            None,
+            Some(23),
+            Some(22),
+            Some(24)
         ]
     );
-    assert_eq!(full[0].to_options::<String>()[7..], [None, Some("z".into())]);
+    assert_eq!(
+        full[0].to_options::<String>()[7..],
+        [None, Some("z".into())]
+    );
     let z: &[f32] = full[2].as_slice();
     assert_eq!(z[0].to_bits(), (-0.0f32).to_bits());
     assert_eq!(z[2].to_bits(), 0.0f32.to_bits());
