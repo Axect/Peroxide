@@ -86,6 +86,37 @@ fn reused_stages_match_fresh_steps_on_coupled_systems() -> Result<()> {
 }
 
 #[test]
+fn retry_after_rhs_error_starts_with_clean_storage() -> Result<()> {
+    use std::cell::Cell;
+    struct Once(Cell<usize>);
+    impl ODEProblem for Once {
+        fn rhs(&self, _: f64, y: &[f64], d: &mut [f64]) -> Result<()> {
+            let call = self.0.get() + 1;
+            self.0.set(call);
+            if call == 6 {
+                d[0] = f64::NAN;
+                anyhow::bail!("interrupted stage");
+            }
+            d[0] = y[0];
+            Ok(())
+        }
+    }
+    for solver in [ImplicitSolver::FixedPoint, ImplicitSolver::Broyden] {
+        let gl = GL4::new(solver, 1e-12, 100);
+        let p = Once(Cell::new(0));
+        let mut step = gl.stepper(&p);
+        let mut y = [1.];
+        assert!(step(0., &mut y, 0.5).is_err());
+        assert_eq!(y, [1.]);
+        step(0., &mut y, 0.5)?;
+        let mut expected = [1.];
+        gl.step(&Growth, 0., &mut expected, 0.5)?;
+        assert_eq!(y, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn nan_is_not_convergence() {
     struct Invalid;
     impl ODEProblem for Invalid {

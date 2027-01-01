@@ -1489,31 +1489,21 @@ impl GlBuffer {
         let mut evaluate = |u: &[f64], out: &mut [f64]| -> Result<()> {
             let (k1, k2) = u.split_at(n);
             let (y1, y2) = points.split_at_mut(n);
-            for i in 0..n {
-                y1[i] = y[i] + dt * (A11 * k1[i] + A12 * k2[i]);
-                y2[i] = y[i] + dt * (A21 * k1[i] + A22 * k2[i]);
-            }
+            stage_points(y, dt, k1, k2, y1, y2);
             let (f1, f2) = out.split_at_mut(n);
             problem.rhs(t + C1 * dt, y1, f1)?;
             problem.rhs(t + C2 * dt, y2, f2)
         };
         match method.solver {
             ImplicitSolver::FixedPoint => {
-                let mut current = stages;
-                let mut next = work;
+                // Keep both RHS output slices in place. The copy preserves
+                // the candidate whose residual we are about to check.
                 for iteration in 0..=method.max_step_iter {
-                    next.copy_from_slice(current);
-                    evaluate(current, next)?;
-                    if iteration > 0
-                        && next
-                            .iter()
-                            .zip(current.iter())
-                            .all(|(a, b)| (a - b).abs() < method.tol)
-                    {
-                        // The residual certifies current, not the unchecked update.
-                        return Ok(finish_gl4(y, current, dt));
+                    work.copy_from_slice(stages);
+                    evaluate(work, stages)?;
+                    if iteration > 0 && residual_converged(work, stages, method.tol) {
+                        return Ok(finish_gl4(y, work, dt));
                     }
-                    std::mem::swap(&mut current, &mut next);
                 }
                 bail!(ODEError::ReachedMaxStepIter)
             }
@@ -1595,8 +1585,29 @@ impl GlBuffer {
     }
 }
 
+// Separate slice arguments expose the disjoint output ranges to the vectorizer.
+#[inline(never)]
+fn stage_points(y: &[f64], dt: f64, k1: &[f64], k2: &[f64], y1: &mut [f64], y2: &mut [f64]) {
+    let n = y.len();
+    let (a, b) = (&k1[..n], &k2[..n]);
+    let (p, q) = (&mut y1[..n], &mut y2[..n]);
+    for i in 0..n {
+        p[i] = y[i] + dt * (A11 * a[i] + A12 * b[i]);
+        q[i] = y[i] + dt * (A21 * a[i] + A22 * b[i]);
+    }
+}
+
+fn residual_converged(current: &[f64], next: &[f64], tol: f64) -> bool {
+    // Reject early, but allow a branch-free reduction over the remaining
+    // components when the first slope is already within tolerance.
+    let mut pairs = current.iter().zip(next);
+    let first = pairs.next().map_or(true, |(a, b)| (a - b).abs() < tol);
+    first && pairs.fold(true, |ok, (a, b)| ok & ((a - b).abs() < tol))
+}
+
 fn finish_gl4(y: &mut [f64], stages: &[f64], dt: f64) -> f64 {
     let (k1, k2) = stages.split_at(y.len());
+    let k2 = &k2[..y.len()];
     for i in 0..y.len() {
         y[i] += dt * (B1 * k1[i] + B2 * k2[i]);
     }
