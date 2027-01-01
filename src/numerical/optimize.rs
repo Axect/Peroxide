@@ -112,11 +112,11 @@
 
 pub use self::OptMethod::{GaussNewton, GradientDescent, LevenbergMarquardt};
 use self::OptOption::{InitParam, MaxIter};
-use crate::numerical::utils::jacobian;
 use crate::structure::ad::{ADVec, JetVec, AD};
-use crate::structure::matrix::{gevm, Matrix};
-use crate::traits::matrix::{LinearAlgebra, MatrixTrait};
-use crate::util::useful::max;
+use crate::structure::matrix::{solve_normal_step, Matrix};
+use crate::structure::vector::dot_f64_unrolled;
+use crate::traits::matrix::MatrixTrait;
+use crate::util::non_macro::zeros;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
@@ -273,41 +273,51 @@ where
     /// undamped trial it starts with unit damping, capped by `lambda_max`.
     pub fn optimize(&mut self) -> Vec<f64> {
         let evaluate = |p: Vec<AD>| (self.func)(&self.domain, p);
-        let differentiate = |p: &[f64]| jacobian(|v| evaluate(v.clone()).unwrap(), p);
-        let residual = |values: Vec<AD>| {
+        let derivative = |p: &Vec<f64>, i: usize| {
+            let mut vars = p.to_ad_vec();
+            vars[i][1] = 1.;
+            let values = evaluate(vars).unwrap();
+            assert_eq!(
+                values.len(),
+                self.observed.len(),
+                "Jacobian output length changed"
+            );
+            values
+        };
+        let residual = |values: Vec<AD>, out: &mut [f64]| {
             assert_eq!(
                 values.len(),
                 self.observed.len(),
                 "model output length changed"
             );
-            values
-                .into_iter()
-                .zip(&self.observed)
-                .map(|(v, y)| y - v.x())
-                .collect::<Vec<_>>()
+            for ((v, y), dst) in values.iter().zip(&self.observed).zip(out) {
+                *dst = y - v.x();
+            }
         };
         let mut p = self.param.to_f64_vec();
-        let mut r = residual(evaluate(self.param.clone()).unwrap());
+        let mut r = vec![0.; self.observed.len()];
+        residual(evaluate(self.param.clone()).unwrap(), &mut r);
         let mut chi2 = squared_norm(&r);
         if self.max_iter == 0 || p.is_empty() || r.iter().all(|&x| x == 0.) {
             self.error = rmse(&r, chi2);
             return p;
         }
-        let mut gradient = vec![0.; p.len()];
+        let n = p.len();
+        let mut trial = vec![0.; n];
+        let mut candidate = vec![0.; r.len()];
         match self.method {
             GradientDescent => {
                 let alpha = *self.hyperparams.get("lr").unwrap_or(&1e-3);
-                let mut trial = vec![0.; p.len()];
                 for _ in 0..self.max_iter {
-                    let mut j = differentiate(&p);
-                    // Scale before contracting, as in (alpha J^T) r. An
-                    // unscaled inner product can overflow even for a finite step.
-                    for v in &mut j.data {
-                        *v *= alpha;
-                    }
-                    gevm(1., &r, &j, 0., &mut gradient);
-                    for i in 0..p.len() {
-                        trial[i] = p[i] + gradient[i];
+                    // Consume each derivative column immediately. Scale before
+                    // the dot product so the unscaled sum cannot overflow.
+                    for i in 0..n {
+                        let step: f64 = derivative(&p, i)
+                            .iter()
+                            .zip(&r)
+                            .map(|(v, y)| (alpha * v.dx()) * y)
+                            .sum();
+                        trial[i] = p[i] + step;
                     }
                     if !trial.iter().all(|v| v.is_finite()) {
                         break;
@@ -315,12 +325,12 @@ where
                     let Some(value) = evaluate(trial.to_ad_vec()) else {
                         break;
                     };
-                    let candidate = residual(value);
+                    residual(value, &mut candidate);
                     if !candidate.iter().all(|v| v.is_finite()) {
                         break;
                     }
                     std::mem::swap(&mut p, &mut trial);
-                    r = candidate;
+                    std::mem::swap(&mut r, &mut candidate);
                 }
                 chi2 = squared_norm(&r);
             }
@@ -328,9 +338,28 @@ where
             GaussNewton => unimplemented!(),
 
             LevenbergMarquardt => {
-                let j = differentiate(&p);
-                let mut jtj = &j.t() * &j;
-                gevm(1., &r, &j, 0., &mut gradient);
+                let mut gradient = vec![0.; n];
+                let mut jtj = zeros(n, n);
+                let mut jt = zeros(n, r.len());
+                let mut linearize =
+                    |p: &Vec<f64>, r: &[f64], jtj: &mut Matrix, gradient: &mut [f64]| {
+                        for i in 0..n {
+                            let values = derivative(p, i);
+                            let (previous, current) = jt.data.split_at_mut(i * r.len());
+                            let col = &mut current[..r.len()];
+                            for (dst, v) in col.iter_mut().zip(values) {
+                                *dst = v.dx();
+                            }
+                            gradient[i] = col.iter().zip(r).map(|(x, y)| x * y).sum();
+                            for (k, other) in previous.chunks_exact(r.len()).enumerate() {
+                                let dot = dot_f64_unrolled(col, other);
+                                jtj[(i, k)] = dot;
+                                jtj[(k, i)] = dot;
+                            }
+                            jtj[(i, i)] = dot_f64_unrolled(col, col);
+                        }
+                    };
+                linearize(&p, &r, &mut jtj, &mut gradient);
                 let mut nu = 2f64;
                 let lambda_0 = *self.hyperparams.get("lambda_init").unwrap_or(&1e-3);
                 let lambda_max = *self
@@ -338,9 +367,11 @@ where
                     .get("lambda_max")
                     .unwrap_or(&f64::MAX.sqrt());
 
-                let mut lambda = lambda_0 * max(jtj.diag());
-
-                let mut trial = vec![0.; p.len()];
+                let mut lambda = lambda_0 * (0..n).map(|i| jtj[(i, i)]).fold(0., f64::max);
+                let mut system = zeros(n, n);
+                let mut h = vec![0.; n];
+                let mut rows = vec![0; n - 1];
+                let mut cols = vec![0; n - 1];
                 for i in 0..self.max_iter {
                     if lambda > lambda_max {
                         println!(
@@ -351,23 +382,13 @@ where
                         break;
                     }
 
-                    let mut system = jtj.clone();
+                    system.data.copy_from_slice(&jtj.data);
                     for j in 0..p.len() {
                         system[(j, j)] += lambda * jtj[(j, j)];
                     }
-                    // Solve with the same complete-pivoting LU, without an
-                    // inverse or a parameter-by-observation intermediate.
-                    let lu = system.lu();
-                    if (0..p.len()).any(|j| lu.u[(j, j)] == 0.) {
+                    h.copy_from_slice(&gradient);
+                    if !solve_normal_step(&mut system, &mut rows, &mut cols, &mut h) {
                         break;
-                    }
-                    trial.copy_from_slice(&gradient);
-                    for (j, &pivot) in lu.p.iter().enumerate() {
-                        trial.swap(j, pivot);
-                    }
-                    let mut h = lu.u.back_subs(&lu.l.forward_subs(&trial));
-                    for (j, &pivot) in lu.q.iter().enumerate().rev() {
-                        h.swap(j, pivot);
                     }
                     for j in 0..p.len() {
                         trial[j] = p[j] + h[j];
@@ -378,7 +399,7 @@ where
                         .then(|| evaluate(trial.to_ad_vec()))
                         .flatten();
                     if let Some(value) = value {
-                        let candidate = residual(value);
+                        residual(value, &mut candidate);
                         let cost = squared_norm(&candidate);
                         let damped = |j: usize| lambda * jtj[(j, j)] * h[j];
                         let pred: f64 =
@@ -401,14 +422,12 @@ where
                         if predicted > 0. && rho > 0. && decrease > 0. {
                             std::mem::swap(&mut p, &mut trial);
                             chi2 = cost;
-                            r = candidate;
+                            std::mem::swap(&mut r, &mut candidate);
                             if i + 1 == self.max_iter || (cost == 0. && r.iter().all(|&v| v == 0.))
                             {
                                 break;
                             }
-                            let j = differentiate(&p);
-                            jtj = &j.t() * &j;
-                            gevm(1., &r, &j, 0., &mut gradient);
+                            linearize(&p, &r, &mut jtj, &mut gradient);
                             lambda *= (1. / 3f64).max(1. - (2. * rho - 1.).powi(3));
                             nu = 2.;
                             continue;
