@@ -161,7 +161,10 @@ fn string_keys_keep_nulls_separate_from_empty_and_representatives_in_order() -> 
     );
     assert_eq!(out["s_nunique"], Series::new(vec![1usize; 4]));
     assert_eq!(out["i_last"], Series::new(vec![4, 1, 3, 5]));
-    assert_eq!(df.distinct(&["s", "k"])?["i"], Series::new(vec![0, 1, 2, 5]));
+    assert_eq!(
+        df.distinct(&["s", "k"])?["i"],
+        Series::new(vec![0, 1, 2, 5])
+    );
     Ok(())
 }
 
