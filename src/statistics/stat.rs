@@ -389,10 +389,23 @@ impl Statistics for Vec<f32> {
 /// Scale before subtracting: even the difference of two finite values can
 /// overflow. Powers of two leave room for both sums and products.
 fn dev_params(x: &[f64]) -> (f64, f64) {
-    let peak = x.iter().fold(0f64, |acc, v| acc.max(v.abs()));
+    // Independent maxima shorten the dependency chain without reordering
+    // any sums or products.
+    let mut peaks = [0f64; 4];
+    let blocks = x.chunks_exact(4);
+    let tail = blocks.remainder();
+    for block in blocks {
+        for j in 0..4 {
+            peaks[j] = peaks[j].max(block[j].abs());
+        }
+    }
+    let peak = peaks.iter().chain(tail).fold(0f64, |m, v| m.max(v.abs()));
     // Allow headroom for n squared deviations and the mean correction,
     // without shrinking unrelated, small cross-products more than needed.
-    let factor = if peak > 0. && peak.is_finite() {
+    // Even at the largest possible slice length this range needs no scaling.
+    let factor = if (1e-130..=1e140).contains(&peak) {
+        1.
+    } else if peak > 0. && peak.is_finite() {
         let exponent = peak.log2().ceil() as i32;
         let upper = 508 - (x.len().next_power_of_two().trailing_zeros() as i32 + 1) / 2;
         2f64.powi(exponent.clamp(-440, upper) - exponent)
@@ -489,42 +502,96 @@ fn column_gram(m: &Matrix, correlation: bool) -> Matrix {
     }
     assert_ne!(n, 1);
 
-    // Column-major copy, centered and scaled in place.
+    // Read column-major inputs directly. For row-major inputs transpose
+    // once to keep each of the subsequent dot products contiguous.
     let mut dev = match m.shape {
-        Shape::Col => m.data.clone(),
+        Shape::Col => vec![0.; m.data.len()],
         Shape::Row => m.change_shape().into_vec(),
     };
     let nf = n as f64;
-    let mut sums = vec![0f64; c];
-    let mut inv = vec![1f64; c];
-    // `max(1)` only guards the empty (n = 0) case, which yields no chunks.
-    for (j, col) in dev.chunks_exact_mut(n.max(1)).enumerate() {
-        let (mean, f) = dev_params(col);
-        let mut s = 0f64;
-        for v in col.iter_mut() {
-            *v = *v * f - mean;
-            s += *v;
-        }
-        sums[j] = s;
-        inv[j] = 1f64 / f;
+    let mut params = vec![(0., 1.); c];
+    let prepare = |(j, (col, params)): (usize, (&mut [f64], &mut (f64, f64)))| {
+        let mut sum = 0.;
+        let factor = match m.shape {
+            Col => {
+                let src = &m.data[j * n..(j + 1) * n];
+                let (mean, f) = dev_params(src);
+                for (v, &x) in col.iter_mut().zip(src) {
+                    *v = x * f - mean;
+                    sum += *v;
+                }
+                f
+            }
+            Row => {
+                let (mean, f) = dev_params(col);
+                for v in col.iter_mut() {
+                    *v = *v * f - mean;
+                    sum += *v;
+                }
+                f
+            }
+        };
+        *params = (sum, 1. / factor);
+    };
+    #[cfg(feature = "parallel")]
+    let parallel = c >= 8
+        && n.saturating_mul(c).saturating_mul(c) >= 2_000_000
+        && crate::rayon::current_num_threads() > 1;
+    #[cfg(feature = "parallel")]
+    if parallel {
+        use crate::rayon::prelude::*;
+        dev.par_chunks_mut(n.max(1))
+            .zip(params.par_iter_mut())
+            .enumerate()
+            .for_each(prepare);
+    } else {
+        dev.chunks_mut(n.max(1))
+            .zip(&mut params)
+            .enumerate()
+            .for_each(prepare);
     }
+    #[cfg(not(feature = "parallel"))]
+    dev.chunks_mut(n.max(1))
+        .zip(&mut params)
+        .enumerate()
+        .for_each(prepare);
     let dot = |i: usize, j: usize| -> f64 {
         let (a, b) = (&dev[i * n..(i + 1) * n], &dev[j * n..(j + 1) * n]);
-        crate::structure::vector::dot_f64_unrolled(a, b) - (sums[i] / nf) * sums[j]
+        crate::structure::vector::dot_f64_unrolled(a, b) - (params[i].0 / nf) * params[j].0
     };
     let diag: Vec<f64> = (0..c).map(|i| nonneg(dot(i, i))).collect();
 
     let mut out = vec![0f64; c.checked_mul(c).expect("covariance size overflow")];
+    let entry = |i: usize, j: usize| {
+        let g = if i == j { diag[i] } else { dot(i, j) };
+        if correlation {
+            normalize_cor(g, diag[i], diag[j])
+        } else {
+            sample_cov(g, nf, params[i].1, params[j].1, || {
+                unscaled_cov(n, |r| (m[(r, i)], m[(r, j)]))
+            })
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if parallel {
+        use crate::rayon::prelude::*;
+        // Disjoint row slices keep dot-product order deterministic. Mirror
+        // after joining so no two workers can touch the same output row.
+        out.par_chunks_mut(c).enumerate().for_each(|(i, row)| {
+            for (j, v) in row.iter_mut().enumerate().skip(i) {
+                *v = entry(i, j);
+            }
+        });
+        for i in 0..c {
+            for j in 0..i {
+                out[i * c + j] = out[j * c + i];
+            }
+        }
+        return matrix(out, c, c, m.shape);
+    }
     for i in 0..c {
         for j in i..c {
-            let g = if i == j { diag[i] } else { dot(i, j) };
-            let v = if correlation {
-                normalize_cor(g, diag[i], diag[j])
-            } else {
-                sample_cov(g, nf, inv[i], inv[j], || {
-                    unscaled_cov(n, |r| (m[(r, i)], m[(r, j)]))
-                })
-            };
+            let v = entry(i, j);
             out[i * c + j] = v;
             out[j * c + i] = v;
         }

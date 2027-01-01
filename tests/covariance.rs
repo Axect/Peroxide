@@ -16,6 +16,41 @@ fn reference_cov(x: &[f64], y: &[f64]) -> f64 {
         / (n - 1.0)
 }
 
+#[cfg(feature = "parallel")]
+#[test]
+fn gram_is_deterministic_across_thread_counts_and_layouts() {
+    let (n, c) = (1024, 48);
+    let m = matrix(
+        (0..n * c)
+            .map(|i| {
+                let v = ((i * 73 % 1237) as f64) * 0.17;
+                match i % c {
+                    0 => v * 1e170,
+                    1 => v * 1e-170,
+                    _ => v + ((i % 7) as f64) * 1e-8,
+                }
+            })
+            .collect::<Vec<_>>(),
+        n,
+        c,
+        Row,
+    );
+    let run = |threads, a: &Matrix| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| (a.cov(), a.cor()))
+    };
+    let (cov, cor) = run(1, &m);
+    for a in [&m, &m.change_shape()] {
+        let (u, v) = run(3, a);
+        assert_eq!(u.as_slice(), cov.as_slice());
+        assert_eq!(v.as_slice(), cor.as_slice());
+        assert_eq!(u.layout(), a.layout());
+    }
+}
+
 #[test]
 fn large_offset_does_not_cancel() {
     let x = vec![1e10 + 1.0, 1e10 + 2.0, 1e10 + 3.0];
