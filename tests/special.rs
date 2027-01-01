@@ -8,6 +8,34 @@ fn lambert_w_test() {
 }
 
 #[test]
+fn lower_gamma_tail_for_large_shapes() {
+    // Regularized lower incomplete gamma, mpmath at 70 decimal digits.
+    for (a, x, expected) in [
+        (100., 10., 5.3985897281395815e-63),
+        (100.5, 35., 1.5466988642999386e-19),
+        (1000., 250., 7.699989995931592e-279),
+        (1000., 800., 5.501419776179228e-12),
+        (30000., 24000., 3.369228095221868e-304),
+    ] {
+        let p = inc_gamma(a, x);
+        assert!(
+            (p / expected - 1.).abs() < 3e-12,
+            "a={}, x={}, p={}",
+            a,
+            x,
+            p
+        );
+    }
+    let a = 131200f64;
+    let x = 0.9 * a;
+    let p = inc_gamma(a, x);
+    let q = inc_gamma(a, x.next_up());
+    assert!(p > 0. && q >= p && (q / p - 1.).abs() < 1e-8);
+    assert_eq!(inc_gamma(1000., 0.), 0.);
+    assert_eq!(inc_gamma(1000., 1.), 0.);
+}
+
+#[test]
 fn test_gamma_poles_and_undefined() {
     // Gamma(0) approaches infinity
     assert!(gamma(0.0).is_infinite());
