@@ -42,6 +42,47 @@ fn falsepos(max_iter: usize, tol: f64) -> FalsePositionMethod {
     FalsePositionMethod { max_iter, tol }
 }
 
+#[test]
+fn signed_zero_is_a_distinct_trial() -> Result<()> {
+    let p = Bracket {
+        a: -0.,
+        b: f64::from_bits(1),
+        f: |x: f64| {
+            if x.is_sign_negative() {
+                -1.
+            } else if x == 0. {
+                0.
+            } else {
+                3.
+            }
+        },
+    };
+    assert_eq!(bisect(1, 0.).find(&p)?[0].to_bits(), 0);
+    assert_eq!(falsepos(1, 0.).find(&p)?[0].to_bits(), 0);
+    Ok(())
+}
+
+#[test]
+fn stalled_brackets_stop_without_repeating_calls() {
+    let calls = std::cell::Cell::new(0);
+    let p = Bracket {
+        a: 1.,
+        b: 1f64.next_up(),
+        f: |x| {
+            calls.set(calls.get() + 1);
+            if x == 1. {
+                -1.
+            } else {
+                1.
+            }
+        },
+    };
+    assert!(bisect(1000, 0.).find(&p).is_err());
+    assert_eq!(calls.replace(0), 2);
+    assert!(falsepos(1000, 0.).find(&p).is_err());
+    assert_eq!(calls.get(), 2);
+}
+
 // Products fa * fc of tiny residuals underflow to zero and used to report NoRoot.
 #[test]
 fn bracketing_survives_underflowing_sign_products() -> Result<()> {
