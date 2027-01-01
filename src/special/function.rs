@@ -4,6 +4,7 @@ use std::f64::consts::PI;
 /// Gaussian function
 ///
 /// `N(x|μ,σ) = 1/√(2πσ^2) exp(-(x-μ)^2/(2σ^2))`
+#[inline]
 pub fn gaussian(x: f64, mu: f64, sigma: f64) -> f64 {
     gaussian_density(x, mu, sigma, gaussian_norm(sigma))
 }
@@ -24,8 +25,22 @@ pub(crate) fn standardize(x: f64, mu: f64, sigma: f64) -> f64 {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn gaussian_density(x: f64, mu: f64, sigma: f64, norm: f64) -> f64 {
+    let z = (x - mu) / sigma;
+    let exponent = -0.5 * z * z;
+    // A finite normalizer with exp(exponent) in the normal range needs no
+    // rescaling. A finite exponent also implies that x - mu did not overflow.
+    if exponent >= -708. && norm.is_finite() {
+        norm * exponent.exp()
+    } else {
+        gaussian_density_extreme(x, mu, sigma, norm)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn gaussian_density_extreme(x: f64, mu: f64, sigma: f64, norm: f64) -> f64 {
     let z = standardize(x, mu, sigma);
     let exponent = -0.5 * z * z;
     // The exponential can underflow before multiplication by a large
