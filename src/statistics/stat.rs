@@ -752,17 +752,30 @@ pub trait OrderedStat {
     fn quantiles(&self, q: Vec<f64>, qtype: QType) -> Self::Array;
 }
 
-/// R Quantile Type enums
+/// Sample quantile definitions of Hyndman and Fan (1996), numbered as in R's `stats::quantile`.
+///
+/// `Type1` to `Type3` pick an order statistic (`Type2` averages adjacent values at steps),
+/// and `Type4` to `Type9` linearly interpolate between adjacent order statistics.
+/// `Type7` is the default of R and NumPy.
 #[derive(Debug, Copy, Clone)]
 pub enum QType {
+    /// Inverse of the empirical CDF.
     Type1,
+    /// Like `Type1`, averaging adjacent values at steps.
     Type2,
+    /// Nearest rank, with ties going to the even rank.
     Type3,
+    /// Linear interpolation of the empirical CDF (`a = 0, b = 1`).
     Type4,
+    /// Piecewise linear midpoint plotting positions (`a = 1/2, b = 1/2`).
     Type5,
+    /// Weibull plotting positions (`a = 0, b = 0`).
     Type6,
+    /// The default of R and NumPy (`a = 1, b = 1`).
     Type7,
+    /// Approximately median-unbiased (`a = 1/3, b = 1/3`).
     Type8,
+    /// Approximately unbiased for normal distributions (`a = 3/8, b = 3/8`).
     Type9,
 }
 
@@ -823,7 +836,54 @@ fn quantile_mut(v: &mut [f64], q: f64, t: QType) -> f64 {
                 (prev + next) / 2f64
             }
         }
-        _ => unimplemented!(),
+        _ => {
+            assert!(
+                l > 0 && (0f64..=1f64).contains(&q),
+                "quantile needs data and a probability in [0, 1], got {} values and q = {}",
+                l,
+                q
+            );
+            // The j-th smallest value; positions outside 1..=l give the ends
+            let mut value = |j: f64| {
+                let j = j.max(1f64).min(l as f64) as usize;
+                *kth_by(v, j - 1, |x, y| x.partial_cmp(y).unwrap())
+            };
+            // R's tolerance for a position slightly below a whole number
+            let fuzz = match t {
+                Type7 => 0f64,
+                _ => 4f64 * f64::EPSILON,
+            };
+            let floor = |pos: f64| (pos * (1f64 + fuzz)).floor();
+            let (a, b) = match t {
+                Type4 => (0f64, 1f64),
+                Type5 => (0.5, 0.5),
+                Type6 => (0f64, 0f64),
+                Type7 => (1f64, 1f64),
+                Type8 => (1f64 / 3f64, 1f64 / 3f64),
+                Type9 => (0.375, 0.375),
+                _ => {
+                    // Type3
+                    let pos = l as f64 * q - 0.5;
+                    let j = floor(pos);
+                    let is_even_tie = pos == j && j % 2f64 == 0f64;
+                    return value(if is_even_tie { j } else { j + 1f64 });
+                }
+            };
+            let pos = a + q * (l as f64 + 1f64 - a - b);
+            let j = floor(pos);
+            let h = pos - j;
+            let lower = value(j);
+            if h <= 0f64 || h < fuzz {
+                return lower;
+            }
+            let upper = value(j + 1f64);
+            // Equal values can be infinite
+            if lower == upper {
+                lower
+            } else {
+                (1f64 - h) * lower + h * upper
+            }
+        }
     }
 }
 

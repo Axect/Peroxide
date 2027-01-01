@@ -110,3 +110,74 @@ fn quantile_close_to_one_test() {
     assert_eq!(x.quantile(q, Type1), 10f64);
     assert_eq!(x.quantile(q, Type2), 10f64);
 }
+
+#[test]
+fn quantile_types_3_to_9_table_test() {
+    let x = c!(3.0, -1.5, 8.0, 0.25, 12.0, 7.0, -4.0, 5.5, 2.0, 9.0);
+    let qs = [0.0, 0.05, 0.25, 0.5, 0.55, 0.9, 1.0];
+    let cases = [
+        (Type3, [-4.0, -4.0, -1.5, 3.0, 5.5, 9.0, 12.0]),
+        (Type4, [-4.0, -4.0, -0.625, 3.0, 4.25, 9.0, 12.0]),
+        (Type5, [-4.0, -4.0, 0.25, 4.25, 5.5, 10.5, 12.0]),
+        (Type6, [-4.0, -4.0, -0.1875, 4.25, 5.575, 11.7, 12.0]),
+        (Type7, [-4.0, -2.875, 0.6875, 4.25, 5.375, 9.3, 12.0]),
+        (
+            Type8,
+            [-4.0, -4.0, 0.25 * (5.0 / 12.0), 4.25, 5.525, 10.9, 12.0],
+        ),
+        (Type9, [-4.0, -4.0, 0.140625, 4.25, 5.51875, 10.8, 12.0]),
+    ];
+
+    for &(qtype, expected) in &cases {
+        let got_all = x.quantiles(qs.to_vec(), qtype);
+        for i in 0..qs.len() {
+            let got = x.quantile(qs[i], qtype);
+            assert!(
+                (got - expected[i]).abs() <= 1e-12,
+                "{:?}, q = {}: got {}, expected {}",
+                qtype,
+                qs[i],
+                got,
+                expected[i]
+            );
+            assert!(
+                (got_all[i] - expected[i]).abs() <= 1e-12,
+                "{:?} quantiles, q = {}: got {}, expected {}",
+                qtype,
+                qs[i],
+                got_all[i],
+                expected[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn quantile_single_element_test() {
+    let x = c!(42.5);
+    for &qtype in &[Type3, Type4, Type5, Type6, Type7, Type8, Type9] {
+        for &q in &[0.0, 0.3, 1.0] {
+            assert_eq!(x.quantile(q, qtype), 42.5, "{:?}, q = {}", qtype, q);
+        }
+    }
+}
+
+#[test]
+fn quantile_infinite_largest_test() {
+    let x = vec![1.0, 2.0, f64::INFINITY];
+    assert_eq!(x.quantile(0.5, Type7), 2.0);
+}
+
+#[test]
+fn quantile_type3_even_ties_test() {
+    let x: Vec<f64> = (1..=10).map(|i| i as f64).collect();
+    assert_eq!(x.quantile(0.25, Type3), 2.0);
+    assert_eq!(x.quantile(0.35, Type3), 4.0);
+}
+
+#[test]
+#[should_panic(expected = "probability in [0, 1]")]
+fn quantile_out_of_range_test() {
+    let x = c!(1.0, 2.0, 3.0);
+    let _ = x.quantile(1.5, Type7);
+}
