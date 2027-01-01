@@ -169,6 +169,17 @@ pub trait Statistics {
 }
 
 // Compensated summation reduces loss of small terms during cancellation.
+#[inline]
+fn add_compensated(s: &mut f64, e: &mut f64, v: f64) {
+    let t = *s + v;
+    *e += if s.abs() >= v.abs() {
+        (*s - t) + v
+    } else {
+        (v - t) + *s
+    };
+    *s = t;
+}
+
 // Retry with power-of-two scaling only if a partial sum overflowed.
 fn stable_mean(xs: impl ExactSizeIterator<Item = f64> + Clone) -> f64 {
     let len = xs.len();
@@ -178,14 +189,7 @@ fn stable_mean(xs: impl ExactSizeIterator<Item = f64> + Clone) -> f64 {
     let sum = |scale: f64| {
         let (mut s, mut e) = (0f64, 0f64);
         for x in xs.clone() {
-            let v = x * scale;
-            let t = s + v;
-            e += if s.abs() >= v.abs() {
-                (s - t) + v
-            } else {
-                (v - t) + s
-            };
-            s = t;
+            add_compensated(&mut s, &mut e, x * scale);
         }
         s + e
     };
@@ -653,12 +657,56 @@ fn column_stats(m: &Matrix, moment: Moment) -> Vec<f64> {
             Moment::Sd => spread(xs, true),
         }
     }
-    (0..m.col)
-        .map(|j| match m.shape {
-            Col => compute(m.data[j * m.row..(j + 1) * m.row].iter().copied(), moment),
-            Row => compute(m.data.iter().skip(j).step_by(m.col).copied(), moment),
-        })
-        .collect()
+    let column = |j| match m.shape {
+        Col => compute(m.data[j * m.row..(j + 1) * m.row].iter().copied(), moment),
+        Row => compute(m.data.iter().skip(j).step_by(m.col).copied(), moment),
+    };
+    if m.shape == Col || m.col < 4 || m.row < 32 {
+        return (0..m.col).map(column).collect();
+    }
+
+    // Visit adjacent columns together. Each column keeps exactly the
+    // scalar accumulation order, including the compensation term.
+    let mut means = vec![0f64; m.col];
+    let mut residuals = vec![0f64; m.col];
+    for row in m.data.chunks_exact(m.col) {
+        for ((sum, err), &x) in means.iter_mut().zip(&mut residuals).zip(row) {
+            add_compensated(sum, err, x);
+        }
+    }
+    let n = m.row as f64;
+    for (s, &e) in means.iter_mut().zip(&residuals) {
+        *s = (*s + e) / n;
+    }
+    if matches!(moment, Moment::Mean) {
+        for (j, m) in means.iter_mut().enumerate() {
+            if !m.is_finite() {
+                *m = column(j);
+            }
+        }
+        return means;
+    }
+    residuals.fill(0.);
+    let mut squares = vec![0.; m.col];
+    for row in m.data.chunks_exact(m.col) {
+        for (((s, q), &mean), &x) in residuals.iter_mut().zip(&mut squares).zip(&means).zip(row) {
+            let d = x - mean;
+            *s += d;
+            *q += d * d;
+        }
+    }
+    for (j, (q, &s)) in squares.iter_mut().zip(&residuals).enumerate() {
+        let v = (*q - (s / n) * s) / (n - 1.);
+        *q = if !v.is_normal() || v < 0. {
+            // Recover overflow and underflow using the shared scaled path.
+            column(j)
+        } else if matches!(moment, Moment::Sd) {
+            v.sqrt()
+        } else {
+            v
+        };
+    }
+    squares
 }
 
 //impl Statistics for DataFrame {
