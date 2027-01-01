@@ -195,8 +195,8 @@ impl Polynomial {
 
     /// Evaluate the polynomial at every element of `v`, reusing its buffer.
     ///
-    /// Several points are advanced through Horner's recurrence together;
-    /// each result is bitwise identical to [`Polynomial::eval`].
+    /// Several points advance together in the same Horner arithmetic
+    /// order as [`Polynomial::eval`].
     pub fn eval_vec(&self, mut v: Vec<f64>) -> Vec<f64> {
         const LANES: usize = 8;
         if v.is_empty() {
@@ -501,7 +501,10 @@ impl PowOps for Polynomial {
             }
             return result;
         }
-        let total = n as usize * (m - 1) + 1;
+        let total = (n as usize)
+            .checked_mul(m - 1)
+            .and_then(|d| d.checked_add(1))
+            .expect("polynomial degree overflow");
         let mut cur = Vec::with_capacity(total);
         cur.push(1f64);
         let mut next = Vec::with_capacity(total);
@@ -567,8 +570,19 @@ impl Calculus for Polynomial {
 
     fn integrate<T: Into<f64> + Copy>(&self, interval: (T, T)) -> f64 {
         let (a, b) = (interval.0.into(), interval.1.into());
-        let integral = self.integral();
-        integral.eval(b) - integral.eval(a)
+        // Evaluate both endpoints together without constructing the
+        // antiderivative. Its constant coefficient is zero.
+        let Some((&leading, rest)) = self.coef.split_first() else {
+            return 0.;
+        };
+        let mut left = leading / self.coef.len() as f64;
+        let mut right = left;
+        for (i, &c) in rest.iter().enumerate() {
+            let term = c / (rest.len() - i) as f64;
+            left = term + a * left;
+            right = term + b * right;
+        }
+        (0. + b * right) - (0. + a * left)
     }
 }
 

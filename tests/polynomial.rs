@@ -77,6 +77,21 @@ fn test_eval_vec_matches_eval_across_lane_boundaries() {
             assert_eq!(yi.to_bits(), p.eval(*xi).to_bits());
         }
     }
+    let special = vec![
+        0.,
+        -0.,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        1.,
+        2.,
+        3.,
+        -0.,
+    ];
+    for (&x, y) in special.iter().zip(p.eval_vec(special.clone())) {
+        let v = p.eval(x);
+        assert!(y.to_bits() == v.to_bits() || y.is_nan() && v.is_nan());
+    }
     let c = poly(vec![2.5]);
     assert_eq!(c.eval_vec(vec![1.0; 9]), vec![2.5; 9]);
     assert!(Polynomial::default().eval_vec(vec![]).is_empty());
@@ -104,12 +119,24 @@ fn test_translate_x_matches_repeated_horner_division() {
 
 #[test]
 fn test_powi_matches_repeated_product() {
-    for len in [1usize, 2, 5, 130] {
+    for len in [1usize, 2, 5, 127, 128, 130] {
         let p = poly((0..len).map(|i| 1.0 / (i as f64 + 1.5)).collect());
         let mut expected = poly(vec![1f64]);
         for n in 0..5 {
             assert_eq!(p.powi(n).coef, expected.coef);
             expected = expected * p.clone();
+        }
+    }
+}
+
+#[test]
+fn paired_horner_matches_integrated_polynomial() {
+    for n in 0..=17 {
+        let p = poly((0..n).map(|i| (i as f64 + 0.25).cos()).collect());
+        let integral = p.integral();
+        for (a, b) in [(-0.2, 0.7), (1., -2.), (0., -0.), (0.5, 0.5)] {
+            let expected = integral.eval(b) - integral.eval(a);
+            assert_eq!(p.integrate((a, b)).to_bits(), expected.to_bits());
         }
     }
 }
