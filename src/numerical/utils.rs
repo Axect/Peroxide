@@ -1,7 +1,7 @@
 use crate::structure::ad::*;
 use crate::structure::matrix::*;
 use crate::traits::matrix::MatrixTrait;
-use crate::util::non_macro::{cat, zeros};
+use crate::util::non_macro::zeros;
 
 /// Jacobian Matrix
 ///
@@ -157,34 +157,32 @@ pub fn hessian<F: Fn(&Vec<AD>) -> AD>(f: F, x: &[f64]) -> Matrix {
 /// # Caution
 ///
 /// You should apply boundary condition yourself
-pub fn tdma(a_input: Vec<f64>, b_input: Vec<f64>, c_input: Vec<f64>, y_input: Vec<f64>) -> Matrix {
-    let n = b_input.len();
-    assert_eq!(a_input.len(), n - 1);
-    assert_eq!(c_input.len(), n - 1);
-    assert_eq!(y_input.len(), n);
+pub fn tdma(lower: Vec<f64>, mut diagonal: Vec<f64>, upper: Vec<f64>, mut rhs: Vec<f64>) -> Matrix {
+    solve_tridiagonal(&lower, &mut diagonal, &upper, &mut rhs);
+    rhs.into()
+}
 
-    let a = cat(0f64, &a_input);
-    let mut b = b_input.clone();
-    let c = {
-        let mut c_temp = c_input.clone();
-        c_temp.push(0f64);
-        c_temp.clone()
-    };
-    let mut y = y_input.clone();
+/// Thomas elimination without pivoting. The diagonal is scratch and the
+/// right-hand side becomes the solution. Both off-diagonals may alias.
+pub(crate) fn solve_tridiagonal(
+    lower: &[f64],
+    diagonal: &mut [f64],
+    upper: &[f64],
+    rhs: &mut [f64],
+) {
+    let n = diagonal.len();
+    assert!(n > 0, "tdma requires a nonempty diagonal");
+    assert_eq!(lower.len(), n - 1);
+    assert_eq!(upper.len(), n - 1);
+    assert_eq!(rhs.len(), n);
 
-    // Forward substitution
-    let mut w = vec![0f64; n];
     for i in 1..n {
-        w[i] = a[i] / b[i - 1];
-        b[i] -= w[i] * c[i - 1];
-        y[i] -= w[i] * y[i - 1];
+        let w = lower[i - 1] / diagonal[i - 1];
+        diagonal[i] -= w * upper[i - 1];
+        rhs[i] -= w * rhs[i - 1];
     }
-
-    // Backward substitution
-    let mut x = vec![0f64; n];
-    x[n - 1] = y[n - 1] / b[n - 1];
+    rhs[n - 1] /= diagonal[n - 1];
     for i in (0..n - 1).rev() {
-        x[i] = (y[i] - c[i] * x[i + 1]) / b[i];
+        rhs[i] = (rhs[i] - upper[i] * rhs[i + 1]) / diagonal[i];
     }
-    x.into()
 }
