@@ -36,6 +36,8 @@ fn with_plan<R>(n: usize, run: impl FnOnce(&mut Workspace) -> R) -> R {
         let mut plans = cache.borrow_mut();
         if let Some(i) = plans.iter().position(|w| w.n == n) {
             plans.swap(0, i);
+            #[cfg(not(feature = "rustfft"))]
+            plans[0].plan.cache_swaps();
         } else {
             plans.truncate(1);
             plans.insert(0, Workspace::new(n));
@@ -78,6 +80,7 @@ struct Chirp {
 }
 
 #[cfg(not(feature = "rustfft"))]
+#[inline]
 fn phase(angle: f64) -> C {
     let (sin, cos) = angle.sin_cos();
     C::new(cos, sin)
@@ -94,15 +97,6 @@ impl Plan {
         let roots: Vec<_> = (0..size / 2)
             .map(|k| phase(-std::f64::consts::TAU * k as f64 / size as f64))
             .collect();
-        // Check the padded length independently so raising CACHE_LIMIT
-        // cannot truncate Bluestein permutation indices.
-        let swaps = (n <= CACHE_LIMIT && size <= u16::MAX as usize).then(|| {
-            let mut pairs = Vec::with_capacity(size / 2);
-            for (i, j) in bit_reversals(size) {
-                pairs.push((i as u16, j as u16));
-            }
-            pairs
-        });
         // Bluestein: exp(-2πijk/n) = c[j] c[k] conj(c[j-k]). Reduce
         // squares modulo 2n before converting to floating point.
         #[cfg(feature = "num-complex")]
@@ -119,7 +113,7 @@ impl Plan {
                 kernel[k] = factors[k].conj();
                 kernel[size - k] = kernel[k];
             }
-            radix2(&mut kernel, &roots, swaps.as_deref());
+            radix2(&mut kernel, &roots, None);
             Chirp {
                 factors,
                 kernel,
@@ -128,9 +122,20 @@ impl Plan {
         });
         Self {
             roots,
-            swaps,
+            swaps: None,
             #[cfg(feature = "num-complex")]
             chirp,
+        }
+    }
+
+    // Build the permutation only on a cache hit: cycling through more
+    // lengths than fit in the cache should not allocate unused tables.
+    fn cache_swaps(&mut self) {
+        let size = self.roots.len() * 2;
+        if self.swaps.is_none() && size <= u16::MAX as usize {
+            let mut pairs = Vec::with_capacity(size / 2);
+            for_each_swap(size, |i, j| pairs.push((i as u16, j as u16)));
+            self.swaps = Some(pairs);
         }
     }
 
@@ -161,11 +166,14 @@ impl Plan {
 }
 
 #[cfg(not(feature = "rustfft"))]
-fn bit_reversals(n: usize) -> impl Iterator<Item = (usize, usize)> {
-    (1..n).filter_map(move |i| {
+#[inline]
+fn for_each_swap(n: usize, mut swap: impl FnMut(usize, usize)) {
+    for i in 1..n {
         let j = i.reverse_bits() >> (usize::BITS - n.trailing_zeros());
-        (i < j).then_some((i, j))
-    })
+        if i < j {
+            swap(i, j);
+        }
+    }
 }
 
 #[cfg(not(feature = "rustfft"))]
@@ -177,9 +185,7 @@ fn radix2(data: &mut [C], roots: &[C], swaps: Option<&[(u16, u16)]>) {
             data.swap(i as usize, j as usize);
         }
     } else {
-        for (i, j) in bit_reversals(n) {
-            data.swap(i, j);
-        }
+        for_each_swap(n, |i, j| data.swap(i, j));
     }
     for pair in data.chunks_exact_mut(2) {
         let t = pair[1] * roots[0];

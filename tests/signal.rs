@@ -41,7 +41,11 @@ fn bluestein_across_cache_limit() {
     for n in [16383, 16385] {
         let mut input = vec![0.; n];
         input[n - 1] = 1.;
-        for (k, z) in fft(&input).iter().enumerate() {
+        let first = fft(&input);
+        // A cache hit can switch to a precomputed permutation. For a
+        // requested length above the cache limit the plan is rebuilt.
+        assert_eq!(fft(&input), first);
+        for (k, z) in first.iter().enumerate() {
             let angle = std::f64::consts::TAU * k as f64 / n as f64;
             assert!((z.re - angle.cos()).abs() < 1e-10);
             assert!((z.im - angle.sin()).abs() < 1e-10);
