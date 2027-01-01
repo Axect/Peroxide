@@ -271,13 +271,13 @@
 //! - Gary D. Knott, *Interpolating Splines*, Birkhäuser Boston, MA, (2000).
 /// - [Wikipedia - Irwin-Hall distribution](https://en.wikipedia.org/wiki/Irwin%E2%80%93Hall_distribution#Special_cases)
 use self::SplineError::{NotEnoughNodes, NotEqualNodes, NotEqualSlopes, RedundantNodeX};
+use crate::numerical::utils::solve_tridiagonal;
 #[allow(unused_imports)]
 use crate::structure::matrix::*;
 #[allow(unused_imports)]
 use crate::structure::polynomial::*;
 #[allow(unused_imports)]
 use crate::structure::vector::*;
-use crate::traits::matrix::LinearAlgebra;
 #[allow(unused_imports)]
 use crate::util::non_macro::*;
 use crate::util::useful::zip_range;
@@ -552,20 +552,12 @@ impl CubicSpline {
             }
         }
 
-        // Tri-diagonal matrix
-        let mut m = matrix(vec![0f64; (n - 1) * (n - 1)], n - 1, n - 1, Col);
-        for i in 0..n - 2 {
-            m[(i, i)] = v[i + 1];
-            m[(i + 1, i)] = h[i + 1];
-            m[(i, i + 1)] = h[i + 1];
-        }
-        m[(n - 2, n - 2)] = v[n - 1];
-
-        // Calculate z
-        let z_inner = m.inv() * Vec::from(&u[1..]);
-        let mut z = vec![0f64];
-        z.extend(&z_inner);
-        z.push(0f64);
+        // Symmetric, strictly diagonally dominant tridiagonal system for the interior
+        // second derivatives z_1..z_{n-1}; natural boundaries z_0 = z_n = 0.
+        let mut z = vec![0f64; n + 1];
+        z[1..n].copy_from_slice(&u[1..]);
+        let off = &h[1..n - 1];
+        solve_tridiagonal(off, &mut v[1..], off, &mut z[1..n]);
 
         // Declare empty spline
         let mut s: Vec<Polynomial> = Vec::new();
