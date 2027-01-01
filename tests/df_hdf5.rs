@@ -67,6 +67,28 @@ fn empty_frames_and_invalid_inputs() {
     });
 }
 
+#[cfg(feature = "nc")]
+#[test]
+fn concurrent_netcdf_and_hdf5_roundtrips() {
+    fixture("shared", |path| {
+        let nc = format!("{path}.nc");
+        let df = DataFrame::new(vec![Series::new(vec![0.5, 1.5, 2.5])]);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..4 {
+                    df.write_nc(&nc).unwrap();
+                    assert_eq!(DataFrame::read_nc(&nc).unwrap(), df);
+                }
+            });
+            for _ in 0..4 {
+                df.write_hdf5(path).unwrap();
+                assert_eq!(DataFrame::read_hdf5(path).unwrap(), df);
+            }
+        });
+        std::fs::remove_file(nc).unwrap();
+    });
+}
+
 #[test]
 fn matrix_layouts_and_zero_extent() {
     fixture("matrix", |path| {

@@ -2452,8 +2452,9 @@ mod netcdf;
 #[cfg(any(feature = "nc", feature = "nc-native"))]
 pub use self::netcdf::WithNetCDF;
 
-#[cfg(feature = "nc")]
-pub(crate) static NETCDF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Both backends may enter the same non-thread-safe system HDF5 library.
+#[cfg(any(feature = "nc", feature = "hdf5"))]
+static NETCDF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Flat Parquet I/O. `parquet-lite` supports uncompressed and Snappy files;
 /// `parquet` enables the remaining codecs. Ragged columns use trailing nulls.
@@ -2568,6 +2569,8 @@ fn gather<'a>(
 #[cfg(feature = "fits")]
 mod fits_io;
 mod group;
+#[cfg(feature = "hdf5")]
+mod hdf5_io;
 mod join;
 mod keys;
 mod reshape;

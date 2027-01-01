@@ -128,6 +128,7 @@ O3-mkl        = ["O3", "blas-src/intel-mkl-dynamic-parallel", "lapack-src/intel-
 O3-netlib     = ["O3", "blas-src/netlib",     "lapack-src/netlib"]
 plot = ["pyo3"]
 fits = []
+hdf5 = ["dep:cc", "dep:pkg-config"]
 nc-native = []
 nc = []
 netcdf = ["nc"]

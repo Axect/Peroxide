@@ -205,9 +205,27 @@ use ffi::{with_file, File};
 
 fn write_column(file: &File, i: usize, series: &Series) -> Result<()> {
     let key = format!("values_{i}");
+    // A caller can mark an existing value null. Do not copy its hidden
+    // payload into a dataset visible to readers that ignore the mask.
     macro_rules! store {
         ($tag:literal, $v:expr) => {{
-            file.write(&key, $v)?;
+            let values = $v;
+            if series.null_count() == 0 {
+                file.write(&key, values)?;
+            } else {
+                let data = values
+                    .iter()
+                    .enumerate()
+                    .map(|(r, &x)| {
+                        if series.is_null(r) {
+                            Default::default()
+                        } else {
+                            x
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                file.write(&key, &data)?;
+            }
             $tag
         }};
     }
@@ -230,9 +248,11 @@ fn write_column(file: &File, i: usize, series: &Series) -> Result<()> {
             let mut offsets = Vec::with_capacity(v.len() + 1);
             offsets.push(0u64);
             let mut bytes = Vec::new();
-            for s in v {
-                bytes.try_reserve(s.len())?;
-                bytes.extend_from_slice(s.as_bytes());
+            for (r, s) in v.iter().enumerate() {
+                if !series.is_null(r) {
+                    bytes.try_reserve(s.len())?;
+                    bytes.extend_from_slice(s.as_bytes());
+                }
                 offsets.push(bytes.len() as u64);
             }
             file.write(&format!("offsets_{i}"), &offsets)?;
@@ -391,6 +411,10 @@ impl Matrix {
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn write_hdf5(&self, path: &str) -> Result<()> {
+        ensure!(
+            self.row.checked_mul(self.col) == Some(self.data.len()),
+            "invalid matrix dimensions"
+        );
         with_file(path, true, |file| {
             let reordered;
             let data = match self.shape {
