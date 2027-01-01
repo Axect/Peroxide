@@ -37,7 +37,13 @@ fn gaussian_is_continuous_across_the_rescaled_tail() {
     for z in [37.62, 37.6297, 37.63, 37.65] {
         let expected = (log_norm - 0.5 * z * z).exp();
         let p = gaussian(z * sigma, 0., sigma);
-        assert!((p / expected - 1.).abs() < 1e-11, "z={} {} vs {}", z, p, expected);
+        assert!(
+            (p / expected - 1.).abs() < 1e-11,
+            "z={} {} vs {}",
+            z,
+            p,
+            expected
+        );
     }
 }
 
@@ -46,7 +52,7 @@ fn gaussian_keeps_nonpositive_sigma_behavior() {
     assert_eq!(gaussian(1., 0., -2.), -gaussian(1., 0., 2.));
     assert!(gaussian(0., 0., 0.).is_nan());
     assert!(gaussian(1., 0., 0.).is_nan());
-    assert_eq!(gaussian(40., 0., -1.), -gaussian(40., 0., 1.));
+    assert_eq!(gaussian(40., 0., -1.).to_bits(), (-0.0f64).to_bits());
 }
 
 #[cfg(feature = "rand")]
