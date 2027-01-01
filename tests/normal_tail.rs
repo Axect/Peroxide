@@ -48,6 +48,34 @@ fn gaussian_is_continuous_across_the_rescaled_tail() {
 }
 
 #[test]
+fn gaussian_keeps_density_at_unit_normalizer_boundary() {
+    let unit_scale = 0.3989422804014327f64;
+    let tail = (-0.5 * 37.65 * 37.65f64).exp();
+    for scale in [unit_scale.next_down(), unit_scale, unit_scale.next_up()] {
+        for sign in [1., -1.] {
+            let sigma = sign * scale;
+            let peak = sign * (unit_scale / scale);
+            assert_eq!(gaussian(0., 0., sigma), peak);
+
+            let x = 37.65 * scale;
+            let p = gaussian(x, 0., sigma);
+            assert!((p / (peak * tail) - 1.).abs() < 1e-12, "sigma={}", sigma);
+            assert_eq!(
+                gaussian(40. * scale, 0., sigma).to_bits(),
+                (sign * 0.).to_bits()
+            );
+
+            #[cfg(feature = "rand")]
+            {
+                let normal = Normal(0., sigma);
+                assert_eq!(normal.pdf(x), p);
+                assert_eq!(normal.pdf_vec(&[0., x]), [peak, p]);
+            }
+        }
+    }
+}
+
+#[test]
 fn gaussian_keeps_nonpositive_sigma_behavior() {
     assert_eq!(gaussian(1., 0., -2.), -gaussian(1., 0., 2.));
     for sigma in [0., -0.] {
@@ -56,6 +84,11 @@ fn gaussian_keeps_nonpositive_sigma_behavior() {
     }
     assert_eq!(gaussian(40., 0., -1.).to_bits(), (-0.0f64).to_bits());
     assert!(gaussian(40e-310, 0., -1e-310).is_nan());
+
+    // The existing negative-scale behavior retains the signed, finite density
+    // when the exponential is subnormal but has not rounded itself to zero.
+    let p = gaussian(37.65e-300, 0., -1e-300);
+    assert!((p / -6.1632559545533e-9 - 1.).abs() < 1e-12);
 }
 
 #[test]
@@ -68,7 +101,9 @@ fn gaussian_keeps_signed_zeros_and_nonfinite_results() {
         for (sigma, zero) in [(scale, 0.0f64), (-scale, -0.0)] {
             let inputs = [max, -max, 0., f64::NAN];
             let points = inputs.map(|x| gaussian(x, -max, sigma));
+            let peak = 0.3989422804014327f64 / sigma;
             assert_eq!(points[0].to_bits(), zero.to_bits());
+            assert_eq!(points[1].to_bits(), peak.to_bits());
             assert_eq!(points[2].to_bits(), zero.to_bits());
             assert!(points[3].is_nan());
 

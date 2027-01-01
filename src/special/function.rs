@@ -15,6 +15,7 @@ pub(crate) fn gaussian_norm(sigma: f64) -> f64 {
     (2. * PI).sqrt().recip() / sigma
 }
 
+#[cfg(feature = "rand")]
 #[inline]
 pub(crate) fn standardize(x: f64, mu: f64, sigma: f64) -> f64 {
     let diff = x - mu;
