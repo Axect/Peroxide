@@ -1,0 +1,202 @@
+use anyhow::Result;
+use peroxide::fuga::*;
+
+struct Bracket<F: Fn(f64) -> f64> {
+    f: F,
+    a: f64,
+    b: f64,
+}
+
+impl<F: Fn(f64) -> f64> RootFindingProblem<1, 1, (f64, f64)> for Bracket<F> {
+    fn function(&self, x: [f64; 1]) -> Result<[f64; 1]> {
+        Ok([(self.f)(x[0])])
+    }
+    fn initial_guess(&self) -> (f64, f64) {
+        (self.a, self.b)
+    }
+}
+
+struct Start<F: Fn(f64) -> f64, D: Fn(f64) -> f64> {
+    f: F,
+    df: D,
+    x0: f64,
+}
+
+impl<F: Fn(f64) -> f64, D: Fn(f64) -> f64> RootFindingProblem<1, 1, f64> for Start<F, D> {
+    fn function(&self, x: [f64; 1]) -> Result<[f64; 1]> {
+        Ok([(self.f)(x[0])])
+    }
+    fn initial_guess(&self) -> f64 {
+        self.x0
+    }
+    fn derivative(&self, x: [f64; 1]) -> Result<Jaco<1, 1>> {
+        Ok([[(self.df)(x[0])]])
+    }
+}
+
+fn bisect(max_iter: usize, tol: f64) -> BisectionMethod {
+    BisectionMethod { max_iter, tol }
+}
+
+fn falsepos(max_iter: usize, tol: f64) -> FalsePositionMethod {
+    FalsePositionMethod { max_iter, tol }
+}
+
+// Products fa * fc of tiny residuals underflow to zero and used to report NoRoot.
+#[test]
+fn bracketing_survives_underflowing_sign_products() -> Result<()> {
+    let p = Bracket {
+        f: |x: f64| 1e-200 * (x.exp() - 2.0),
+        a: 0.0,
+        b: 1.0,
+    };
+    let tol = 1e-214;
+    let x = bisect(200, tol).find(&p)?[0];
+    assert!((x - 2f64.ln()).abs() < 1e-12, "bisection: {}", x);
+    let x = falsepos(200, tol).find(&p)?[0];
+    assert!((x - 2f64.ln()).abs() < 1e-12, "false position: {}", x);
+    Ok(())
+}
+
+#[test]
+fn bracketing_rejects_same_sign_tiny_residuals() {
+    let p = Bracket {
+        f: |x: f64| 1e-200 * (x + 1.0),
+        a: 0.0,
+        b: 1.0,
+    };
+    for err in [
+        bisect(100, 1e-320).find(&p).unwrap_err(),
+        falsepos(100, 1e-320).find(&p).unwrap_err(),
+    ] {
+        assert!(matches!(
+            err.downcast_ref::<RootError<1>>(),
+            Some(RootError::NoRoot)
+        ));
+    }
+}
+
+// (a + b) / 2 overflowed to inf for huge finite endpoints.
+#[test]
+fn bisection_midpoint_does_not_overflow() -> Result<()> {
+    let root = 1.5e308;
+    let p = Bracket {
+        f: move |x: f64| x - root,
+        a: 1e308,
+        b: 1.7e308,
+    };
+    let x = bisect(200, 1e294).find(&p)?[0];
+    assert!(x.is_finite() && ((x - root) / root).abs() < 1e-13, "{}", x);
+    Ok(())
+}
+
+// a * fb - b * fa overflowed to inf - inf = NaN and used to report NoRoot.
+#[test]
+fn false_position_point_does_not_overflow() -> Result<()> {
+    let root = 1.5e308;
+    let p = Bracket {
+        f: move |x: f64| (x - root) * 0.5,
+        a: 1e308,
+        b: 1.7e308,
+    };
+    let x = falsepos(200, 1e294).find(&p)?[0];
+    assert!(x.is_finite() && ((x - root) / root).abs() < 1e-13, "{}", x);
+    Ok(())
+}
+
+// With tol = 0 an exact zero of f must be accepted, not reported as NoRoot/ZeroSecant/NotConverge.
+#[test]
+fn exact_root_accepted_with_zero_tolerance() -> Result<()> {
+    let f = |x: f64| x - 0.5;
+    let p = Bracket { f, a: 0.0, b: 1.0 };
+    assert_eq!(bisect(100, 0.0).find(&p)?, [0.5]);
+    assert_eq!(falsepos(100, 0.0).find(&p)?, [0.5]);
+    assert_eq!(
+        SecantMethod {
+            max_iter: 100,
+            tol: 0.0
+        }
+        .find(&p)?,
+        [0.5]
+    );
+    let q = Start {
+        f,
+        df: |_| 1.0,
+        x0: 2.0,
+    };
+    assert_eq!(
+        NewtonMethod {
+            max_iter: 100,
+            tol: 0.0
+        }
+        .find(&q)?,
+        [0.5]
+    );
+    let endpoint = Bracket { f, a: 0.5, b: 1.0 };
+    assert_eq!(bisect(100, 0.0).find(&endpoint)?, [0.5]);
+    Ok(())
+}
+
+// The iterate produced by the last allowed update was never tested.
+#[test]
+fn open_methods_test_final_iterate() -> Result<()> {
+    let f = |x: f64| x - 0.5;
+    let q = Start {
+        f,
+        df: |_| 1.0,
+        x0: 2.0,
+    };
+    assert_eq!(
+        NewtonMethod {
+            max_iter: 1,
+            tol: 1e-12
+        }
+        .find(&q)?,
+        [0.5]
+    );
+    let p = Bracket { f, a: 0.0, b: 1.0 };
+    assert_eq!(
+        SecantMethod {
+            max_iter: 1,
+            tol: 1e-12
+        }
+        .find(&p)?,
+        [0.5]
+    );
+    Ok(())
+}
+
+#[test]
+fn open_methods_still_report_not_converge() {
+    // x^2 + 1 has no real root; Newton oscillates
+    let q = Start {
+        f: |x: f64| x * x + 1.0,
+        df: |x: f64| 2.0 * x,
+        x0: 0.5,
+    };
+    let err = NewtonMethod {
+        max_iter: 20,
+        tol: 1e-12,
+    }
+    .find(&q)
+    .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<RootError<1>>(),
+        Some(RootError::NotConverge(_))
+    ));
+}
+
+#[test]
+fn bisection_not_converge_returns_bracket_midpoint() {
+    // |f| >= 1 away from the jump, so tol is never met; the bracket shrinks onto 1/3
+    let p = Bracket {
+        f: |x: f64| if x < 1.0 / 3.0 { -1.0 } else { 1.0 },
+        a: 0.0,
+        b: 1.0,
+    };
+    let err = bisect(100, 1e-3).find(&p).unwrap_err();
+    match err.downcast_ref::<RootError<1>>() {
+        Some(RootError::NotConverge([x])) => assert!((x - 1.0 / 3.0).abs() < 1e-15),
+        e => panic!("{:?}", e),
+    }
+}

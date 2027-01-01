@@ -519,6 +519,44 @@ macro_rules! single_derivative {
     }};
 }
 
+/// `|fx| < tol`, or an exact root (so `tol = 0` still accepts `f(x) = 0`)
+#[inline]
+fn is_scalar_root(fx: f64, tol: f64) -> bool {
+    fx.abs() < tol || fx == 0.0
+}
+
+/// Sign test equivalent to `x * y < 0.0` without underflow of the product
+#[inline]
+fn opposite_signs(x: f64, y: f64) -> bool {
+    (x < 0.0 && y > 0.0) || (x > 0.0 && y < 0.0)
+}
+
+/// Sign test equivalent to `x * y > 0.0` without underflow of the product
+#[inline]
+fn same_signs(x: f64, y: f64) -> bool {
+    (x > 0.0 && y > 0.0) || (x < 0.0 && y < 0.0)
+}
+
+/// Midpoint of `[a, b]` that does not overflow for huge finite endpoints
+#[inline]
+fn bisection_midpoint(a: f64, b: f64) -> f64 {
+    let s = a + b;
+    if s.is_finite() {
+        s / 2.0
+    } else {
+        a / 2.0 + b / 2.0
+    }
+}
+
+/// Regula falsi point `(a fb - b fa) / (fb - fa)` written as a convex
+/// combination of `a` and `b`, which avoids overflow of `a fb`, `b fa` and `fb - fa`
+#[inline]
+fn false_position_point(a: f64, b: f64, fa: f64, fb: f64) -> f64 {
+    // weight on `a`: fb / (fb - fa) = 1 / (1 - fa / fb), in [0, 1] for opposite signs
+    let t = 1.0 / (1.0 - fa / fb);
+    a * t + b * (1.0 - t)
+}
+
 // ┌─────────────────────────────────────────────────────────┐
 //  Bisection method
 // └─────────────────────────────────────────────────────────┘
@@ -559,31 +597,31 @@ impl RootFinder<1, 1, (f64, f64)> for BisectionMethod {
         let mut fa = single_function!(problem, a);
         let mut fb = single_function!(problem, b);
 
-        if fa.abs() < self.tol {
+        if is_scalar_root(fa, self.tol) {
             return Ok([a]);
-        } else if fb.abs() < self.tol {
+        } else if is_scalar_root(fb, self.tol) {
             return Ok([b]);
-        } else if fa * fb > 0.0 {
+        } else if same_signs(fa, fb) {
             bail!(RootError::<1>::NoRoot);
         }
 
         for _ in 0..self.max_iter {
-            let c = (a + b) / 2.0;
+            let c = bisection_midpoint(a, b);
             let fc = single_function!(problem, c);
 
-            if fc.abs() < self.tol {
+            if is_scalar_root(fc, self.tol) {
                 return Ok([c]);
-            } else if fa * fc < 0.0 {
+            } else if opposite_signs(fa, fc) {
                 b = c;
                 fb = fc;
-            } else if fb * fc < 0.0 {
+            } else if opposite_signs(fb, fc) {
                 a = c;
                 fa = fc;
             } else {
                 bail!(RootError::<1>::NoRoot);
             }
         }
-        let c = (a + b) / 2.0;
+        let c = bisection_midpoint(a, b);
         bail!(RootError::NotConverge([c]));
     }
 }
@@ -628,13 +666,17 @@ impl RootFinder<1, 1, f64> for NewtonMethod {
             let f = single_function!(problem, x);
             let df = single_derivative!(problem, x);
 
-            if f.abs() < self.tol {
+            if is_scalar_root(f, self.tol) {
                 return Ok([x]);
             } else if df == 0.0 {
                 bail!(RootError::ZeroDerivative([x]));
             } else {
                 x -= f / df;
             }
+        }
+        // Test the iterate produced by the last update
+        if is_scalar_root(single_function!(problem, x), self.tol) {
+            return Ok([x]);
         }
         bail!(RootError::NotConverge([x]));
     }
@@ -677,14 +719,14 @@ impl RootFinder<1, 1, (f64, f64)> for SecantMethod {
         let (mut x0, mut x1) = state;
         let mut f0 = single_function!(problem, x0);
 
-        if f0.abs() < self.tol {
+        if is_scalar_root(f0, self.tol) {
             return Ok([x0]);
         }
 
         for _ in 0..self.max_iter {
             let f1 = single_function!(problem, x1);
 
-            if f1.abs() < self.tol {
+            if is_scalar_root(f1, self.tol) {
                 return Ok([x1]);
             }
 
@@ -695,6 +737,10 @@ impl RootFinder<1, 1, (f64, f64)> for SecantMethod {
             let f0_old = f0;
             f0 = f1;
             (x0, x1) = (x1, x1 - f1 * (x1 - x0) / (f1 - f0_old))
+        }
+        // Test the iterate produced by the last update
+        if is_scalar_root(single_function!(problem, x1), self.tol) {
+            return Ok([x1]);
         }
         bail!(RootError::NotConverge([x1]));
     }
@@ -737,31 +783,31 @@ impl RootFinder<1, 1, (f64, f64)> for FalsePositionMethod {
         let mut fa = single_function!(problem, a);
         let mut fb = single_function!(problem, b);
 
-        if fa.abs() < self.tol {
+        if is_scalar_root(fa, self.tol) {
             return Ok([a]);
-        } else if fb.abs() < self.tol {
+        } else if is_scalar_root(fb, self.tol) {
             return Ok([b]);
-        } else if fa * fb > 0.0 {
+        } else if same_signs(fa, fb) {
             bail!(RootError::<1>::NoRoot);
         }
 
         for _ in 0..self.max_iter {
-            let c = (a * fb - b * fa) / (fb - fa);
+            let c = false_position_point(a, b, fa, fb);
             let fc = single_function!(problem, c);
 
-            if fc.abs() < self.tol {
+            if is_scalar_root(fc, self.tol) {
                 return Ok([c]);
-            } else if fa * fc < 0.0 {
+            } else if opposite_signs(fa, fc) {
                 b = c;
                 fb = fc;
-            } else if fb * fc < 0.0 {
+            } else if opposite_signs(fb, fc) {
                 a = c;
                 fa = fc;
             } else {
                 bail!(RootError::<1>::NoRoot);
             }
         }
-        let c = (a * fb - b * fa) / (fb - fa);
+        let c = false_position_point(a, b, fa, fb);
         bail!(RootError::NotConverge([c]));
     }
 }
