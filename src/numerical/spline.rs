@@ -625,8 +625,20 @@ impl CubicSpline {
         // second derivatives z_1..z_{n-1}; natural boundaries z_0 = z_n = 0.
         let mut z = vec![0f64; n + 1];
         z[1..n].copy_from_slice(&u[1..]);
+        // Forward elimination multipliers satisfy |w| < 1/2, so the eliminated RHS stays
+        // below 2 max|u|. Scale large right-hand sides by 2^-3 (exact) before Thomas
+        // elimination to avoid intermediate overflow when the solution is representable,
+        // and restore the original scale after back substitution.
+        let rhs_max = u[1..].iter().fold(0f64, |m, x| m.max(x.abs()));
+        let scaled = rhs_max > f64::MAX / 8f64;
+        if scaled {
+            z[1..n].iter_mut().for_each(|z| *z *= 0.125);
+        }
         let off = &h[1..n - 1];
         solve_tridiagonal(off, &mut v[1..], off, &mut z[1..n]);
+        if scaled {
+            z[1..n].iter_mut().for_each(|z| *z *= 8f64);
+        }
 
         // Declare empty spline
         let mut s: Vec<Polynomial> = Vec::new();

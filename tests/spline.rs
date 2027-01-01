@@ -415,3 +415,20 @@ fn bspline_short_control_point_still_panics() {
     let s = BSpline::open(1, vec![0.0, 1.0, 2.0, 3.0, 4.0], cps).unwrap();
     s.eval(1.5);
 }
+
+#[test]
+fn natural_cubic_spline_large_finite_data_does_not_overflow() {
+    // interior system [[4, 1], [1, 4]] z = [1.5e308, -1.5e308], z = [5e307, -5e307]
+    let x = [-1.5, -0.5, 0.5, 1.5];
+    let y = [0.0, 0.0, 2.5e307, 2.5e307];
+    let cs = cubic_spline(&x, &y).unwrap();
+    for (_, p) in cs.get_ranged_polynomials() {
+        assert!(p.coef.iter().all(|c| c.is_finite()), "{:?}", p.coef);
+    }
+    let d2 = cs.derivative().derivative();
+    assert!((d2.eval(-0.5) / 5e307 - 1.0).abs() < 1e-12);
+    assert!((d2.eval(0.5) / 5e307 + 1.0).abs() < 1e-12);
+    for (&xi, &yi) in x.iter().zip(&y) {
+        assert!((cs.eval(xi) - yi).abs() <= 1e-12 * 2.5e307);
+    }
+}
