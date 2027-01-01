@@ -2102,7 +2102,23 @@ where
     (data, rows, cols, shape)
 }
 
-fn hadamard_mixed(lhs: &Matrix, rhs: &Matrix) -> Vec<f64> {
+// Keep mixed-layout traversal out of the same-layout hot path.
+#[inline(never)]
+fn hadamard_mixed(lhs: &Matrix, rhs: &Matrix) -> Matrix {
+    let data = if lhs.row <= 1 || lhs.col <= 1 {
+        zip_new(&lhs.data, rhs, true, |x, y| x * y)
+    } else {
+        hadamard_mixed_data(lhs, rhs)
+    };
+    Matrix {
+        data,
+        row: lhs.row,
+        col: lhs.col,
+        shape: lhs.shape,
+    }
+}
+
+fn hadamard_mixed_data(lhs: &Matrix, rhs: &Matrix) -> Vec<f64> {
     let (outer, inner) = storage_dims(rhs);
     // Small operands or a short output stride favor reading RHS sequentially.
     if lhs.data.len() < 256 || outer < 4 {
@@ -2162,22 +2178,13 @@ impl MatrixProduct for Matrix {
     }
 
     fn hadamard(&self, other: &Self) -> Matrix {
-        if self.shape == other.shape {
-            return zip_ref(self, other, |x, y| x * y);
-        }
         assert_eq!(self.row, other.row);
         assert_eq!(self.col, other.col);
-        let data = if self.row <= 1 || self.col <= 1 {
-            zip_new(&self.data, other, true, |x, y| x * y)
-        } else {
-            hadamard_mixed(self, other)
-        };
-        Matrix {
-            data,
-            row: self.row,
-            col: self.col,
-            shape: self.shape,
+        if self.shape != other.shape {
+            return hadamard_mixed(self, other);
         }
+        let data = zip_new(&self.data, other, true, |x, y| x * y);
+        matrix(data, self.row, self.col, self.shape)
     }
 }
 
