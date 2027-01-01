@@ -50,3 +50,27 @@ fn normalize_divides_by_the_norm_at_extreme_scales() {
     assert_eq!(inf[1].to_bits(), (-0.0f64).to_bits());
     assert!(Vec::<f64>::new().normalize(Norm::L2).is_empty());
 }
+
+#[test]
+#[should_panic(expected = "cannot rank a vector containing NaN")]
+fn rank_rejects_a_single_nan() {
+    let _ = vec![f64::NAN].rank();
+}
+
+#[test]
+#[should_panic(expected = "cannot rank a vector containing NaN")]
+fn rank_rejects_a_nan_among_numbers() {
+    let _ = vec![0.0, f64::NAN, f64::INFINITY].rank();
+}
+
+#[test]
+fn empty_permutation_has_positive_sign() {
+    assert_eq!(Vec::<f64>::new().sign(), 1.0);
+}
+
+#[test]
+fn real_skip_rejects_oversize_offsets() {
+    for n in [2, usize::MAX] {
+        assert!(std::panic::catch_unwind(|| vec![1.0].skip(n)).is_err());
+    }
+}

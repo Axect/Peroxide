@@ -402,6 +402,7 @@ impl FPVector for Vec<f64> {
     /// ```
     fn skip(&self, n: usize) -> Vec<f64> {
         let l = self.len();
+        assert!(n <= l);
         let mut v = vec![0f64; l - n];
         for (i, j) in (n..l).enumerate() {
             v[i] = self[j];
@@ -614,7 +615,11 @@ impl ParallelMutFP for Vec<f64> {
 impl Algorithm for Vec<f64> {
     type Scalar = f64;
 
-    /// Assign rank
+    /// Assign zero-based descending ranks, with ties in input order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the vector contains a NaN.
     ///
     /// # Examples
     /// ```
@@ -628,6 +633,10 @@ impl Algorithm for Vec<f64> {
     /// }
     /// ```
     fn rank(&self) -> Vec<usize> {
+        assert!(
+            self.iter().all(|x| !x.is_nan()),
+            "cannot rank a vector containing NaN"
+        );
         let l = self.len();
         let idx = (1..(l + 1)).collect::<Vec<usize>>();
 
@@ -643,7 +652,9 @@ impl Algorithm for Vec<f64> {
             .collect::<Vec<usize>>()
     }
 
-    /// Sign of Permutation
+    /// Sign of the stable ascending permutation within each NaN-separated run.
+    ///
+    /// The empty vector has sign `+1`.
     ///
     /// # Examples
     /// ```
@@ -661,6 +672,9 @@ impl Algorithm for Vec<f64> {
     /// ```
     fn sign(&self) -> f64 {
         let l = self.len();
+        if l == 0 {
+            return 1f64;
+        }
         let mut v = self.clone();
         let mut sgn = 1f64;
 
