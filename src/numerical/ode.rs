@@ -444,6 +444,17 @@ struct RkBuffer {
 
 // Accumulate contiguous stages in tableau order for each component.
 fn weighted_sum(out: &mut [f64], stages: &[f64], weights: &[f64]) {
+    // Tiny systems fit in registers. Avoid repeated passes over short slices.
+    if out.len() <= 4 {
+        let n = out.len();
+        for (i, sum) in out.iter_mut().enumerate() {
+            *sum = 0.;
+            for j in 0..stages.len() / n {
+                *sum += weights[j] * stages[j * n + i];
+            }
+        }
+        return;
+    }
     out.fill(0.);
     for (j, stage) in stages.chunks_exact(out.len().max(1)).enumerate() {
         let w = weights[j];
@@ -499,12 +510,21 @@ impl RkBuffer {
                 } else {
                     B::A[stage]
                 };
-                weighted_sum(temp, previous, weights);
-                for (v, &yi) in temp.iter_mut().zip(y.iter()) {
-                    *v = yi + dt * *v;
-                }
                 let dest = &mut rest[..n];
-                dest.fill(0.);
+                if n == 1 {
+                    let mut sum = 0.;
+                    for (j, &k) in previous.iter().enumerate() {
+                        sum += weights[j] * k;
+                    }
+                    temp[0] = y[0] + dt * sum;
+                    dest[0] = 0.;
+                } else {
+                    weighted_sum(temp, previous, weights);
+                    for (v, &yi) in temp.iter_mut().zip(y.iter()) {
+                        *v = yi + dt * *v;
+                    }
+                    dest.fill(0.);
+                }
                 problem.rhs(t + dt * B::C[stage], temp, dest)?;
             }
             let mut next = dt;
