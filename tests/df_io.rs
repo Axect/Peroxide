@@ -29,19 +29,54 @@ fn csv_escapes_ragged_and_errors() {
         assert_eq!(actual.header(), df.header());
         assert_eq!(
             actual[0],
-            Series::new(vec!["a,\"b\"\nλ".to_owned(), "c".into()])
+            Series::from_options(vec![Some("a,\"b\"\nλ".to_owned()), None, Some("c".into())])
         );
         assert_eq!(
             actual[1],
-            Series::new(vec!["true".to_owned(), "false".into()])
+            Series::from_options(vec![Some("true".to_owned()), Some("false".into()), None])
         );
         fs::write(path, "a;b\n1;\"x;y\"\n").unwrap();
         assert_eq!(
             DataFrame::read_csv(path, ';').unwrap()[1],
             Series::new(vec!["x;y".to_owned()])
         );
-        fs::write(path, "a,b\n1\n").unwrap();
-        assert!(DataFrame::read_csv(path, ',').is_err());
+        fs::write(path, "a,b\n1\n,2\n3,\"\"\n").unwrap();
+        let mut df = DataFrame::read_csv(path, ',').unwrap();
+        df.as_types(vec![I32, I32]);
+        assert_eq!(df[0].to_options::<i32>(), [Some(1), None, Some(3)]);
+        assert_eq!(df[1].to_options::<i32>(), [None, Some(2), None]);
+        df[0].set_null(2);
+        df.write_csv(path).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "a,b\n1,\n,2\n,\n");
+        assert!(DataFrame::read_csv(path, 'λ').is_err());
+        for malformed in ["a,a\n1,2\n", "a,b\n1,2,3\n"] {
+            fs::write(path, malformed).unwrap();
+            assert!(DataFrame::read_csv(path, ',').is_err());
+        }
+    });
+}
+
+#[cfg(feature = "csv")]
+#[test]
+fn csv_single_nullable_column() {
+    with_file("nullable.csv", |path| {
+        let df = DataFrame::new(vec![Series::from_options(vec![
+            None,
+            Some("x".to_owned()),
+            None,
+        ])]);
+        df.write_csv(path).unwrap();
+        assert_eq!(DataFrame::read_csv(path, ',').unwrap(), df);
+    });
+}
+
+#[cfg(feature = "csv")]
+#[test]
+fn csv_empty_frame() {
+    with_file("empty.csv", |path| {
+        let df = DataFrame::new(vec![]);
+        df.write_csv(path).unwrap();
+        assert_eq!(DataFrame::read_csv(path, ',').unwrap(), df);
     });
 }
 
