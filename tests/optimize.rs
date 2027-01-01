@@ -49,6 +49,39 @@ fn rejected_undamped_step_can_recover() {
     assert_eq!(opt.get_error(), 0.);
 }
 
+#[test]
+fn gd_scales_before_contracting_the_residual() {
+    let a = 2f64.powi(511);
+    let mut opt = Optimizer::new(matrix(vec![0., 2f64.powi(513)], 1, 2, Row), move |_, p| {
+        Some(vec![p[0] * a])
+    });
+    let p = opt
+        .set_method(GradientDescent)
+        .set_init_param(vec![0.])
+        .set_lr(2f64.powi(-1022))
+        .set_max_iter(1)
+        .optimize();
+    assert_eq!(p, [4.]);
+    assert_eq!(opt.get_error(), 0.);
+}
+
+#[test]
+fn lm_permutations_preserve_parameter_order() {
+    let mut opt = Optimizer::new(
+        matrix(vec![0., 1., 2., 3., 20., -6., 1., 12.], 4, 2, Col),
+        |_, p| Some(vec![10. * p[1], 3. * p[2], p[0], p[1] - 5. * p[2]]),
+    );
+    let p = opt
+        .set_init_param(vec![0.; 3])
+        .set_lambda_init(0.)
+        .set_max_iter(1)
+        .optimize();
+    for (&actual, expected) in p.iter().zip([1., 2., -2.]) {
+        assert!((actual - expected).abs() < 1e-12);
+    }
+    assert!(opt.get_error() < 1e-12);
+}
+
 // y = p[0] * t^2 + p[1] * t + p[2]
 #[allow(clippy::ptr_arg)]
 fn quadratic(x: &Vec<f64>, p: Vec<AD>) -> Option<Vec<AD>> {
