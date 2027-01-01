@@ -1172,3 +1172,38 @@ fn test_taylor_series_sin_at_zero_jet5() {
     assert_close(y.taylor_coeff(4), 0.0);
     assert_close_eps(y.taylor_coeff(5), 1.0 / 120.0, 1e-15);
 }
+
+// --- division edge cases ---
+
+#[test]
+fn test_div_is_correctly_rounded() {
+    // x / y must not round through 1 / y.
+    let z = Jet::<1>::new(7.0, [5.0]) / 3.0;
+    assert_eq!(z.value(), 7.0 / 3.0);
+    assert_eq!(z.dx(), 5.0 / 3.0);
+    let w = Jet::<1>::new(7.0, [5.0]) / Jet::<1>::constant(3.0);
+    assert_eq!(w.value(), 7.0 / 3.0);
+    assert_eq!(w.dx(), 5.0 / 3.0);
+}
+
+#[test]
+fn test_div_by_subnormal_stays_finite() {
+    // 1 / 1e-310 overflows, but 1e-300 / 1e-310 = 1e10 is finite.
+    let a = Jet::<2>::new(1e-300, [1e-300, 0.0]);
+    let b = 1e-310;
+    let z = a / b;
+    assert_eq!(z.value(), 1e-300 / b);
+    assert_eq!(z.taylor_coeff(1), 1e-300 / b);
+    assert_eq!(z.taylor_coeff(2), 0.0);
+    let w = a / Jet::<2>::constant(b);
+    assert_eq!(w.value(), 1e-300 / b);
+    assert_eq!(w.taylor_coeff(1), 1e-300 / b);
+    assert_eq!(w.taylor_coeff(2), 0.0);
+}
+
+#[test]
+fn test_ln_at_subnormal_stays_finite() {
+    // d/dt ln(a(t)) = a'/a with a = 1e-310, a' = 1e-300.
+    let z = Jet::<1>::new(1e-310, [1e-300]).ln();
+    assert_eq!(z.dx(), 1e-300 / 1e-310);
+}

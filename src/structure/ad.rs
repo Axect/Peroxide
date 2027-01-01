@@ -609,16 +609,17 @@ impl<const N: usize> Div<Jet<N>> for Jet<N> {
     /// $z_0 = a_0 / b_0$,
     /// $z_n = \frac{1}{b_0}\left(a_n - \sum_{k=1}^{n} b_k \, z_{n-k}\right)$
     fn div(self, rhs: Jet<N>) -> Self::Output {
+        // Divide by b0 directly: multiplying by 1/b0 double-rounds and
+        // overflows for subnormal b0 even when the quotient is finite.
         let b0 = rhs.coeff(0);
-        let inv_b0 = 1.0 / b0;
         let mut z = Self::zero();
-        z.set_coeff(0, self.coeff(0) * inv_b0);
+        z.set_coeff(0, self.coeff(0) / b0);
         for n in 1..=N {
             let mut s = 0.0f64;
             for k in 1..=n {
                 s += rhs.coeff(k) * z.coeff(n - k);
             }
-            z.set_coeff(n, inv_b0 * (self.coeff(n) - s));
+            z.set_coeff(n, (self.coeff(n) - s) / b0);
         }
         z
     }
@@ -665,11 +666,10 @@ impl<const N: usize> Div<f64> for Jet<N> {
     type Output = Self;
 
     fn div(self, rhs: f64) -> Self::Output {
-        let inv = 1.0 / rhs;
         let mut z = self;
-        z.value *= inv;
+        z.value /= rhs;
         for d in z.deriv.iter_mut() {
-            *d *= inv;
+            *d /= rhs;
         }
         z
     }
@@ -743,7 +743,6 @@ impl<const N: usize> ExpLogOps for Jet<N> {
     /// $z_n = \frac{1}{a_0}\left(a_n - \frac{1}{n}\sum_{k=1}^{n-1} k\, z_k\, a_{n-k}\right)$
     fn ln(&self) -> Self {
         let a0 = self.coeff(0);
-        let inv_a0 = 1.0 / a0;
         let mut z = Self::zero();
         z.set_coeff(0, a0.ln());
         for n in 1..=N {
@@ -751,7 +750,7 @@ impl<const N: usize> ExpLogOps for Jet<N> {
             for k in 1..n {
                 s += (k as f64) * z.coeff(k) * self.coeff(n - k);
             }
-            z.set_coeff(n, inv_a0 * (self.coeff(n) - s / (n as f64)));
+            z.set_coeff(n, (self.coeff(n) - s / (n as f64)) / a0);
         }
         z
     }
