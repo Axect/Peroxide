@@ -75,7 +75,13 @@ fn test_lm_multi_target_large() {
     let x = matrix(xd, m, 2, Col);
     let y = matrix(yd, m, 2, Col);
     let expect = [[1.0, -0.5], [2.0, 0.25], [-3.0, 4.0]];
-    for (input, tgt) in [(x.clone(), y.clone()), (x.change_shape(), y.change_shape())] {
+    let layouts = [
+        (x.clone(), y.clone()),
+        (x.change_shape(), y.change_shape()),
+        (x.change_shape(), y.clone()),
+        (x.clone(), y.change_shape()),
+    ];
+    for (input, tgt) in layouts {
         let coef = lm(&input, &tgt);
         assert_eq!((coef.nrow(), coef.ncol()), (3, 2));
         for i in 0..3 {
@@ -100,38 +106,47 @@ fn test_lm_rank_deficient_min_norm() {
         assert!((coef[(i, 0)] - c).abs() < 1e-10, "{:?}", coef);
     }
 
-    // Constant column, aliased with the intercept: its slope is zero
+    // Constant column 3, aliased with the intercept: a + 3 d = 1 with minimum norm
     let mut cst = xs.to_vec();
     cst.extend([3.0; 6]);
     let coef = lm(&matrix(cst, 6, 2, Col), &y);
-    for (i, c) in [1.0, 2.0, 0.0].iter().enumerate() {
+    for (i, c) in [0.1, 2.0, 0.3].iter().enumerate() {
         assert!((coef[(i, 0)] - c).abs() < 1e-10, "{:?}", coef);
     }
 }
 
 #[test]
 fn test_lm_underdetermined_min_norm() {
-    // Two rows, three coefficients: the minimum-norm slopes lie along d = x_0 - x_1,
-    // beta = d (y_0 - y_1) / |d|^2, and the fit interpolates both rows
+    // Two rows, three coefficients: X^T (X X^T)^{-1} y
     let x = matrix(vec![1.0, 2.0, -1.0, 3.0], 2, 2, Row);
     let y = matrix(vec![2.0, -1.0, 0.5, 4.0], 2, 2, Col);
     let coef = lm(&x, &y);
     assert_eq!((coef.nrow(), coef.ncol()), (3, 2));
-    let d = [2.0, -1.0];
+    let d = [[1.0, 1.0, 2.0], [1.0, -1.0, 3.0]];
+    let mut a = [[0.0; 2]; 2];
+    for i in 0..2 {
+        for j in 0..2 {
+            a[i][j] = (0..3).map(|l| d[i][l] * d[j][l]).sum();
+        }
+    }
+    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    let inv = [[a[1][1] / det, -a[0][1] / det], [-a[1][0] / det, a[0][0] / det]];
     for c in 0..2 {
-        let scale = (y[(0, c)] - y[(1, c)]) / 5.0;
-        assert!((coef[(1, c)] - d[0] * scale).abs() < 1e-12, "{:?}", coef);
-        assert!((coef[(2, c)] - d[1] * scale).abs() < 1e-12, "{:?}", coef);
-        for i in 0..2 {
-            let fit = coef[(0, c)] + coef[(1, c)] * x[(i, 0)] + coef[(2, c)] * x[(i, 1)];
-            assert!((fit - y[(i, c)]).abs() < 1e-12, "{:?}", coef);
+        let yc = [y[(0, c)], y[(1, c)]];
+        let w = [
+            inv[0][0] * yc[0] + inv[0][1] * yc[1],
+            inv[1][0] * yc[0] + inv[1][1] * yc[1],
+        ];
+        for l in 0..3 {
+            let expect = d[0][l] * w[0] + d[1][l] * w[1];
+            assert!((coef[(l, c)] - expect).abs() < 1e-12, "{:?}", coef);
         }
     }
 
-    // One row: zero slopes, the intercept is the target
+    // One row: 7 [1, 4, 5] / 42
     let coef = lm(&matrix(vec![4.0, 5.0], 1, 2, Row), &matrix(vec![7.0], 1, 1, Col));
-    for (i, c) in [7.0, 0.0, 0.0].iter().enumerate() {
-        assert_eq!(coef[(i, 0)], *c);
+    for (i, c) in [1.0, 4.0, 5.0].iter().enumerate() {
+        assert!((coef[(i, 0)] - 7.0 * c / 42.0).abs() < 1e-14, "{:?}", coef);
     }
 }
 
@@ -145,6 +160,20 @@ fn test_lm_shifted_input() {
         assert!((coef[(1, 0)] - 0.5).abs() < 1e-12, "{:?}", coef);
         assert!((coef[(0, 0)] - 3.0).abs() < 1e-6, "{:?}", coef);
     }
+
+    // The mean 1e16 + 1 is not representable: y = x - 1e16
+    let x = matrix(vec![1e16, 1e16 + 2.0], 2, 1, Col);
+    let y = matrix(vec![0.0, 2.0], 2, 1, Col);
+    let coef = lm(&x, &y);
+    assert!((coef[(1, 0)] - 1.0).abs() < 1e-14, "{:?}", coef);
+    assert!((coef[(0, 0)] / 1e16 + 1.0).abs() < 1e-14, "{:?}", coef);
+
+    // Finite extreme values must not overflow in the shift or the mean
+    let x = matrix(vec![1.0, -1.0], 2, 1, Col);
+    let y = matrix(vec![1e308, -1e308], 2, 1, Col);
+    let coef = lm(&x, &y);
+    assert!(coef[(0, 0)].abs() < 1e293, "{:?}", coef);
+    assert!((coef[(1, 0)] / 1e308 - 1.0).abs() < 1e-14, "{:?}", coef);
 }
 
 #[test]

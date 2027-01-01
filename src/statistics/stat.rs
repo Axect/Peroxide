@@ -710,13 +710,14 @@ pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
 /// R like linear regression
 ///
 /// # Description
-/// Least-squares coefficients of `target` on an intercept followed by the columns of
-/// `input`, one column of coefficients per column of `target`. The slopes are
-/// `$X_c^+ Y_c$` for the column-centered input `$X_c$` and target `$Y_c$`, from the thin SVD
-/// of `$X_c$` with singular values at or below `$\max(m, n)\, \epsilon\, \sigma_{\max}$`
-/// treated as zero, and the intercept matches the column means. A rank deficient or
-/// underdetermined input gives the minimum-norm slopes, and an offset in the input does not
-/// cost accuracy.
+/// Least-squares coefficients `$X^+ Y$` of `target` on the design matrix `$X$`, a column of
+/// ones followed by the columns of `input`, one column of coefficients per column of
+/// `target`. A rank deficient or underdetermined design gives the minimum-norm solution.
+///
+/// The fit uses the thin SVD of the input shifted by its first row and then centered, with
+/// singular values at or below `$\max(m, n)\, \epsilon\, \sigma_{\max}$` treated as zero,
+/// so the rank is judged on the centered input. The shift and centering reduce the
+/// rounding error from a large common offset in the input.
 ///
 /// # Panics
 /// If `input` and `target` have different numbers of rows.
@@ -750,36 +751,91 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
     if m == 0 {
         return coef;
     }
-    let x_mean: Vec<f64> = (0..n).map(|j| input.col(j).mean()).collect();
-    let y_mean: Vec<f64> = (0..k).map(|c| target.col(c).mean()).collect();
+    // Each column is shifted by an origin and then centered: x = origin + mean + centered
+    let x_cols: Vec<(f64, f64, Vec<f64>)> = (0..n).map(|j| lm_center(input.col(j))).collect();
+    let y_cols: Vec<(f64, f64, Vec<f64>)> = (0..k).map(|c| lm_center(target.col(c))).collect();
+    let x_origin: Vec<f64> = x_cols.iter().map(|x| x.0).collect();
+    let x_mean: Vec<f64> = x_cols.iter().map(|x| x.1).collect();
+    // Kept right singular vectors of the centered input
+    let mut v_kept: Vec<Vec<f64>> = vec![];
     if n > 0 {
-        // Column-centered input
         let mut data = Vec::with_capacity(m * n);
-        for (j, mu) in x_mean.iter().enumerate() {
-            data.extend(input.col(j).iter().map(|x| x - mu));
+        for x in &x_cols {
+            data.extend_from_slice(&x.2);
         }
         let svd = matrix(data, m, n, Col).thin_svd();
         let s_max = svd.s.iter().fold(0f64, |a, &b| a.max(b));
         let tol = m.max(n) as f64 * f64::EPSILON * s_max;
-        for (c, mu) in y_mean.iter().enumerate() {
-            let y_c: Vec<f64> = target.col(c).iter().map(|y| y - mu).collect();
-            for (i, &s) in svd.s.iter().enumerate() {
-                // NaN singular values are kept so that they propagate
-                if s <= tol {
-                    continue;
-                }
-                let w = dot_f64_unrolled(&svd.u.col(i), &y_c) / s;
+        // NaN singular values are kept so that they propagate
+        let kept: Vec<usize> = (0..svd.s.len()).filter(|&i| !(svd.s[i] <= tol)).collect();
+        for (c, (_, _, y_c)) in y_cols.iter().enumerate() {
+            for &i in &kept {
+                let w = dot_f64_unrolled(&svd.u.col(i), &y_c) / svd.s[i];
                 let v_i = svd.vt.row(i);
                 for j in 0..n {
                     coef[(j + 1, c)] += w * v_i[j];
                 }
             }
         }
+        v_kept = kept.iter().map(|&i| svd.vt.row(i)).collect();
     }
+    // Intercept of the centered fit, a = mean(y) - mean(x)^T beta
     for c in 0..k {
-        coef[(0, c)] = y_mean[c] - (0..n).map(|j| x_mean[j] * coef[(j + 1, c)]).sum::<f64>();
+        let slope = |j: usize| coef[(j + 1, c)];
+        let (y_origin, y_mean, _) = &y_cols[c];
+        coef[(0, c)] = (y_origin - (0..n).map(|j| x_origin[j] * slope(j)).sum::<f64>())
+            + (y_mean - (0..n).map(|j| x_mean[j] * slope(j)).sum::<f64>());
+    }
+    if v_kept.len() < n {
+        // Rank deficient: the slopes above are minimal only among the slopes. The full
+        // minimum-norm solution adds t w to the slopes and sets the intercept to t, where
+        // w is mean(x) projected onto the null space of the centered input and
+        // t = a / (1 + |w|^2).
+        let mut w: Vec<f64> = (0..n).map(|j| x_origin[j] + x_mean[j]).collect();
+        for v in &v_kept {
+            let proj = dot_f64_unrolled(v, &w);
+            for (w_j, v_j) in w.iter_mut().zip(v) {
+                *w_j -= proj * v_j;
+            }
+        }
+        let w_norm2 = dot_f64_unrolled(&w, &w);
+        for c in 0..k {
+            let t = coef[(0, c)] / (1f64 + w_norm2);
+            coef[(0, c)] = t;
+            for j in 0..n {
+                coef[(j + 1, c)] += t * w[j];
+            }
+        }
     }
     coef
+}
+
+/// `(origin, mean, centered)` with `x = origin + mean + centered` for the entries of `x`.
+///
+/// The origin is the first entry, so that nearby large values subtract exactly, unless a
+/// finite difference from it overflows. The mean of the shifted values is a scaled sum
+/// with one correction pass, so it does not overflow for finite input.
+fn lm_center(mut x: Vec<f64>) -> (f64, f64, Vec<f64>) {
+    let mut origin = x[0];
+    if x.iter().any(|&v| v.is_finite() && !(v - origin).is_finite()) {
+        origin = 0f64;
+    }
+    for v in x.iter_mut() {
+        *v -= origin;
+    }
+    let m = x.len() as f64;
+    let mut mean = x.iter().sum::<f64>() / m;
+    if !mean.is_finite() {
+        mean = x.iter().map(|v| v / m).sum::<f64>();
+    }
+    let correction = x.iter().map(|v| (v - mean) / m).sum::<f64>();
+    if correction.is_finite() {
+        mean += correction;
+    }
+    for v in x.iter_mut() {
+        *v -= mean;
+    }
+    (origin, mean, x)
 }
 
 // =============================================================================
