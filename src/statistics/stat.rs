@@ -769,12 +769,25 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         // NaN singular values are kept so that they propagate
         let kept: Vec<usize> = (0..svd.s.len()).filter(|&i| !(svd.s[i] <= tol)).collect();
         for (c, (_, _, y_c)) in y_cols.iter().enumerate() {
+            // Scale a large target by a power of two so that the projection does not
+            // overflow before the division by the singular value
+            let y_max = y_c.iter().fold(0f64, |a, &b| a.max(b.abs()));
+            let e = if y_max > 1f64 && y_max.is_finite() {
+                y_max.log2().floor() as i32
+            } else {
+                0
+            };
+            let y_scaled: Vec<f64> = y_c.iter().map(|y| y * 2f64.powi(-e)).collect();
+            let mut slope = vec![0f64; n];
             for &i in &kept {
-                let w = dot_f64_unrolled(&svd.u.col(i), &y_c) / svd.s[i];
+                let w = dot_f64_unrolled(&svd.u.col(i), &y_scaled) / svd.s[i];
                 let v_i = svd.vt.row(i);
                 for j in 0..n {
-                    coef[(j + 1, c)] += w * v_i[j];
+                    slope[j] += w * v_i[j];
                 }
+            }
+            for j in 0..n {
+                coef[(j + 1, c)] = slope[j] * 2f64.powi(e);
             }
         }
         v_kept = kept.iter().map(|&i| svd.vt.row(i)).collect();
@@ -790,20 +803,29 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
         // Rank deficient: the slopes above are minimal only among the slopes. The full
         // minimum-norm solution adds t w to the slopes and sets the intercept to t, where
         // w is mean(x) projected onto the null space of the centered input and
-        // t = a / (1 + |w|^2).
-        let mut w: Vec<f64> = (0..n).map(|j| x_origin[j] + x_mean[j]).collect();
-        for v in &v_kept {
-            let proj = dot_f64_unrolled(v, &w);
-            for (w_j, v_j) in w.iter_mut().zip(v) {
-                *w_j -= proj * v_j;
+        // t = a / (1 + |w|^2). With w = h g for h = max(1, max |mean(x)|), this is
+        // t w = (a / h) / d g and t = (a / h) / d / h for d = 1 / h^2 + |g|^2, which
+        // does not overflow for large means.
+        let mut g: Vec<f64> = (0..n).map(|j| x_origin[j] + x_mean[j]).collect();
+        let h = g.iter().fold(1f64, |a, &b| a.max(b.abs()));
+        for g_j in g.iter_mut() {
+            *g_j /= h;
+        }
+        // Project twice, since a large mean leaves a small remainder after one pass
+        for _ in 0..2 {
+            for v in &v_kept {
+                let proj = dot_f64_unrolled(v, &g);
+                for (g_j, v_j) in g.iter_mut().zip(v) {
+                    *g_j -= proj * v_j;
+                }
             }
         }
-        let w_norm2 = dot_f64_unrolled(&w, &w);
+        let d = 1f64 / (h * h) + dot_f64_unrolled(&g, &g);
         for c in 0..k {
-            let t = coef[(0, c)] / (1f64 + w_norm2);
-            coef[(0, c)] = t;
+            let scaled = coef[(0, c)] / h / d;
+            coef[(0, c)] = scaled / h;
             for j in 0..n {
-                coef[(j + 1, c)] += t * w[j];
+                coef[(j + 1, c)] += scaled * g[j];
             }
         }
     }
@@ -813,8 +835,8 @@ pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
 /// `(origin, mean, centered)` with `x = origin + mean + centered` for the entries of `x`.
 ///
 /// The origin is the first entry, so that nearby large values subtract exactly, unless a
-/// finite difference from it overflows. The mean of the shifted values is a scaled sum
-/// with one correction pass, so it does not overflow for finite input.
+/// finite difference from it overflows. If the shifted sum overflows, the mean is retried by
+/// dividing each value by the count before the summation; one correction pass follows.
 fn lm_center(mut x: Vec<f64>) -> (f64, f64, Vec<f64>) {
     let mut origin = x[0];
     if x.iter().any(|&v| v.is_finite() && !(v - origin).is_finite()) {

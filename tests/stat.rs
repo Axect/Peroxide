@@ -148,6 +148,22 @@ fn test_lm_underdetermined_min_norm() {
     for (i, c) in [1.0, 4.0, 5.0].iter().enumerate() {
         assert!((coef[(i, 0)] - 7.0 * c / 42.0).abs() < 1e-14, "{:?}", coef);
     }
+
+    // One row with a large value: [1, 1e200] / (1 + 1e400) * 1e200 without overflow
+    let coef = lm(&matrix(vec![1e200], 1, 1, Col), &matrix(vec![1e200], 1, 1, Col));
+    assert!((coef[(1, 0)] - 1.0).abs() < 1e-15, "{:?}", coef);
+    assert!((coef[(0, 0)] / 1e-200 - 1.0).abs() < 1e-14, "{:?}", coef);
+
+    // Aliased constant column with a large offset: 1e8 x2 + a = 1 at minimum norm
+    let xs = [0.5, 1.0, 2.0, 3.5];
+    let mut cst = xs.to_vec();
+    cst.extend([1e8; 4]);
+    let y = matrix(xs.iter().map(|x| 1.0 + 2.0 * x).collect::<Vec<f64>>(), 4, 1, Col);
+    let coef = lm(&matrix(cst, 4, 2, Col), &y);
+    let denom = 1.0 + 1e16;
+    assert!((coef[(1, 0)] - 2.0).abs() < 1e-12, "{:?}", coef);
+    assert!((coef[(0, 0)] * denom - 1.0).abs() < 1e-10, "{:?}", coef);
+    assert!((coef[(2, 0)] * denom / 1e8 - 1.0).abs() < 1e-10, "{:?}", coef);
 }
 
 #[test]
@@ -171,6 +187,13 @@ fn test_lm_shifted_input() {
     // Finite extreme values must not overflow in the shift or the mean
     let x = matrix(vec![1.0, -1.0], 2, 1, Col);
     let y = matrix(vec![1e308, -1e308], 2, 1, Col);
+    let coef = lm(&x, &y);
+    assert!(coef[(0, 0)].abs() < 1e293, "{:?}", coef);
+    assert!((coef[(1, 0)] / 1e308 - 1.0).abs() < 1e-14, "{:?}", coef);
+
+    // Four rows: the projection u^T y = 2e308 must not overflow before the division
+    let x = matrix(vec![1.0, -1.0, 1.0, -1.0], 4, 1, Col);
+    let y = matrix(vec![1e308, -1e308, 1e308, -1e308], 4, 1, Col);
     let coef = lm(&x, &y);
     assert!(coef[(0, 0)].abs() < 1e293, "{:?}", coef);
     assert!((coef[(1, 0)] / 1e308 - 1.0).abs() < 1e-14, "{:?}", coef);
