@@ -1,4 +1,4 @@
-use crate::special::lanczos::{gamma_approx, ln_gamma_approx};
+use crate::special::lanczos::{gamma_approx, lanczos_sum, ln_gamma_approx};
 use std::f64::consts::PI;
 
 /// Gaussian function
@@ -187,7 +187,24 @@ pub fn beta(a: f64, b: f64) -> f64 {
     if y == 1. {
         return x.recip();
     }
+    if y < 8. {
+        return small_beta(x, y);
+    }
     log_beta(x, y).exp()
+}
+
+// B(x,y) for 0 < x <= y < 8 from the Lanczos form of the three Gamma values,
+// Gamma(z) = L(z) t^(z-1/2) e^(-t) with t = z + 8. The exponentials cancel to
+// e^-8 exactly, and the powers are regrouped into bases below one with
+// exponents below 8, so rounding each t costs only a few ulps.
+#[inline]
+fn small_beta(x: f64, y: f64) -> f64 {
+    const EXP_MINUS_8: f64 = 3.3546262790251185e-4;
+    let s = x + y;
+    let (tx, ty, ts) = (x + 8., y + 8., s + 8.);
+    // Dividing first keeps L(x) L(y) finite when both shapes are tiny.
+    let l = lanczos_sum(x) * (lanczos_sum(y) / lanczos_sum(s));
+    l * EXP_MINUS_8 * (x * (tx / ts).ln() + (y - 0.5) * (ty / ts).ln()).exp() / tx.sqrt()
 }
 
 // Remainder of Stirling's log-gamma formula, through x^-11 for x >= 8.
@@ -212,7 +229,12 @@ pub(crate) fn log_beta(a: f64, b: f64) -> f64 {
         return -x.ln();
     }
     if y < 8. {
-        return ln_gamma(x) + ln_gamma(y) - ln_gamma(x + y);
+        // Below 1e-300 the Beta value itself can overflow.
+        return if x > 1e-300 {
+            small_beta(x, y).ln()
+        } else {
+            ln_gamma(x) + ln_gamma(y) - ln_gamma(x + y)
+        };
     }
     // Cancel the large terms in log Gamma(y) - log Gamma(x+y)
     // analytically. Even x+y == y in floating point is harmless here.

@@ -264,6 +264,13 @@ fn horner<const K: usize>(c: &[f64; K], x: f64) -> f64 {
     s
 }
 
+/// Rational Lanczos sum `P(x) / Q(x)`, with `Gamma(x) = P/Q * t^(x - 1/2) e^(-t)`
+/// and `t = x + 8`, for `x > 0`.
+#[inline]
+pub(crate) fn lanczos_sum(x: f64) -> f64 {
+    horner(&LANCZOS_P, x) / horner(&LANCZOS_Q, x)
+}
+
 /// `(r, t, y)` with `Gamma(x) = r * t^y` for `0 < x <= 200`.
 ///
 /// `t = x + 8` is rounded; the first-order effect of that rounding on
