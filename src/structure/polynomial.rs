@@ -198,7 +198,15 @@ impl Polynomial {
     /// Several points advance together in the same Horner arithmetic
     /// order as [`Polynomial::eval`].
     pub fn eval_vec(&self, mut v: Vec<f64>) -> Vec<f64> {
-        const LANES: usize = 8;
+        fn evaluate_chunk<const N: usize>(xs: &mut [f64; N], lead: f64, rest: &[f64]) {
+            let mut s = [lead; N];
+            for &c in rest {
+                for (s, &x) in s.iter_mut().zip(xs.iter()) {
+                    *s = c + x * *s;
+                }
+            }
+            *xs = s;
+        }
         if v.is_empty() {
             return v;
         }
@@ -206,17 +214,15 @@ impl Polynomial {
             .coef
             .split_first()
             .expect("cannot evaluate a polynomial without coefficients");
-        let mut chunks = v.chunks_exact_mut(LANES);
-        for xs in &mut chunks {
-            let mut s = [lead; LANES];
-            for &c in rest {
-                for (s, &x) in s.iter_mut().zip(xs.iter()) {
-                    *s = c + x * *s;
-                }
-            }
-            xs.copy_from_slice(&s);
+        let (chunks, tail) = v.as_chunks_mut::<8>();
+        for xs in chunks {
+            evaluate_chunk(xs, lead, rest);
         }
-        for x in chunks.into_remainder() {
+        let (chunks, tail) = tail.as_chunks_mut::<4>();
+        for xs in chunks {
+            evaluate_chunk(xs, lead, rest);
+        }
+        for x in tail {
             *x = self.eval(*x);
         }
         v
@@ -410,36 +416,29 @@ impl Div<Polynomial> for Polynomial {
             return (poly(vec![0f64]), self);
         }
 
-        let mut temp = self.clone();
-        let mut quot_vec: Vec<f64> = Vec::new();
-        let denom = other.coef[0];
-
-        while temp.coef.len() >= l2 {
-            let l = temp.coef.len();
-            let target = temp.coef[0];
-            let nom = target / denom;
-            quot_vec.push(nom);
-            let mut temp_vec = vec![0f64; l - 1];
-
-            for i in 1..l {
-                if i < l2 {
-                    temp_vec[i - 1] = temp.coef[i] - nom * other.coef[i];
-                } else {
-                    temp_vec[i - 1] = temp.coef[i];
-                }
+        let mut work = self.coef;
+        let mut divisor = other.coef;
+        let denom = divisor[0];
+        let q_len = l1 - l2 + 1;
+        // Each eliminated leading slot becomes a quotient coefficient.
+        // Leave the untouched suffix in place until its turn.
+        for i in 0..q_len {
+            let q = work[i] / denom;
+            work[i] = q;
+            for (a, &b) in work[i + 1..i + l2].iter_mut().zip(&divisor[1..]) {
+                *a -= q * b;
             }
-
-            temp = poly(temp_vec);
         }
 
-        // The remainder of a division by a constant is the zero polynomial
-        let rem = if temp.coef.is_empty() {
-            poly(vec![0f64])
+        // Reuse the divisor buffer for the remainder, including constant zero.
+        if l2 == 1 {
+            divisor[0] = 0.0;
         } else {
-            temp
-        };
-
-        (poly(quot_vec), rem)
+            divisor.truncate(l2 - 1);
+            divisor.copy_from_slice(&work[q_len..]);
+        }
+        work.truncate(q_len);
+        (poly(work), poly(divisor))
     }
 }
 

@@ -67,9 +67,43 @@ fn test_division_by_higher_degree() {
 }
 
 #[test]
+fn division_preserves_rounding_and_remainder_width() {
+    // A fused subtraction would retain a nonzero residual here.
+    let x = 1.0 + f64::EPSILON;
+    let (q, r) = poly(vec![2.0 * x, x * x, -0.0]) / poly(vec![2.0, x, 0.0]);
+    assert_eq!(q.coef, vec![x]);
+    assert_eq!(r.coef.len(), 2);
+    assert_eq!(r.coef[0].to_bits(), 0);
+    assert_eq!(r.coef[1].to_bits(), (-0.0f64).to_bits());
+}
+
+#[test]
+fn division_keeps_zero_terms_and_ieee_signs() {
+    let (q, r) = poly(vec![-0.0, 0.0, -0.0, -0.0]) / poly(vec![2.0, 0.0]);
+    assert_eq!(q.coef.len(), 3);
+    assert_eq!(q.coef[0].to_bits(), (-0.0f64).to_bits());
+    assert_eq!(q.coef[1].to_bits(), 0);
+    assert_eq!(q.coef[2].to_bits(), (-0.0f64).to_bits());
+    assert_eq!(r.coef[0].to_bits(), 0);
+
+    let (q, r) = poly(vec![0.0, -0.0]) / poly(vec![-2.0]);
+    assert_eq!(q.coef[0].to_bits(), (-0.0f64).to_bits());
+    assert_eq!(q.coef[1].to_bits(), 0);
+    assert_eq!(r.coef[0].to_bits(), 0);
+}
+
+#[test]
+fn division_with_zero_leading_coefficient_uses_ieee_arithmetic() {
+    let (q, r) = poly(vec![1.0, 2.0, 3.0]) / poly(vec![-0.0, 0.0]);
+    assert_eq!(q.coef[0], f64::NEG_INFINITY);
+    assert!(q.coef[1].is_nan());
+    assert!(r.coef[0].is_nan());
+}
+
+#[test]
 fn test_eval_vec_matches_eval_across_lane_boundaries() {
     let p = poly(vec![0.3, -1.7, 2.9, 0.1, -4.2]);
-    for n in [0usize, 1, 7, 8, 9, 16, 17] {
+    for n in 0..=17 {
         let x: Vec<f64> = (0..n).map(|i| i as f64 * 0.37 - 1.3).collect();
         let y = p.eval_vec(x.clone());
         assert_eq!(y.len(), n);
