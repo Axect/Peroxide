@@ -31,7 +31,7 @@
 //!     * `pdf` : Calculate pdf value at specific point
 //!     * `cdf` : Calculate cdf value at specific point
 //!     * `pdf_vec`, `cdf_vec` : Calculate pdf or cdf at every point of a slice.
-//!       `OPDist` and `TPDist` compute the normalizing constants once per call.
+//!       For `OPDist` and `TPDist`, `pdf_vec` computes parameter-only normalization factors once per call.
 //!     ```no_run
 //!     use rand::Rng;
 //!     use rand_distr::uniform::SampleUniform;
@@ -710,7 +710,7 @@ pub trait RNG {
     /// `f64` -> `f64`
     fn cdf<S: PartialOrd + SampleUniform + Copy + Into<f64>>(&self, x: S) -> f64;
 
-    /// Probability Distribution Function at every point of `x`
+    /// Probability density or mass at every point of `x`
     ///
     /// Gives the same values as calling `pdf` on each point. `OPDist` and `TPDist`
     /// compute the parameter-only factors (normalizing constants) once per call
