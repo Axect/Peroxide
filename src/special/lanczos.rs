@@ -247,6 +247,8 @@ const FACTORIAL: [f64; 171] = [
 
 const LN_PI: f64 = 1.1447298858494002;
 const LN_SQRT_2PI: f64 = 0.9189385332046728;
+// std::f64::consts::EULER_GAMMA requires Rust 1.94; our minimum is 1.91.
+#[allow(clippy::approx_constant)]
 const EULER_GAMMA: f64 = 0.5772156649015329;
 
 /// Below this magnitude Gamma(x) = 1/x - euler + c x + O(x^2) with c = 0.989...,
