@@ -149,7 +149,9 @@ use std::fmt;
 use self::QType::*;
 //use crate::structure::dataframe::*;
 use crate::structure::matrix::*;
-use crate::traits::matrix::{LinearAlgebra, MatrixTrait};
+use crate::structure::vector::dot_f64_unrolled;
+use crate::traits::matrix::MatrixTrait;
+use crate::util::non_macro::zeros;
 use order_stat::kth_by;
 
 /// Statistics Trait
@@ -707,6 +709,18 @@ pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
 
 /// R like linear regression
 ///
+/// # Description
+/// Least-squares coefficients of `target` on an intercept followed by the columns of
+/// `input`, one column of coefficients per column of `target`. The slopes are
+/// `$X_c^+ Y_c$` for the column-centered input `$X_c$` and target `$Y_c$`, from the thin SVD
+/// of `$X_c$` with singular values at or below `$\max(m, n)\, \epsilon\, \sigma_{\max}$`
+/// treated as zero, and the intercept matches the column means. A rank deficient or
+/// underdetermined input gives the minimum-norm slopes, and an offset in the input does not
+/// cost accuracy.
+///
+/// # Panics
+/// If `input` and `target` have different numbers of rows.
+///
 /// # Examples
 /// ```
 /// #[macro_use]
@@ -727,13 +741,45 @@ pub fn cor(v1: &Vec<f64>, v2: &Vec<f64>) -> f64 {
 /// }
 /// ```
 pub fn lm(input: &Matrix, target: &Matrix) -> Matrix {
-    // Design matrix: a column of ones, then the columns of the input
-    let mut data = vec![1f64; input.row];
-    for i in 0..input.col {
-        data.extend(input.col(i));
+    assert_eq!(
+        input.row, target.row,
+        "lm: input and target must have the same number of rows"
+    );
+    let (m, n, k) = (input.row, input.col, target.col);
+    let mut coef = zeros(n + 1, k);
+    if m == 0 {
+        return coef;
     }
-    let x = matrix(data, input.row, input.col + 1, Col);
-    &x.pseudo_inv() * target
+    let x_mean: Vec<f64> = (0..n).map(|j| input.col(j).mean()).collect();
+    let y_mean: Vec<f64> = (0..k).map(|c| target.col(c).mean()).collect();
+    if n > 0 {
+        // Column-centered input
+        let mut data = Vec::with_capacity(m * n);
+        for (j, mu) in x_mean.iter().enumerate() {
+            data.extend(input.col(j).iter().map(|x| x - mu));
+        }
+        let svd = matrix(data, m, n, Col).thin_svd();
+        let s_max = svd.s.iter().fold(0f64, |a, &b| a.max(b));
+        let tol = m.max(n) as f64 * f64::EPSILON * s_max;
+        for (c, mu) in y_mean.iter().enumerate() {
+            let y_c: Vec<f64> = target.col(c).iter().map(|y| y - mu).collect();
+            for (i, &s) in svd.s.iter().enumerate() {
+                // NaN singular values are kept so that they propagate
+                if s <= tol {
+                    continue;
+                }
+                let w = dot_f64_unrolled(&svd.u.col(i), &y_c) / s;
+                let v_i = svd.vt.row(i);
+                for j in 0..n {
+                    coef[(j + 1, c)] += w * v_i[j];
+                }
+            }
+        }
+    }
+    for c in 0..k {
+        coef[(0, c)] = y_mean[c] - (0..n).map(|j| x_mean[j] * coef[(j + 1, c)]).sum::<f64>();
+    }
+    coef
 }
 
 // =============================================================================

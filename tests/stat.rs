@@ -59,3 +59,113 @@ fn test_lm_multiple_inputs() {
         assert!(nearly_eq(coef[(2, 0)], -3.0));
     }
 }
+
+
+#[test]
+fn test_lm_multi_target_large() {
+    // Both layouts, two targets:
+    // y1 = 1 + 2 x1 - 3 x2, y2 = -0.5 + 0.25 x1 + 4 x2
+    let m = 1500;
+    let x1: Vec<f64> = (0..m).map(|i| (i as f64 * 0.37).sin()).collect();
+    let x2: Vec<f64> = (0..m).map(|i| (i as f64 * 0.11).cos() + 0.5).collect();
+    let mut xd = x1.clone();
+    xd.extend(&x2);
+    let mut yd: Vec<f64> = (0..m).map(|i| 1.0 + 2.0 * x1[i] - 3.0 * x2[i]).collect();
+    yd.extend((0..m).map(|i| -0.5 + 0.25 * x1[i] + 4.0 * x2[i]));
+    let x = matrix(xd, m, 2, Col);
+    let y = matrix(yd, m, 2, Col);
+    let expect = [[1.0, -0.5], [2.0, 0.25], [-3.0, 4.0]];
+    for (input, tgt) in [(x.clone(), y.clone()), (x.change_shape(), y.change_shape())] {
+        let coef = lm(&input, &tgt);
+        assert_eq!((coef.nrow(), coef.ncol()), (3, 2));
+        for i in 0..3 {
+            for j in 0..2 {
+                assert!((coef[(i, j)] - expect[i][j]).abs() < 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_lm_rank_deficient_min_norm() {
+    // y = 1 + 2 x
+    let xs = [0.5, 1.0, 2.0, 3.5, 4.0, 7.0];
+    let y = matrix(xs.iter().map(|x| 1.0 + 2.0 * x).collect::<Vec<f64>>(), 6, 1, Col);
+
+    // Duplicated column: the slope is split evenly
+    let mut dup = xs.to_vec();
+    dup.extend(xs);
+    let coef = lm(&matrix(dup, 6, 2, Col), &y);
+    for (i, c) in [1.0, 1.0, 1.0].iter().enumerate() {
+        assert!((coef[(i, 0)] - c).abs() < 1e-10, "{:?}", coef);
+    }
+
+    // Constant column, aliased with the intercept: its slope is zero
+    let mut cst = xs.to_vec();
+    cst.extend([3.0; 6]);
+    let coef = lm(&matrix(cst, 6, 2, Col), &y);
+    for (i, c) in [1.0, 2.0, 0.0].iter().enumerate() {
+        assert!((coef[(i, 0)] - c).abs() < 1e-10, "{:?}", coef);
+    }
+}
+
+#[test]
+fn test_lm_underdetermined_min_norm() {
+    // Two rows, three coefficients: the minimum-norm slopes lie along d = x_0 - x_1,
+    // beta = d (y_0 - y_1) / |d|^2, and the fit interpolates both rows
+    let x = matrix(vec![1.0, 2.0, -1.0, 3.0], 2, 2, Row);
+    let y = matrix(vec![2.0, -1.0, 0.5, 4.0], 2, 2, Col);
+    let coef = lm(&x, &y);
+    assert_eq!((coef.nrow(), coef.ncol()), (3, 2));
+    let d = [2.0, -1.0];
+    for c in 0..2 {
+        let scale = (y[(0, c)] - y[(1, c)]) / 5.0;
+        assert!((coef[(1, c)] - d[0] * scale).abs() < 1e-12, "{:?}", coef);
+        assert!((coef[(2, c)] - d[1] * scale).abs() < 1e-12, "{:?}", coef);
+        for i in 0..2 {
+            let fit = coef[(0, c)] + coef[(1, c)] * x[(i, 0)] + coef[(2, c)] * x[(i, 1)];
+            assert!((fit - y[(i, c)]).abs() < 1e-12, "{:?}", coef);
+        }
+    }
+
+    // One row: zero slopes, the intercept is the target
+    let coef = lm(&matrix(vec![4.0, 5.0], 1, 2, Row), &matrix(vec![7.0], 1, 1, Col));
+    for (i, c) in [7.0, 0.0, 0.0].iter().enumerate() {
+        assert_eq!(coef[(i, 0)], *c);
+    }
+}
+
+#[test]
+fn test_lm_shifted_input() {
+    // y = 3 + 0.5 x with x far from the origin
+    for shift in [1e6, 1e8] {
+        let xs: Vec<f64> = (0..20).map(|i| shift + i as f64).collect();
+        let y = matrix(xs.iter().map(|x| 3.0 + 0.5 * x).collect::<Vec<f64>>(), 20, 1, Col);
+        let coef = lm(&matrix(xs, 20, 1, Col), &y);
+        assert!((coef[(1, 0)] - 0.5).abs() < 1e-12, "{:?}", coef);
+        assert!((coef[(0, 0)] - 3.0).abs() < 1e-6, "{:?}", coef);
+    }
+}
+
+#[test]
+fn test_lm_intercept_only_and_empty() {
+    // No input columns: the intercept is the mean of the target
+    let x = matrix(Vec::<f64>::new(), 4, 0, Col);
+    let y = matrix(vec![1.0, 2.0, 3.0, 6.0], 4, 1, Col);
+    assert!(nearly_eq(lm(&x, &y)[(0, 0)], 3.0));
+
+    // No rows: zero coefficients
+    let x = matrix(Vec::<f64>::new(), 0, 2, Col);
+    let y = matrix(Vec::<f64>::new(), 0, 1, Col);
+    let coef = lm(&x, &y);
+    assert_eq!((coef.nrow(), coef.ncol()), (3, 1));
+    assert!((0..3).all(|i| coef[(i, 0)] == 0.0));
+}
+
+#[test]
+#[should_panic]
+fn test_lm_row_mismatch() {
+    let x = matrix(vec![1.0, 2.0, 3.0], 3, 1, Col);
+    let y = matrix(vec![1.0, 2.0], 2, 1, Col);
+    lm(&x, &y);
+}
