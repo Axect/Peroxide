@@ -31,6 +31,23 @@ fn beta_avoids_cancelling_large_log_gamma_terms() {
 }
 
 #[test]
+fn short_integer_shapes_match_the_factorial_identity() {
+    // (k-1)! 19! / (k+19)! from exact integer factorials.
+    for (k, expected) in [
+        (1, 0.05),
+        (2, 0.002380952380952381),
+        (8, 5.6304404130491086e-8),
+        (16, 1.5394358071216984e-11),
+        (17, 6.841936920540883e-12),
+    ] {
+        let v = beta(k as f64, 20.);
+        assert!((v / expected - 1.).abs() < 1e-12);
+        assert_eq!(v, beta(20., k as f64));
+    }
+    assert_eq!(beta(2., 2f64.powi(515)), f64::from_bits(1 << 44));
+}
+
+#[test]
 #[should_panic(expected = "must be positive")]
 fn rejects_nonpositive_shapes() {
     beta(0., 2.);
