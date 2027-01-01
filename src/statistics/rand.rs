@@ -486,7 +486,10 @@ where
             } else {
                 let y = rng.random_range(0f64..=weight);
 
-                if y <= f(x) {
+                // Accept with probability f(x) / weight: `y < fx` rejects zero
+                // density on a draw of exactly 0, and fx >= weight always accepts.
+                let fx = f(x);
+                if fx >= weight || y < fx {
                     result[n - left_num] = x;
                     left_num -= 1;
                     if left_num == 0 {
@@ -558,7 +561,10 @@ where
             } else {
                 let y = rng.random_range(0f64..=weight);
 
-                if y <= f(x) {
+                // Accept with probability f(x) / weight: `y < fx` rejects zero
+                // density on a draw of exactly 0, and fx >= weight always accepts.
+                let fx = f(x);
+                if fx >= weight || y < fx {
                     result[n - left_num] = x;
                     left_num -= 1;
                     if left_num == 0 {
