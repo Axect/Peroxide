@@ -179,8 +179,6 @@ extern crate serde;
 #[cfg(feature = "rand")]
 extern crate rand;
 
-// extern crate json;
-
 extern crate puruspe;
 
 extern crate matrixmultiply;

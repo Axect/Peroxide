@@ -33,7 +33,7 @@ fn ragged_file_has_real_nulls() {
         assert!(batch.column(i).is_null(2));
     }
     df[4] = Series::new(vec!["字".to_owned()]);
-    assert_eq!(DataFrame::read_ipc(&path).unwrap(), df);
+    assert_eq!(DataFrame::read_ipc(&path).unwrap(), df.pad_nulls());
     df.ics[1] = df.ics[0].clone();
     assert!(df.write_ipc(&path).is_err());
     assert!(DataFrame::read_ipc(&path).is_ok());
@@ -93,16 +93,33 @@ fn empty_schema_and_invalid_inputs() {
 }
 
 #[test]
-fn stream_rejects_value_after_null_across_batches() {
+fn stream_preserves_value_after_null_across_batches() {
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
     let mut bytes = vec![];
     let mut stream = StreamWriter::try_new(&mut bytes, &schema).unwrap();
-    for v in [None, Some(1)] {
+    for v in [None, Some(1), None] {
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![v]))])
             .unwrap();
         stream.write(&batch).unwrap();
     }
     stream.finish().unwrap();
     drop(stream);
-    assert!(DataFrame::read_ipc_stream(bytes.as_slice()).is_err());
+    let frame = DataFrame::read_ipc_stream(bytes.as_slice()).unwrap();
+    assert_eq!(frame[0].to_options::<i32>(), [None, Some(1), None]);
+}
+
+#[test]
+fn ipc_keeps_nan_distinct_from_null() {
+    let frame = DataFrame::new(vec![
+        Series::from_options(vec![Some(f64::NAN), None, Some(2.), None]),
+        Series::from_options(vec![Some(false), None, Some(true), None]),
+    ]);
+    let mut out = vec![];
+    frame.write_ipc_stream(&mut out).unwrap();
+    let read = DataFrame::read_ipc_stream(out.as_slice()).unwrap();
+    assert_eq!(read.shape(), (4, 2));
+    let x = read[0].to_options::<f64>();
+    assert!(x[0].unwrap().is_nan());
+    assert_eq!(&x[1..], &[None, Some(2.), None]);
+    assert_eq!(read[1], frame[1]);
 }

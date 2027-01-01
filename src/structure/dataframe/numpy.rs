@@ -258,18 +258,56 @@ fn read_series(r: &mut impl Read) -> Result<Series> {
     end(r)?;
     Ok(s)
 }
-fn write_series(w: &mut impl Write, s: &Series) -> Result<()> {
+// Check representability before opening the destination. Return the fixed
+// byte width, including any padding required for a Unicode column.
+fn item_width(s: &Series) -> Result<usize> {
+    let (kind, n) = s.values.metadata();
+    ensure!(kind == s.dtype, "inconsistent Series dtype");
+    use DType::*;
+    let width = match kind {
+        I8 | U8 | Bool => 1,
+        I16 | U16 => 2,
+        I32 | U32 | F32 => 4,
+        I64 | U64 | F64 => 8,
+        ISIZE | USIZE => std::mem::size_of::<usize>(),
+        Char | Str => {
+            ensure!(n <= MAX_STRINGS, "too many NPY strings");
+            let mut width = 1usize;
+            match &s.values {
+                DTypeArray::Char(v) => ensure!(
+                    !v.iter()
+                        .enumerate()
+                        .any(|(i, &c)| c == '\0' && !s.is_null(i)),
+                    "invalid NPY char"
+                ),
+                DTypeArray::Str(v) => {
+                    for (i, x) in v.iter().enumerate() {
+                        if !s.is_null(i) {
+                            ensure!(!x.ends_with('\0'), "NPY cannot preserve trailing NUL");
+                            width = width.max(x.chars().count());
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            width.checked_mul(4).context("NPY width overflow")?
+        }
+    };
+    check_size(n, width)?;
+    Ok(width)
+}
+
+fn write_series(w: &mut impl Write, s: &Series, width: usize) -> Result<()> {
     use DTypeArray::*;
     macro_rules! write_values {
         ($v:ident, $ty:ident, $descr:expr) => {{
-            ensure!(s.dtype == DType::$ty, "inconsistent Series dtype");
-            ensure!(
-                std::mem::size_of_val($v.as_slice()) <= MAX_BYTES,
-                "oversized NPY payload"
-            );
             write_header(w, $descr, $v.len(), None, Shape::Row)?;
-            for x in $v {
-                x.write(w)?;
+            for (i, x) in $v.iter().enumerate() {
+                if s.is_null(i) {
+                    w.write_all(&[0; 8][..std::mem::size_of_val(x)])?;
+                } else {
+                    x.write(w)?;
+                }
             }
         }};
     }
@@ -288,28 +326,17 @@ fn write_series(w: &mut impl Write, s: &Series) -> Result<()> {
         USIZE(v) => write_values!(v, USIZE, &format!("<u{}", std::mem::size_of::<usize>())),
         ISIZE(v) => write_values!(v, ISIZE, &format!("<i{}", std::mem::size_of::<isize>())),
         Char(v) => {
-            ensure!(
-                s.dtype == DType::Char && v.len() <= MAX_STRINGS && !v.contains(&'\0'),
-                "invalid NPY char column"
-            );
             write_header(w, "<U1", v.len(), None, Shape::Row)?;
-            for &ch in v {
-                (ch as u32).write(w)?;
+            for (i, &ch) in v.iter().enumerate() {
+                // A masked char still needs a single character for restore().
+                (if s.is_null(i) { ' ' } else { ch } as u32).write(w)?;
             }
         }
         Str(v) => {
-            ensure!(
-                s.dtype == DType::Str && v.len() <= MAX_STRINGS,
-                "invalid NPY string column"
-            );
-            let mut width = 1;
-            for x in v {
-                ensure!(!x.ends_with('\0'), "NPY cannot preserve trailing NUL");
-                width = width.max(x.chars().count());
-            }
-            check_size(v.len(), width.checked_mul(4).context("NPY width overflow")?)?;
+            let width = width / 4;
             write_header(w, &format!("<U{width}"), v.len(), None, Shape::Row)?;
-            for x in v {
+            for (i, x) in v.iter().enumerate() {
+                let x = if s.is_null(i) { "" } else { x.as_str() };
                 for ch in x.chars().chain(std::iter::repeat('\0')).take(width) {
                     (ch as u32).write(w)?;
                 }
@@ -328,7 +355,8 @@ impl Series {
     }
 
     /// Write little-endian NPY v1. Char reads back as String, and pointer-sized
-    /// integers as fixed-width integers. Trailing NULs are rejected.
+    /// integers as fixed-width integers. Trailing NULs and nulls are rejected.
+    /// Use NPZ to preserve the validity bitmap.
     /// ```no_run
     /// use peroxide::fuga::*;
     /// Series::new(vec![1i16, -2]).write_npy("x.npy")?;
@@ -336,8 +364,13 @@ impl Series {
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn write_npy(&self, path: impl AsRef<Path>) -> Result<()> {
+        ensure!(
+            self.null_count() == 0,
+            "NPY cannot represent nulls; use NPZ"
+        );
+        let width = item_width(self)?;
         let mut w = BufWriter::new(File::create(path)?);
-        write_series(&mut w, self)?;
+        write_series(&mut w, self, width)?;
         Ok(w.flush()?)
     }
 }
@@ -358,6 +391,7 @@ macro_rules! matrix_io {
             }
             #[doc = concat!("Write little-endian NPY v1 in the matrix's storage order.\n```no_run\nuse peroxide::fuga::*;\n",$example,"\n# Ok::<(), anyhow::Error>(())\n```")]
             pub fn write_npy(&self, path: impl AsRef<Path>) -> Result<()> {
+                ensure!(self.row.checked_mul(self.col)==Some(self.data.len()),"invalid matrix dimensions");
                 check_size(self.data.len(),std::mem::size_of::<$t>())?;
                 let mut w = BufWriter::new(File::create(path)?);
                 write_header(&mut w,concat!("<",$code),self.row,Some(self.col),self.shape)?;
@@ -451,7 +485,8 @@ mod archive {
     impl DataFrame {
         /// Write deflated NPY columns with independent lengths. The non-array
         /// `__peroxide_frame_v1__` member stores ordered labels and Rust type
-        /// overrides (8 MiB maximum). In NumPy select array keys explicitly.
+        /// overrides and packed null masks (8 MiB maximum). NumPy sees the
+        /// physical arrays, not the masks. Select array keys explicitly.
         /// Empty, path-like, reserved and `.npy`-suffixed labels get indexed keys.
         /// Headers must be unique. At most 512 MiB of uncompressed arrays including headers.
         /// ```no_run
@@ -468,33 +503,53 @@ mod archive {
                 self.ics.len() == self.data.len() && self.data.len() < 65535,
                 "invalid NPZ column count"
             );
-            let mut labels = HashSet::new();
+            self.validate_metadata()?;
+            let mut widths = Vec::with_capacity(self.ncol());
+            let mut remaining = MAX_BYTES;
             let mut meta = Vec::new();
             for (name, s) in self.ics.iter().zip(&self.data) {
-                ensure!(labels.insert(name), "duplicate NPZ column");
+                let width = item_width(s)?;
+                // All supported rank-one descriptors and lengths use the
+                // same 128-byte, 64-byte-aligned v1 header.
+                remaining = remaining
+                    .checked_sub(128 + s.len() * width)
+                    .context("oversized NPZ")?;
+                widths.push(width);
                 ensure!(
                     name.len() <= MAX_META && meta.len() + 5 + name.len() <= MAX_META,
                     "oversized NPZ metadata"
                 );
-                meta.push(match s.dtype {
-                    DType::Char => 1,
-                    DType::USIZE => 2,
-                    DType::ISIZE => 3,
-                    _ => 0,
-                });
+                let masked = s.null_count() != 0;
+                meta.push(
+                    if masked { 0x80 } else { 0 }
+                        | match s.dtype {
+                            DType::Char => 1,
+                            DType::USIZE => 2,
+                            DType::ISIZE => 3,
+                            _ => 0,
+                        },
+                );
                 meta.extend_from_slice(&(name.len() as u32).to_le_bytes());
                 meta.extend_from_slice(name.as_bytes());
+                if masked {
+                    let bytes = s.len().div_ceil(8);
+                    ensure!(bytes + 4 <= MAX_META - meta.len(), "oversized NPZ validity");
+                    meta.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                    let start = meta.len();
+                    meta.resize(start + bytes, 0);
+                    for i in 0..s.len() {
+                        if s.is_null(i) {
+                            meta[start + i / 8] |= 1 << (i % 8);
+                        }
+                    }
+                }
             }
             let mut zip = ZipWriter::new(File::create(path)?);
             let options = FileOptions::default().compression_method(CompressionMethod::Deflated);
-            let mut total = 0;
             for (i, (name, s)) in self.ics.iter().zip(&self.data).enumerate() {
                 zip.start_file(key(name, i), options)?;
-                let mut w = BufWriter::new(Counted {
-                    inner: &mut zip,
-                    total: &mut total,
-                });
-                write_series(&mut w, s)?;
+                let mut w = BufWriter::new(&mut zip);
+                write_series(&mut w, s, widths[i])?;
                 w.flush()?;
             }
             zip.start_file(META, options)?;
@@ -547,10 +602,11 @@ mod archive {
                             .to_owned(),
                         0,
                         i,
+                        None,
                     ));
                 }
             }
-            if let Some(buf) = metadata {
+            if let Some(buf) = &metadata {
                 let mut r = buf.as_slice();
                 let mut seen = HashSet::new();
                 for (i, item) in order.iter_mut().enumerate() {
@@ -562,39 +618,39 @@ mod archive {
                     let pos = positions
                         .remove(&key(name, i))
                         .context("missing NPZ column")?;
-                    *item = (name.to_owned(), tag, pos);
+                    let mask = if tag & 0x80 != 0 {
+                        let rows = u32::from_le_bytes(bytes(&mut r)?) as usize;
+                        let n = rows.div_ceil(8);
+                        let bits = r.get(..n).context("truncated NPZ mask")?;
+                        r = &r[n..];
+                        Some((rows, bits))
+                    } else {
+                        None
+                    };
+                    *item = (name.to_owned(), tag & 0x7f, pos, mask);
                 }
                 end(&mut r)?;
             }
             let mut frame = DataFrame::new(vec![]);
-            for (name, tag, i) in order {
+            for (name, tag, i, mask) in order {
                 let member = zip.by_index(i)?;
                 let n = member.size();
                 let mut r = BufReader::new(member.take(n + 1));
                 let s = read_series(&mut r)?;
                 ensure!(r.get_ref().limit() == 1, "bad NPZ array size");
-                frame.data.push(restore(s, tag)?);
+                let mut s = restore(s, tag)?;
+                if let Some((rows, bits)) = mask {
+                    ensure!(s.len() == rows, "NPZ mask length mismatch");
+                    for i in 0..rows {
+                        if bits[i / 8] & (1 << (i % 8)) != 0 {
+                            s.set_null(i);
+                        }
+                    }
+                }
+                frame.data.push(s);
                 frame.ics.push(name);
             }
             Ok(frame)
-        }
-    }
-
-    struct Counted<'a, W> {
-        inner: W,
-        total: &'a mut usize,
-    }
-    impl<W: Write> Write for Counted<'_, W> {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if buf.len() > MAX_BYTES - *self.total {
-                return Err(std::io::Error::other("oversized NPZ"));
-            }
-            let n = self.inner.write(buf)?;
-            *self.total += n;
-            Ok(n)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.inner.flush()
         }
     }
 }

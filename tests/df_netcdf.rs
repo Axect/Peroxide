@@ -8,6 +8,18 @@ fn with_file(name: &str, run: impl FnOnce(&str)) {
     fs::remove_file(path).unwrap();
 }
 
+#[test]
+fn null_export_preserves_existing_file() {
+    with_file("nullable", |path| {
+        fs::write(path, b"keep").unwrap();
+        let df = DataFrame::new(vec![Series::from_options(vec![Some(1i32), None])]);
+        assert!(df.write_nc(path).is_err());
+        #[cfg(feature = "nc-native")]
+        assert!(df.write_nc_classic(path).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"keep");
+    });
+}
+
 // NetCDF-C ncgen output: t = UNLIMITED, byte b(t), short s(t), :title="abc".
 // Fill bytes between values are deliberately nonzero.
 fn records() -> Vec<u8> {

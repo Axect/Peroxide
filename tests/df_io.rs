@@ -120,7 +120,7 @@ fn parquet_multiple_batches_and_padding() {
         df.push("char", Series::new(vec!['λ']));
         df.write_parquet(path, SNAPPY).unwrap();
         df[4] = Series::new(vec!["λ".to_owned()]);
-        assert_eq!(DataFrame::read_parquet(path).unwrap(), df);
+        assert_eq!(DataFrame::read_parquet(path).unwrap(), df.pad_nulls());
     });
 }
 
@@ -161,8 +161,16 @@ fn parquet_external_nulls() {
             ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
-        // Never shift later strings or expose arbitrary physical null values.
-        assert!(DataFrame::read_parquet(path).is_err());
+        let actual = DataFrame::read_parquet(path).unwrap();
+        assert_eq!(
+            actual[0].to_options::<String>(),
+            [Some(String::new()), None, Some("λ".to_owned())]
+        );
+        assert_eq!(actual[1].to_options::<i32>(), [Some(1), None, Some(3)]);
+        assert_eq!(
+            actual[2].to_options::<bool>(),
+            [Some(true), None, Some(false)]
+        );
         fs::write(path, "invalid").unwrap();
         assert!(DataFrame::read_parquet(path).is_err());
     });

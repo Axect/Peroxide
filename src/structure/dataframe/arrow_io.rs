@@ -56,9 +56,8 @@ fn check_names<'a>(names: impl Iterator<Item = &'a String>) -> Result<()> {
 }
 
 pub(super) fn arrow_schema_for(df: &DataFrame) -> Result<(SchemaRef, usize)> {
-    ensure!(df.ics.len() == df.data.len(), "header length mismatch");
+    df.validate_metadata()?;
     ensure!(!df.data.is_empty(), "expected at least one Arrow column");
-    check_names(df.ics.iter())?;
     let mut fields = Vec::with_capacity(df.data.len());
     let mut rows = 0;
     for (name, column) in df.ics.iter().zip(&df.data) {
@@ -67,7 +66,7 @@ pub(super) fn arrow_schema_for(df: &DataFrame) -> Result<(SchemaRef, usize)> {
         fields.push(Field::new(name, ty, false));
     }
     for (field, column) in fields.iter_mut().zip(&df.data) {
-        field.set_nullable(column.len() < rows);
+        field.set_nullable(column.len() < rows || column.null_count() != 0);
     }
     Ok((Arc::new(Schema::new(fields)), rows))
 }
@@ -75,11 +74,11 @@ pub(super) fn arrow_schema_for(df: &DataFrame) -> Result<(SchemaRef, usize)> {
 pub(super) fn arrow_column(column: &Series, rows: usize) -> ArrayRef {
     macro_rules! primitive {
         ($v:expr, $ty:ty) => {{
-            let array = if $v.len() == rows {
+            let array = if $v.len() == rows && column.null_count() == 0 {
                 PrimitiveArray::<$ty>::new($v.clone().into(), None)
             } else {
                 (0..rows)
-                    .map(|i| $v.get(i).copied())
+                    .map(|i| $v.get(i).filter(|_| !column.is_null(i)).copied())
                     .collect::<PrimitiveArray<$ty>>()
             };
             Arc::new(array)
@@ -99,18 +98,22 @@ pub(super) fn arrow_column(column: &Series, rows: usize) -> ArrayRef {
         F64(v) => primitive!(v, Float64Type),
         Bool(v) => Arc::new(
             (0..rows)
-                .map(|i| v.get(i).copied())
+                .map(|i| v.get(i).filter(|_| !column.is_null(i)).copied())
                 .collect::<BooleanArray>(),
         ),
         Str(v) => Arc::new(
             (0..rows)
-                .map(|i| v.get(i).map(String::as_str))
+                .map(|i| v.get(i).filter(|_| !column.is_null(i)).map(String::as_str))
                 .collect::<StringArray>(),
         ),
         Char(v) => {
             let mut builder = StringBuilder::with_capacity(rows, v.len());
-            for c in v {
-                builder.append_value(c.encode_utf8(&mut [0; 4]));
+            for (i, c) in v.iter().enumerate() {
+                if column.is_null(i) {
+                    builder.append_null();
+                } else {
+                    builder.append_value(c.encode_utf8(&mut [0; 4]));
+                }
             }
             for _ in v.len()..rows {
                 builder.append_null();
@@ -139,24 +142,9 @@ fn empty_column(ty: &DataType) -> Result<Series> {
     })
 }
 
-// A ragged Series can represent only a contiguous prefix of valid rows. Check
-// across batch boundaries too, so no value can shift into a previous null slot.
-fn valid_prefix(column: &Series, array: &dyn Array, offset: usize) -> Result<usize> {
-    let n = array.len() - array.null_count();
-    if n > 0 {
-        ensure!(column.len() == offset, "value after null in earlier batch");
-        if array.null_count() != 0 {
-            ensure!(
-                (0..n).all(|i| array.is_valid(i)),
-                "interior null in Arrow column"
-            );
-        }
-    }
-    Ok(n)
-}
-
 fn append_column(column: &mut Series, array: &dyn Array, offset: usize) -> Result<()> {
-    let n = valid_prefix(column, array, offset)?;
+    let n = array.len();
+    let end = offset.checked_add(n).context("Arrow row count overflow")?;
     macro_rules! source {
         ($ty:ty) => {
             array
@@ -185,9 +173,19 @@ fn append_column(column: &mut Series, array: &dyn Array, offset: usize) -> Resul
         Bool(v) => v.extend(source!(BooleanArray).values().iter().take(n)),
         Str(v) => {
             let src = source!(StringArray);
-            v.extend((0..n).map(|i| src.value(i).to_owned()));
+            v.extend(src.iter().map(|s| s.unwrap_or_default().to_owned()));
         }
         _ => bail!("unsupported Series storage"),
+    }
+    if let Some(bits) = &mut column.validity {
+        bits.extend(end);
+    }
+    if array.null_count() != 0 {
+        for i in 0..n {
+            if array.is_null(i) {
+                column.set_null(offset + i);
+            }
+        }
     }
     Ok(())
 }
@@ -216,8 +214,8 @@ pub(super) fn read_batches(reader: impl RecordBatchReader) -> Result<DataFrame> 
             .context("Arrow row count overflow")?;
     }
     ensure!(
-        rows == 0 || data.iter().any(|c| c.len() == rows),
-        "cannot represent all-null final row"
+        rows == 0 || !data.is_empty(),
+        "cannot represent rows without columns"
     );
     let ics = fields.iter().map(|f| f.name().clone()).collect();
     Ok(DataFrame { data, ics })
@@ -264,8 +262,7 @@ mod ipc {
         }
 
         /// Read all batches of an uncompressed IPC file. See [`Self::write_ipc`]
-        /// for supported types and an example. Trailing nulls become shorter
-        /// columns; interior nulls and all-null final rows are rejected.
+        /// for supported types and an example. Nulls retain their row positions.
         pub fn read_ipc(path: impl AsRef<Path>) -> Result<Self> {
             read_batches(FileReader::try_new(File::open(path)?, None)?)
         }

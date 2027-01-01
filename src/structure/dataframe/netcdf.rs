@@ -1,4 +1,4 @@
-use super::{DType, DTypeArray, DataFrame, Series, TypedVector};
+use super::{DTypeArray, DataFrame, Series, TypedVector};
 use anyhow::{ensure, Result};
 use std::{collections::HashSet, error::Error, fs::File, io::Read};
 
@@ -13,7 +13,8 @@ type NcResult<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// One-dimensional variables in the root group, in file or requested order.
 /// Columns may have different lengths. Values are raw: attributes (including
-/// fill values, scale and offset) are not applied or preserved. Duplicate and
+/// fill values, scale and offset) are not applied or preserved. Writers reject
+/// null cells; fill or drop them explicitly before export. Duplicate and
 /// missing requested names are errors. Reads limit decoded data to 1 GiB.
 ///
 /// `nc-native` reads CDF-1/2 and writes CDF-1 by default. `nc` (alias
@@ -93,35 +94,13 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn validate(df: &DataFrame) -> Result<()> {
-    ensure!(
-        df.ics.len() == df.data.len(),
-        "NetCDF column/header mismatch"
-    );
-    let mut names = HashSet::new();
+    df.validate_metadata()?;
     for (name, s) in df.ics.iter().zip(&df.data) {
+        ensure!(valid_name(name), "invalid variable name: {name:?}");
         ensure!(
-            valid_name(name) && names.insert(name),
-            "invalid or duplicate variable: {name:?}"
+            s.null_count() == 0,
+            "NetCDF requires explicit null handling for {name}"
         );
-        use DTypeArray::*;
-        let dtype = match &s.values {
-            U8(_) => DType::U8,
-            U16(_) => DType::U16,
-            U32(_) => DType::U32,
-            U64(_) => DType::U64,
-            I8(_) => DType::I8,
-            I16(_) => DType::I16,
-            I32(_) => DType::I32,
-            I64(_) => DType::I64,
-            F32(_) => DType::F32,
-            F64(_) => DType::F64,
-            Bool(_) => DType::Bool,
-            Char(_) => DType::Char,
-            Str(_) => DType::Str,
-            USIZE(_) => DType::USIZE,
-            ISIZE(_) => DType::ISIZE,
-        };
-        ensure!(dtype == s.dtype, "dtype mismatch for {name}");
     }
     Ok(())
 }

@@ -164,6 +164,8 @@ pub use peroxide_num::{ExpLogOps, PowOps, TrigOps};
 
 pub use simpler::SimpleNorm;
 
+#[cfg(feature = "json")]
+pub use crate::structure::dataframe::JsonLayout;
 #[cfg(feature = "csv")]
 pub use crate::structure::dataframe::WithCSV;
 #[allow(unused_imports)]

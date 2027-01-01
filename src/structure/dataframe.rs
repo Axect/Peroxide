@@ -295,7 +295,7 @@
 //!
 //!     * `parquet` feature should be required
 //!     * `Char` is saved with `String` type. Thus, for reading `Char` type parquet file, the output type is `String`.
-//!     * **Caution** : For different length `Bool` type column, missing values are filled with `false`.
+//!     * Short columns are padded with nulls. Missing cells retain their row positions.
 //!     ```
 //!     #[macro_use]
 //!     extern crate peroxide;
@@ -322,7 +322,11 @@
 //!     }
 //!     ```
 
+#[cfg(feature = "json")]
+mod json_io;
 use crate::traits::math::Vector;
+#[cfg(feature = "json")]
+pub use json_io::JsonLayout;
 #[cfg(feature = "npy")]
 mod numpy;
 use crate::util::{print::LowerExpWithPlus, useful::tab};
@@ -331,7 +335,7 @@ mod arrow_io;
 #[cfg(feature = "parquet-lite")]
 use arrow_io::{arrow_column, arrow_schema_for, read_batches};
 use std::cmp::{max, min};
-#[cfg(any(feature = "csv", feature = "nc", feature = "parquet-lite"))]
+#[cfg(any(feature = "csv", feature = "parquet-lite"))]
 use std::error::Error;
 use std::fmt;
 use std::ops::{Index, IndexMut};
@@ -341,8 +345,6 @@ use DType::{Bool, Char, Str, F32, F64, I16, I32, I64, I8, ISIZE, U16, U32, U64, 
 
 #[cfg(feature = "csv")]
 use csv::{ReaderBuilder, WriterBuilder};
-#[cfg(feature = "nc")]
-use netcdf::{types::VariableType, variable::Variable, Numeric};
 #[cfg(feature = "parquet-lite")]
 use parquet::{
     arrow::arrow_reader::ParquetRecordBatchReaderBuilder,
@@ -1086,84 +1088,6 @@ type Slice<'a, T> = &'a [T];
 
 fn to_string<T: fmt::Display>(x: T) -> String {
     x.to_string()
-}
-
-#[cfg(feature = "parquet")]
-fn dtype_to_arrow(dt: DType) -> DataType {
-    match dt {
-        USIZE => panic!("Can't convert to U64 vector"),
-        U8 => DataType::UInt8,
-        U16 => DataType::UInt16,
-        U32 => DataType::UInt32,
-        U64 => DataType::UInt64,
-        ISIZE => panic!("Can't convert to I64 vector"),
-        I8 => DataType::Int8,
-        I16 => DataType::Int16,
-        I32 => DataType::Int32,
-        I64 => DataType::Int64,
-        F32 => DataType::Float32,
-        F64 => DataType::Float64,
-        Bool => DataType::Boolean,
-        Str => DataType::Utf8,
-        Char => DataType::Utf8,
-    }
-}
-
-#[cfg(feature = "parquet")]
-fn arrow_column(series: &Series, rows: usize) -> ArrayRef {
-    macro_rules! primitive {
-        ($ty:ty) => {{
-            let values: &[_] = series.as_slice();
-            let mut data = Vec::with_capacity(rows);
-            data.extend_from_slice(values);
-            data.resize(rows, Default::default());
-            Arc::new(PrimitiveArray::<$ty>::new(data.into(), None))
-        }};
-    }
-
-    // The file schema is required, so padded slots are written as the
-    // underlying default values, not as nullable Parquet fields.
-    match series.dtype {
-        U8 => primitive!(UInt8Type),
-        U16 => primitive!(UInt16Type),
-        U32 => primitive!(UInt32Type),
-        U64 => primitive!(UInt64Type),
-        I8 => primitive!(Int8Type),
-        I16 => primitive!(Int16Type),
-        I32 => primitive!(Int32Type),
-        I64 => primitive!(Int64Type),
-        USIZE | ISIZE => unreachable!(),
-        F32 => primitive!(Float32Type),
-        F64 => primitive!(Float64Type),
-        Bool => {
-            let values: &[bool] = series.as_slice();
-            Arc::new(
-                (0..rows)
-                    .map(|i| values.get(i).copied())
-                    .collect::<BooleanArray>(),
-            )
-        }
-        Str | Char => {
-            let mut builder = StringBuilder::with_capacity(rows, rows);
-            match &series.values {
-                DTypeArray::Str(v) => {
-                    for s in v {
-                        builder.append_value(s);
-                    }
-                }
-                DTypeArray::Char(v) => {
-                    for c in v {
-                        builder.append_value(c.encode_utf8(&mut [0; 4]));
-                    }
-                }
-                _ => unreachable!(),
-            }
-            for _ in builder.len()..rows {
-                builder.append_value("");
-            }
-            Arc::new(builder.finish())
-        }
-    }
 }
 
 // Dispatch on the actual variant, not the publicly mutable dtype tag.
@@ -2533,7 +2457,7 @@ pub(crate) static NETCDF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Flat Parquet I/O. `parquet-lite` supports uncompressed and Snappy files;
 /// `parquet` enables the remaining codecs. Ragged columns use trailing nulls.
-/// Interior nulls and all-null final rows cannot be represented and return errors.
+/// Validity is preserved across batch boundaries.
 #[cfg(feature = "parquet-lite")]
 pub trait WithParquet {
     fn write_parquet(
@@ -2546,56 +2470,7 @@ pub trait WithParquet {
         Self: Sized;
 }
 
-#[cfg(feature = "parquet")]
-fn append_arrow_column(columns: &mut IndexMap<String, Series>, name: &str, array: &ArrayRef) {
-    macro_rules! append {
-        ($variant:ident, $ty:ty, |$src:ident, $dst:ident| $body:expr) => {{
-            let $src = array.as_any().downcast_ref::<$ty>().unwrap();
-            let column = match columns.get_mut(name) {
-                Some(column) => column,
-                None => columns.entry(name.to_owned()).or_insert_with(|| Series {
-                    dtype: $variant,
-                    values: DTypeArray::$variant(Vec::with_capacity(array.len())),
-                    validity: None,
-                }),
-            };
-            let DTypeArray::$variant($dst) = &mut column.values else {
-                panic!("Can't convert to {:?} vector", $variant);
-            };
-            $body
-        }};
-    }
-    macro_rules! primitive {
-        ($variant:ident, $ty:ty) => {
-            append!($variant, PrimitiveArray<$ty>, |src, dst| dst
-                .extend_from_slice(src.values()))
-        };
-    }
-
-    // As before, numeric and boolean columns retain physical null slots;
-    // strings skip nulls but retain empty strings.
-    match array.data_type() {
-        DataType::UInt8 => primitive!(U8, UInt8Type),
-        DataType::UInt16 => primitive!(U16, UInt16Type),
-        DataType::UInt32 => primitive!(U32, UInt32Type),
-        DataType::UInt64 => primitive!(U64, UInt64Type),
-        DataType::Int8 => primitive!(I8, Int8Type),
-        DataType::Int16 => primitive!(I16, Int16Type),
-        DataType::Int32 => primitive!(I32, Int32Type),
-        DataType::Int64 => primitive!(I64, Int64Type),
-        DataType::Float32 => primitive!(F32, Float32Type),
-        DataType::Float64 => primitive!(F64, Float64Type),
-        DataType::Boolean => append!(Bool, BooleanArray, |src, dst| dst
-            .extend(src.values().iter())),
-        DataType::Utf8 => append!(Str, StringArray, |src, dst| {
-            dst.reserve(src.len() - src.null_count());
-            dst.extend(src.iter().flatten().map(str::to_owned));
-        }),
-        _ => unimplemented!(),
-    }
-}
-
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 impl WithParquet for DataFrame {
     /// Write DataFrame to parquet
     fn write_parquet(

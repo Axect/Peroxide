@@ -40,7 +40,6 @@ peroxide-num = "0.1"
 anyhow = "1.0"
 paste = "1.0"
 zip = { version = "0.6.6", optional = true, default-features = false, features = ["deflate"] }
-netcdf = { version = "0.7", optional = true, default-features = false }
 pyo3 = { version = "0.29", optional = true, features = [
   "auto-initialize",
 ] }
@@ -53,7 +52,9 @@ lapack-src = { version = "0.13", optional = true, default-features = false }
 openblas-src = { version = "0.10", optional = true, default-features = false }
 serde = { version = "1.0", features = ["derive"], optional = true }
 rkyv = { version = "0.8", optional = true }
-json = { version = "0.12", optional = true }
+serde_json = { version = "1.0", optional = true, features = ["preserve_order", "float_roundtrip"] }
+# Shared with serde_json/preserve_order, not needed by either Parquet profile.
+indexmap = { version = "2", optional = true }
 parquet = { version = "55", default-features = false, features = ["arrow", "snap"], optional = true }
 arrow-array = { version = "55", optional = true }
 arrow-schema = { version = "55", optional = true }
@@ -72,6 +73,8 @@ features = [
   "complex",
   "csv",
   "json",
+  "nc-native",
+  "npz",
   "lapack",
   "num-complex",
   "parallel",
@@ -119,14 +122,15 @@ O3-accelerate = ["O3", "blas-src/accelerate", "lapack-src/accelerate"]
 O3-mkl        = ["O3", "blas-src/intel-mkl-dynamic-parallel", "lapack-src/intel-mkl-dynamic-parallel"]
 O3-netlib     = ["O3", "blas-src/netlib",     "lapack-src/netlib"]
 plot = ["pyo3"]
-nc = ["netcdf"]
+nc-native = []
+nc = []
+netcdf = ["nc"]
+json = ["dep:serde_json", "indexmap"]
 arrow = ["dep:arrow-array", "dep:arrow-schema"]
 arrow-ipc = ["arrow", "dep:arrow-ipc"]
 # Uncompressed and Snappy only; the full feature restores all upstream codecs.
 parquet-lite = ["dep:parquet", "arrow"]
 parquet = ["parquet-lite", "parquet/default"]
-# Compatibility with the former optional dependency feature.
-indexmap = ["parquet-lite"]
 num-complex = ["num-complex/std"]
 rustfft = ["dep:rustfft", "complex"]
 complex = ["num-complex", "num-traits", "matrixmultiply/cgemm"]

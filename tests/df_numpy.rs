@@ -39,7 +39,12 @@ fn series_roundtrip() -> anyhow::Result<()> {
         assert_eq!(Series::read_npy(&p)?, s);
         assert!(Matrix::read_npy(&p).is_err());
     }
-    assert!(Series::new(vec!["a\0".to_owned()]).write_npy(&p).is_err());
+    fs::write(&p, b"keep")?;
+    let invalid = Series::new(vec!["a\0".to_owned()]);
+    assert!(invalid.write_npy(&p).is_err());
+    #[cfg(feature = "npz")]
+    assert!(DataFrame::new(vec![invalid]).write_npz(&p).is_err());
+    assert_eq!(fs::read(&p)?, b"keep");
     Ok(())
 }
 
@@ -114,6 +119,41 @@ fn matrix_layouts() -> anyhow::Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "npz")]
+#[test]
+fn archive_nulls_are_not_nan_or_empty_strings() -> anyhow::Result<()> {
+    let dir = Scratch::new("nullable");
+    let path = dir.0.join("null.npz");
+    let mut df = DataFrame::new(vec![]);
+    df.push(
+        "x",
+        Series::from_options(vec![Some(f64::NAN), None, Some(0.)]),
+    );
+    df.push("ch", Series::from_options(vec![None, Some('λ')]));
+    df.push(
+        "label",
+        Series::from_options(vec![Some(String::new()), None]),
+    );
+    let mut ids = Series::new((0..19usize).collect());
+    for i in [0, 7, 8, 18] {
+        ids.set_null(i);
+    }
+    df.push("ids", ids);
+    df.write_npz(&path)?;
+    assert!(df[0].write_npy(&path).is_err());
+    let read = DataFrame::read_npz(path)?;
+    assert_eq!(read[0].null_count(), 1);
+    assert!(read[0].is_null(1));
+    let v: f64 = read[0].at(0).unwrap();
+    assert!(v.is_nan());
+    assert_eq!(read[1], df[1]);
+    assert_eq!(read[2], df[2]);
+    for i in 0..19 {
+        assert_eq!(read[3].get(i), df[3].get(i));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "npz")]
 #[test]
 fn archive_names_types_and_ragged_lengths() -> anyhow::Result<()> {
