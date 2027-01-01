@@ -528,7 +528,7 @@ fn is_scalar_root(x: f64, fx: f64, tol: f64) -> bool {
 /// Sign test equivalent to `x * y < 0.0` without underflow of the product
 #[inline]
 fn opposite_signs(x: f64, y: f64) -> bool {
-    // Non-short-circuit operators keep this branch-free
+    // Evaluate both sign comparisons without short-circuiting.
     ((x < 0.0) & (y > 0.0)) | ((x > 0.0) & (y < 0.0))
 }
 
@@ -639,8 +639,8 @@ impl RootFinder<1, 1, (f64, f64)> for BisectionMethod {
 
         for _ in 0..self.max_iter {
             let c = bisection_midpoint(a, b);
-            if c == a || c == b {
-                // Adjacent floats: every remaining iteration would repeat this point
+            if c.to_bits() == a.to_bits() || c.to_bits() == b.to_bits() {
+                // The callback may distinguish negative and positive zero.
                 break;
             }
             let fc = single_function!(problem, c);
@@ -838,8 +838,8 @@ impl RootFinder<1, 1, (f64, f64)> for FalsePositionMethod {
 
         for _ in 0..self.max_iter {
             let c = false_position_point(a, b, fa, fb);
-            if c == a || c == b {
-                // The bracket cannot shrink: every remaining iteration would repeat this point
+            if c.to_bits() == a.to_bits() || c.to_bits() == b.to_bits() {
+                // An unchanged bracket would repeat the same evaluation.
                 break;
             }
             let fc = single_function!(problem, c);
