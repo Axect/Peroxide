@@ -1001,6 +1001,13 @@ impl PdfKernel {
     }
 
     fn eval_vec(&self, x: &[f64]) -> Vec<f64> {
+        // Keep the kernel dispatch out of the common Normal loop.
+        if let PdfKernel::Normal { mu, sigma, norm } = *self {
+            return x
+                .iter()
+                .map(|&t| gaussian_density(t, mu, sigma, norm))
+                .collect();
+        }
         x.iter().map(|&t| self.eval(t)).collect()
     }
 }

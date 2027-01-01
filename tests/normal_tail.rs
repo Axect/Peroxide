@@ -29,6 +29,26 @@ fn gaussian_avoids_premature_overflow_and_underflow() {
     }
 }
 
+#[test]
+fn gaussian_is_continuous_across_the_rescaled_tail() {
+    // exp(-708) is the switch to log space for normalizers above one.
+    let sigma = 1e-300;
+    let log_norm = -sigma.ln() - 0.5 * (2. * std::f64::consts::PI).ln();
+    for z in [37.62, 37.6297, 37.63, 37.65] {
+        let expected = (log_norm - 0.5 * z * z).exp();
+        let p = gaussian(z * sigma, 0., sigma);
+        assert!((p / expected - 1.).abs() < 1e-11, "z={} {} vs {}", z, p, expected);
+    }
+}
+
+#[test]
+fn gaussian_keeps_nonpositive_sigma_behavior() {
+    assert_eq!(gaussian(1., 0., -2.), -gaussian(1., 0., 2.));
+    assert!(gaussian(0., 0., 0.).is_nan());
+    assert!(gaussian(1., 0., 0.).is_nan());
+    assert_eq!(gaussian(40., 0., -1.), -gaussian(40., 0., 1.));
+}
+
 #[cfg(feature = "rand")]
 #[test]
 fn normal_cdf_scales_before_overflowing_subtraction() {
