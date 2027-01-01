@@ -930,13 +930,13 @@ impl Normed for Vec<f64> {
     }
 }
 
-/// Elements per task in parallel reductions over `f64` slices. Inputs no longer
-/// than this stay on the calling thread and match the sequential kernels exactly.
+/// Fixed arithmetic chunk size, independent of the number of workers.
 #[cfg(feature = "parallel")]
 const PAR_REDUCE_CHUNK: usize = 8192;
 
-/// Applies `f` to consecutive chunks in parallel and adds the partial results in
-/// chunk order, so the value does not depend on how rayon schedules the chunks.
+/// Applies `f` to consecutive chunks and adds the partial results in chunk
+/// order. A one-worker Rayon pool can do this without scheduling or allocating
+/// partial results, while retaining the same arithmetic as a larger pool.
 #[cfg(feature = "parallel")]
 fn par_chunked_sum<F>(xs: &[f64], f: F) -> f64
 where
@@ -945,6 +945,9 @@ where
     use rayon::slice::ParallelSlice;
     if xs.len() <= PAR_REDUCE_CHUNK {
         return f(xs);
+    }
+    if rayon::current_num_threads() == 1 {
+        return xs.chunks(PAR_REDUCE_CHUNK).map(f).sum();
     }
     let partials: Vec<f64> = xs.par_chunks(PAR_REDUCE_CHUNK).map(&f).collect();
     partials.iter().sum()
@@ -959,6 +962,11 @@ fn par_dot_f64(xs: &[f64], ys: &[f64]) -> f64 {
     let (xs, ys) = (&xs[..n], &ys[..n]);
     let sum = if n <= PAR_REDUCE_CHUNK {
         dot_f64_unrolled(xs, ys)
+    } else if rayon::current_num_threads() == 1 {
+        xs.chunks(PAR_REDUCE_CHUNK)
+            .zip(ys.chunks(PAR_REDUCE_CHUNK))
+            .map(|(a, b)| dot_f64_unrolled(a, b))
+            .sum()
     } else {
         let partials: Vec<f64> = xs
             .par_chunks(PAR_REDUCE_CHUNK)
@@ -1004,7 +1012,7 @@ impl ParallelNormed for Vec<f64> {
             Norm::LInf => {
                 use rayon::slice::ParallelSlice;
                 let max_abs = |c: &[f64]| c.iter().fold(0f64, |m, y| m.max(y.abs()));
-                if self.len() <= PAR_REDUCE_CHUNK {
+                if self.len() <= PAR_REDUCE_CHUNK || rayon::current_num_threads() == 1 {
                     max_abs(self)
                 } else {
                     self.par_chunks(PAR_REDUCE_CHUNK)
@@ -1094,25 +1102,7 @@ impl VectorProduct for Vec<f64> {
 #[cfg(feature = "parallel")]
 impl ParallelVectorProduct for Vec<f64> {
     fn par_cross(&self, other: &Self) -> Self {
-        assert_eq!(self.len(), other.len());
-        // 2D cross product is ill-defined
-        match self.len() {
-            2 => {
-                let mut v = vec![0f64; 1];
-                v[0] = self[0] * other[1] - self[1] * other[0];
-                v
-            }
-            3 => (0..3)
-                .into_par_iter()
-                .map(|index| {
-                    self[(index + 1) % 3] * other[(index + 2) % 3]
-                        - self[(index + 2) % 3] * other[(index + 1) % 3]
-                })
-                .collect::<Vec<f64>>(),
-            _ => {
-                panic!("Cross product can be defined only in 2 or 3 dimension")
-            }
-        }
+        self.cross(other)
     }
 }
 
