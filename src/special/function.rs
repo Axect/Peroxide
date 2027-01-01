@@ -40,7 +40,15 @@ pub(crate) fn gaussian_density(x: f64, mu: f64, sigma: f64, norm: f64) -> f64 {
 /// Gamma function
 ///
 /// # Description
-/// Use Lanczos approximation to implement Gamma function ($g=5, n=7$)
+/// Uses a rational Lanczos approximation ($g=8.5, n=12$) for positive arguments
+/// and reflection with reduced sine arguments for negative nonintegers. A
+/// precomputed table of factorials rounded to `f64` is used for positive integer
+/// arguments from 1 through 171. Accuracy depends on floating-point rounding and
+/// the underlying elementary functions.
+///
+/// Special values: $\Gamma(+0) = +\infty$, $\Gamma(-0) = -\infty$, `NaN` at the
+/// negative integers and $-\infty$, $+\infty$ for $x > 171.62\ldots$, and a signed
+/// zero for $x < -200$, where $|\Gamma(x)|$ underflows.
 ///
 /// # References
 /// * [Robert Munafo, Coefficients for the Lanczos Approximation to the Gamma Function](https://mrob.com/pub/ries/lanczos-gamma.html)
@@ -52,7 +60,13 @@ pub fn gamma(x: f64) -> f64 {
 /// Logarithm Gamma function
 ///
 /// # Description
-/// Use Lanczos approximation to implement Gamma function ($g=5, n=7$)
+/// $\ln|\Gamma(x)|$. A local series for $\ln\Gamma(2+\epsilon)$, $|\epsilon| \le 1/2$,
+/// combined with exact unit shifts for $-1/2 < x < 8$, reduces cancellation near
+/// the zeros at 1 and 2. The rational Lanczos approximation ($g=8.5, n=12$) is
+/// used for larger arguments and reflection for $x \le -1/2$. Relative accuracy
+/// can deteriorate near the negative zeros of $\ln|\Gamma(x)|$.
+///
+/// Returns $+\infty$ at the poles ($0$ and the negative integers) and at $\pm\infty$.
 ///
 /// # References
 /// * [Robert Munafo, Coefficients for the Lanczos Approximation to the Gamma Function](https://mrob.com/pub/ries/lanczos-gamma.html)

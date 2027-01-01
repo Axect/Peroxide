@@ -176,10 +176,11 @@ fn test_ln_gamma_exact_at_small_integers() {
 #[test]
 fn test_ln_gamma_against_reference() {
     // Independent reference values (mpmath, 40 digits, rounded to f64).
-    // test_ln_gamma_consistency compares ln_gamma against gamma().ln(), which is
-    // circular for non-integer z >= 0.5 because gamma is ln_gamma(z).exp() there,
-    // so these pin the actual values instead. Note nearly_eq compares magnitudes
-    // and cannot catch a sign flip, hence the explicit signed comparison.
+    // Comparing ln_gamma(x) with gamma(x).abs().ln(), as test_ln_gamma_consistency
+    // does, is not an independent reference because the implementations share
+    // approximation components, so these pin the actual values instead. Note
+    // nearly_eq compares magnitudes and cannot catch a sign flip, hence the
+    // explicit signed comparison.
     let cases: [(f64, f64); 8] = [
         (0.5, 0.5723649429247001),
         (1.5, -0.12078223763524522),
@@ -202,5 +203,135 @@ fn test_ln_gamma_against_reference() {
             expected,
             tol
         );
+    }
+}
+
+fn assert_rel(name: &str, x: f64, got: f64, expected: f64, tol: f64) {
+    let rel = ((got - expected) / expected).abs();
+    assert!(
+        rel <= tol,
+        "{}({:e}) = {:e}, expected {:e}, relative error {:e} > {:e}",
+        name,
+        x,
+        got,
+        expected,
+        rel,
+        tol
+    );
+}
+
+#[test]
+fn gamma_full_double_accuracy() {
+    // mpmath at 40 digits for the exact f64 inputs, rounded to f64. The neighbors
+    // of the poles at -1 and -121 exercise the exact reduction of sin(pi x), and
+    // -63.75... the reflection through Gamma(-x), since 1 - x would round across
+    // the binade at 64.
+    let cases: [(f64, f64); 12] = [
+        (0.1, 9.51350769866873),
+        (7.3, 1271.4236336639087),
+        (63.8137, 9.151623481257362e86),
+        (150.25, 1.3321507761951635e261),
+        (171.5, 9.4833675668248e307),
+        (1e-7, 9999999.422784435),
+        (-0.999999999999, -1000022122209.9257),
+        (-120.99999999999999, -8.693618595601721e-188),
+        (-63.75000000000001, 9.918095987168064e-89),
+        (-170.5, -3.3127395215386074e-308),
+        (-1e-12, -1000000000000.5773),
+        (-0.3, -4.326851108825193),
+    ];
+    for &(x, expected) in &cases {
+        assert_rel("gamma", x, gamma(x), expected, 4e-15);
+    }
+
+    // Integer arguments return (n - 1)! rounded to f64.
+    assert_eq!(gamma(100.0), 9.332621544394415e155);
+    assert_eq!(gamma(171.0), 7.257415615307999e306);
+}
+
+#[test]
+fn gamma_special_values() {
+    assert_eq!(gamma(f64::INFINITY), f64::INFINITY);
+    assert!(gamma(f64::NEG_INFINITY).is_nan());
+    assert!(gamma(f64::NAN).is_nan());
+    assert_eq!(gamma(171.7), f64::INFINITY);
+    assert_eq!(gamma(1e10), f64::INFINITY);
+
+    // Past x = -200, |Gamma| is below 1e-360 and underflows to a zero that keeps
+    // the sign of Gamma: negative on (-251, -250), positive on (-252, -251).
+    let a = gamma(-250.5);
+    assert!(a == 0.0 && a.is_sign_negative());
+    let b = gamma(-251.5);
+    assert!(b == 0.0 && b.is_sign_positive());
+}
+
+#[test]
+fn ln_gamma_full_double_accuracy() {
+    // mpmath at 40 digits, rounded to f64, including points next to the zeros at
+    // 1 and 2 where only relative accuracy is informative.
+    let cases: [(f64, f64); 11] = [
+        (1.0000000001, -5.772157125783244e-11),
+        (1.999999999, -4.227843697573328e-10),
+        (1.4616321449683622, -0.12148629053584961),
+        (0.7, 0.26086724653166654),
+        (3.2, 0.8854048271549091),
+        (17.5, 32.08111489594735),
+        (1e10, 220258509288.81058),
+        (1e300, 6.897755278982137e302),
+        (-100.3, -363.7662061826763),
+        (-0.25, 1.589575312551186),
+        (1e-300, 690.7755278982137),
+    ];
+    for &(x, expected) in &cases {
+        assert_rel("ln_gamma", x, ln_gamma(x), expected, 2e-15);
+    }
+
+    // Four ulps above the pole at -17, where sin(pi x) needs exact reduction.
+    let x = -17.0 + 4.0 * 2f64.powi(-48);
+    assert!((ln_gamma(x) - -1.620303144379364).abs() < 2e-14);
+
+    assert_eq!(ln_gamma(f64::INFINITY), f64::INFINITY);
+    assert_eq!(ln_gamma(f64::NEG_INFINITY), f64::INFINITY);
+    assert!(ln_gamma(f64::NAN).is_nan());
+}
+
+#[test]
+fn gamma_branch_neighbors() {
+    // Both f64 neighbors of each branch point (2^-30, -2^-30, -1/2 and the
+    // power split at 140), against mpmath at 40 digits rounded to f64.
+    let cases: [(f64, f64); 8] = [
+        (9.313225746154784e-10, 1073741823.4227844),
+        (9.313225746154787e-10, 1073741823.4227841),
+        (-9.313225746154787e-10, -1073741824.5772154),
+        (-9.313225746154784e-10, -1073741824.5772157),
+        (-0.5000000000000001, -3.544907701811032),
+        (-0.49999999999999994, -3.544907701811032),
+        (139.99999999999997, 9.61572319693974e238),
+        (140.00000000000003, 9.615723196942438e238),
+    ];
+    for &(x, expected) in &cases {
+        assert_rel("gamma", x, gamma(x), expected, 4e-15);
+    }
+}
+
+#[test]
+fn ln_gamma_branch_neighbors() {
+    // Both f64 neighbors of each branch point (-1/2, 1/2, 3/2, 5/2, 8 and 1e15).
+    let cases: [(f64, f64); 12] = [
+        (0.49999999999999994, 0.5723649429247002),
+        (0.5000000000000001, 0.5723649429246999),
+        (-0.5000000000000001, 1.2655121234846454),
+        (-0.49999999999999994, 1.2655121234846454),
+        (1.4999999999999998, -0.12078223763524523),
+        (1.5000000000000002, -0.12078223763524522),
+        (2.4999999999999996, 0.28468287047291885),
+        (2.5000000000000004, 0.28468287047291946),
+        (7.999999999999999, 8.525161361065413),
+        (8.000000000000002, 8.525161361065418),
+        (999999999999999.9, 3.3538776394910664e16),
+        (1000000000000000.1, 3.353877639491067e16),
+    ];
+    for &(x, expected) in &cases {
+        assert_rel("ln_gamma", x, ln_gamma(x), expected, 2e-15);
     }
 }
