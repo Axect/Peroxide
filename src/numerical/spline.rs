@@ -474,6 +474,28 @@ impl std::fmt::Display for SplineError {
     }
 }
 
+/// Reject node sets that cannot define piecewise polynomials on `[x_i, x_{i+1})`.
+fn validate_nodes(node_x: &[f64], node_y: &[f64]) -> Result<()> {
+    if node_x.len() < 3 {
+        bail!(NotEnoughNodes);
+    }
+    if node_x.len() != node_y.len() {
+        bail!(NotEqualNodes);
+    }
+    if node_x.iter().any(|x| !x.is_finite()) {
+        bail!("node_x must contain only finite values");
+    }
+    for w in node_x.windows(2) {
+        if w[0] == w[1] {
+            bail!(RedundantNodeX);
+        }
+        if w[0] > w[1] {
+            bail!("node_x must be strictly increasing");
+        }
+    }
+    Ok(())
+}
+
 impl CubicSpline {
     /// # Examples
     /// ```
@@ -510,13 +532,8 @@ impl CubicSpline {
         //! v     : n
         //! u     : n
         //! z     : n+1
+        validate_nodes(node_x, node_y)?;
         let n = node_x.len() - 1;
-        if n < 2 {
-            bail!(NotEnoughNodes);
-        }
-        if n != node_y.len() - 1 {
-            bail!(NotEqualNodes);
-        }
 
         // Pre-calculations
         let mut h = vec![0f64; n];
@@ -669,24 +686,7 @@ impl Calculus for CubicSpline {
     }
 
     fn integrate<T: Into<f64> + Copy>(&self, interval: (T, T)) -> f64 {
-        let (a, b) = interval;
-        let a = a.into();
-        let b = b.into();
-
-        let mut s = 0f64;
-        for (r, p) in self.polynomials.iter() {
-            if r.start > b {
-                break;
-            } else if r.end < a {
-                continue;
-            } else {
-                // r.start <= b, r.end >= a
-                let x = r.start.max(a);
-                let y = r.end.min(b);
-                s += p.integrate((x, y));
-            }
-        }
-        s
+        integrate_pieces(&self.polynomials, interval.0.into(), interval.1.into())
     }
 }
 
@@ -712,12 +712,7 @@ impl PolynomialSpline for CubicHermiteSpline {
 impl CubicHermiteSpline {
     pub fn from_nodes_with_slopes(node_x: &[f64], node_y: &[f64], m: &[f64]) -> Result<Self> {
         let n = node_x.len();
-        if n < 3 {
-            bail!(NotEnoughNodes);
-        }
-        if n != node_y.len() {
-            bail!(NotEqualNodes);
-        }
+        validate_nodes(node_x, node_y)?;
         if n != m.len() {
             bail!(NotEqualSlopes);
         }
@@ -749,6 +744,7 @@ impl CubicHermiteSpline {
     }
 
     pub fn from_nodes(node_x: &[f64], node_y: &[f64], slope_method: SlopeMethod) -> Result<Self> {
+        validate_nodes(node_x, node_y)?;
         match slope_method {
             SlopeMethod::Akima => CubicHermiteSpline::from_nodes_with_slopes(
                 node_x,
@@ -817,24 +813,7 @@ impl Calculus for CubicHermiteSpline {
     }
 
     fn integrate<T: Into<f64> + Copy>(&self, interval: (T, T)) -> f64 {
-        let (a, b) = interval;
-        let a = a.into();
-        let b = b.into();
-
-        let mut s = 0f64;
-        for (r, p) in self.polynomials.iter() {
-            if r.start > b {
-                break;
-            } else if r.end < a {
-                continue;
-            } else {
-                // r.start <= b, r.end >= a
-                let x = r.start.max(a);
-                let y = r.end.min(b);
-                s += p.integrate((x, y));
-            }
-        }
-        s
+        integrate_pieces(&self.polynomials, interval.0.into(), interval.1.into())
     }
 }
 
@@ -1168,20 +1147,23 @@ impl BSpline {
     }
 
     /// Obtain basis function via Cox-de Boor algorithm
+    ///
+    /// The last valid span ending at `t_n` is closed, so `t = t_n` evaluates to the
+    /// left limit. Spans to the right of `t_n` are not counted there.
     #[allow(non_snake_case)]
     pub fn cox_de_boor(&self, t: f64, i: usize) -> f64 {
         let p = self.degree;
         let mut B = vec![vec![0f64; p + 1]; p + 1];
+        let end_span = self.end_span(t);
 
         // Initialize 0th degree basis functions
         for (j, B_j) in B.iter_mut().enumerate() {
-            if (self.knots[i + j] <= t && t < self.knots[i + j + 1])
-                || (i + j == self.knots.len() - (p + 2) && t == self.knots[i + j + 1])
-            {
-                B_j[0] = 1f64;
+            let active = if let Some(end_span) = end_span {
+                end_span == Some(i + j)
             } else {
-                B_j[0] = 0f64;
-            }
+                self.knots[i + j] <= t && t < self.knots[i + j + 1]
+            };
+            B_j[0] = if active { 1f64 } else { 0f64 };
         }
 
         // Compute the basis functions for higher degree
@@ -1205,6 +1187,20 @@ impl BSpline {
         }
 
         B[0][p]
+    }
+
+    /// At `t = t_n` (`n` = number of control points), returns the closed end span: the
+    /// last nonempty span `[t_j, t_{j+1})` with `j < n`, or `Some(None)` if all are empty.
+    fn end_span(&self, t: f64) -> Option<Option<usize>> {
+        let last = self.knots.len().checked_sub(self.degree + 2)?;
+        if t != self.knots[last + 1] {
+            return None;
+        }
+        Some(
+            (0..=last)
+                .rev()
+                .find(|&j| self.knots[j] < self.knots[j + 1]),
+        )
     }
 
     /// Returns the derivative of the B-spline.
@@ -1293,4 +1289,25 @@ impl Spline<(f64, f64)> for BSpline {
 
         (x, y)
     }
+}
+
+/// Integrate piecewise polynomials over `interval`, with `integrate((b, a)) = -integrate((a, b))`.
+fn integrate_pieces(polynomials: &[(Range<f64>, Polynomial)], a: f64, b: f64) -> f64 {
+    if a > b {
+        return -integrate_pieces(polynomials, b, a);
+    }
+    let mut s = 0f64;
+    for (r, p) in polynomials.iter() {
+        if r.start > b {
+            break;
+        } else if r.end < a {
+            continue;
+        } else {
+            // r.start <= b, r.end >= a
+            let x = r.start.max(a);
+            let y = r.end.min(b);
+            s += p.integrate((x, y));
+        }
+    }
+    s
 }
