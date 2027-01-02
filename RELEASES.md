@@ -1,3 +1,10 @@
+# Release 0.46.1 (2027-01-02)
+
+## NPZ security update
+
+- If you use `npz`, upgrade to 0.46.1. It requires `zip` 9.10.1 or later in the 9.x series, which addresses [GHSA-m665-v7pm-7grj](https://github.com/advisories/GHSA-m665-v7pm-7grj) and [GHSA-8hxf-qr8p-62x4](https://github.com/advisories/GHSA-8hxf-qr8p-62x4). The default build and `npy` alone do not use `zip`.
+- **Compatibility:** 0.46.1 reads NPZ files written by 0.46.0. Column names longer than 65,485 UTF-8 bytes now use short archive keys while retaining their original labels. If you share files with names of 65,486 to 65,531 bytes, upgrade the reader before the writer.
+
 # Release 0.46.0 (2027-01-02)
 
 ## Performance vs. 0.45.0
