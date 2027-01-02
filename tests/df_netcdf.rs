@@ -8,6 +8,75 @@ fn with_file(name: &str, run: impl FnOnce(&str)) {
     fs::remove_file(path).unwrap();
 }
 
+// ncgen -k 5 and ncgen -k netCDF-4 + h5repack -u <512-byte file> -b 512.
+// Both fixtures contain the same one-dimensional variable: int x(n) = 1, 2.
+const CDF5: &[u8] = include_bytes!("fixtures/netcdf/cdf5.nc");
+const USER_BLOCK: &[u8] = include_bytes!("fixtures/netcdf/userblock.nc");
+
+#[test]
+fn cdf5_and_hdf5_user_block_require_nc() {
+    with_file("dispatch", |path| {
+        let mut hdf_prefix = USER_BLOCK.to_vec();
+        // An incomplete HDF5 match at offset zero does not mask a real
+        // signature at a legal user-block boundary.
+        hdf_prefix[..8].copy_from_slice(b"\x89HDFjunk");
+        for input in [CDF5, USER_BLOCK, &hdf_prefix] {
+            fs::write(path, input).unwrap();
+            let read = DataFrame::read_nc(path);
+            if cfg!(feature = "nc") {
+                let frame = read.unwrap();
+                assert_eq!(frame.header().as_slice(), ["x"]);
+                assert_eq!(frame["x"], Series::new(vec![1i32, 2]));
+                assert_eq!(
+                    DataFrame::read_nc_by_header(path, vec!["x"]).unwrap(),
+                    frame
+                );
+            } else {
+                assert!(read.is_err(), "native-only NetCDF accepted a C-only file");
+            }
+        }
+    });
+}
+
+#[test]
+fn rejects_unrecognized_and_truncated_netcdf_signatures() {
+    with_file("invalid-dispatch", |path| {
+        let mut unaligned = vec![0; 521];
+        unaligned[513..].copy_from_slice(b"\x89HDF\r\n\x1a\n");
+        let mut hdf4_prefix = USER_BLOCK.to_vec();
+        hdf4_prefix[..4].copy_from_slice(b"\x0e\x03\x13\x01");
+        for input in [
+            &b"not a NetCDF file"[..],
+            &b"\x89HDFjunk"[..],
+            &unaligned,
+            &hdf4_prefix,
+            &USER_BLOCK[..519],
+        ] {
+            fs::write(path, input).unwrap();
+            let err = DataFrame::read_nc(path).unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported NetCDF signature"),
+                "{}",
+                err
+            );
+        }
+
+        for input in [
+            &CDF5[..12],
+            &CDF5[..47],
+            &USER_BLOCK[..521],
+            &b"\x89HDF\r\n"[..],
+        ] {
+            fs::write(path, input).unwrap();
+            assert!(
+                DataFrame::read_nc(path).is_err(),
+                "accepted a truncated {}-byte file",
+                input.len()
+            );
+        }
+    });
+}
+
 #[test]
 fn null_export_preserves_existing_file() {
     with_file("nullable", |path| {
@@ -124,7 +193,7 @@ fn malformed_classic_headers() {
         // Signature, count, tag, name, attribute size, rank, dimid, type,
         // vsize, high offset, header overlap, record overlap, record gap.
         for (off, value) in [
-            (0, 0x43444605u32),
+            (0, 0x43444603u32),
             (4, u32::MAX),
             (8, 11),
             (12, u32::MAX),
