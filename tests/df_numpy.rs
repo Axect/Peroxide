@@ -185,39 +185,97 @@ fn archive_names_types_and_ragged_lengths() -> anyhow::Result<()> {
 
 #[cfg(feature = "npz")]
 #[test]
+fn archive_long_label_boundaries() -> anyhow::Result<()> {
+    let dir = Scratch::new("long_labels");
+    let path = dir.0.join("long.npz");
+    let cases = [
+        ("a".repeat(65485), false),
+        ("a".repeat(65486), true),
+        ("a".repeat(65502), true),
+        ("a".repeat(65531), true),
+        ("a".repeat(65532), true),
+        (format!("{}x", "λ".repeat(32742)), false),
+        ("λ".repeat(32743), true),
+    ];
+    let mut df = DataFrame::new(vec![]);
+    for (i, (label, _)) in cases.iter().enumerate() {
+        df.push(label, Series::new(vec![i as u8]));
+    }
+    df.write_npz(&path)?;
+    let mut zip = zip::ZipArchive::new(fs::File::open(&path)?)?;
+    for (i, (label, indexed)) in cases.iter().enumerate() {
+        let expected = if *indexed {
+            format!("__peroxide_{i}.npy")
+        } else {
+            format!("{label}.npy")
+        };
+        anyhow::ensure!(
+            zip.by_index(i)?.name_raw() == expected.as_bytes(),
+            "unexpected NPZ key for label {i} ({} bytes)",
+            label.len()
+        );
+    }
+    anyhow::ensure!(
+        DataFrame::read_npz(&path)? == df,
+        "long labels did not round-trip"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "npz")]
+#[test]
+fn archive_reads_legacy_long_direct_key() -> anyhow::Result<()> {
+    // Written by Peroxide 0.46.0 with a 65,531-byte UTF-8 label.
+    let dir = Scratch::new("legacy_direct");
+    let path = dir.0.join("legacy.npz");
+    fs::write(
+        &path,
+        include_bytes!("fixtures/numpy/legacy-long-label.npz"),
+    )?;
+    let label = format!("{}x", "λ".repeat(32765));
+    let frame = DataFrame::read_npz(&path)?;
+    assert!(frame.column_names() == [label]);
+    assert_eq!(
+        frame[0],
+        Series::from_options(vec![Some(-7i16), None, Some(11)])
+    );
+    Ok(())
+}
+
+#[cfg(feature = "npz")]
+#[test]
+fn archive_reads_stored_direct_member() -> anyhow::Result<()> {
+    use std::io::Write;
+    let dir = Scratch::new("stored");
+    let path = dir.0.join("stored.npz");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path)?);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("온도.npy", options)?;
+    zip.write_all(&fixture(1, "|u1", "(2,)", &[1, 2]))?;
+    zip.finish()?;
+    let frame = DataFrame::read_npz(&path)?;
+    assert_eq!(frame.column_names(), ["온도"]);
+    assert_eq!(frame[0], Series::new(vec![1u8, 2]));
+    Ok(())
+}
+
+#[cfg(feature = "npz")]
+#[test]
 fn archive_rejects_duplicate_members() -> anyhow::Result<()> {
-    // Python zipfile with two writestr("x.npy", ...) calls, each deflating
-    // the same NumPy uint8 array [1]. The Rust ZIP writer refuses duplicates.
-    let duplicate = b"\
-        \x50\x4b\x03\x04\x14\x00\x00\x00\x08\x00\x00\x00\x21\x00\x7b\xb2\
-        \xa6\xc0\x48\x00\x00\x00\x81\x00\x00\x00\x05\x00\x00\x00\x78\x2e\
-        \x6e\x70\x79\x9b\xec\x17\xea\x1b\x10\xc9\xc8\x50\xc6\x50\xad\x9e\
-        \x92\x5a\x9c\x5c\xa4\x6e\xa5\xa0\x5e\x53\x6a\xa8\xae\xa3\xa0\x9e\
-        \x96\x5f\x54\x52\x94\x98\x17\x9f\x5f\x94\x92\x0a\x12\x77\x4b\xcc\
-        \x29\x4e\xd5\x51\x50\x2f\xce\x48\x2c\x48\x55\xb7\x52\xd0\x30\xd4\
-        \xd1\xd4\x51\xa8\x55\xa0\x00\x70\x31\x02\x00\x50\x4b\x03\x04\x14\
-        \x00\x00\x00\x08\x00\x00\x00\x21\x00\x7b\xb2\xa6\xc0\x48\x00\x00\
-        \x00\x81\x00\x00\x00\x05\x00\x00\x00\x78\x2e\x6e\x70\x79\x9b\xec\
-        \x17\xea\x1b\x10\xc9\xc8\x50\xc6\x50\xad\x9e\x92\x5a\x9c\x5c\xa4\
-        \x6e\xa5\xa0\x5e\x53\x6a\xa8\xae\xa3\xa0\x9e\x96\x5f\x54\x52\x94\
-        \x98\x17\x9f\x5f\x94\x92\x0a\x12\x77\x4b\xcc\x29\x4e\xd5\x51\x50\
-        \x2f\xce\x48\x2c\x48\x55\xb7\x52\xd0\x30\xd4\xd1\xd4\x51\xa8\x55\
-        \xa0\x00\x70\x31\x02\x00\x50\x4b\x01\x02\x14\x03\x14\x00\x00\x00\
-        \x08\x00\x00\x00\x21\x00\x7b\xb2\xa6\xc0\x48\x00\x00\x00\x81\x00\
-        \x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\
-        \x00\x00\x00\x00\x78\x2e\x6e\x70\x79\x50\x4b\x01\x02\x14\x03\x14\
-        \x00\x00\x00\x08\x00\x00\x00\x21\x00\x7b\xb2\xa6\xc0\x48\x00\x00\
-        \x00\x81\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
-        \x00\x80\x01\x6b\x00\x00\x00\x78\x2e\x6e\x70\x79\x50\x4b\x05\x06\
-        \x00\x00\x00\x00\x02\x00\x02\x00\x66\x00\x00\x00\xd6\x00\x00\x00\
-        \x00\x00";
+    // Python zipfile can write repeated array or metadata names.
     let dir = Scratch::new("duplicate");
     let path = dir.0.join("duplicate.npz");
-    fs::write(&path, duplicate)?;
-    assert_eq!(
-        DataFrame::read_npz(&path).unwrap_err().to_string(),
-        "duplicate NPZ member"
-    );
+    for duplicate in [
+        include_bytes!("fixtures/numpy/duplicate.npz").as_slice(),
+        include_bytes!("fixtures/numpy/duplicate-metadata.npz").as_slice(),
+    ] {
+        fs::write(&path, duplicate)?;
+        assert_eq!(
+            DataFrame::read_npz(&path).unwrap_err().to_string(),
+            "duplicate NPZ member"
+        );
+    }
     Ok(())
 }
 
@@ -259,14 +317,15 @@ for f in (np.savez,np.savez_compressed):
         assert_eq!(df.column_names(), ["z", "a", "s", "온도"]);
         assert_eq!(df["z"], Series::new(vec![5i64, -2]));
         assert_eq!(df["온도"], Series::new(vec![7i16]));
-        df.write_npz(p("r.npz"))?;
+        df.write_npz(p(&format!("r_{name}")))?;
     }
     run(r#"import numpy as np
 assert np.load('s.npy').tolist()==['λ𐀀','a']
 for name in 'mz': np.testing.assert_array_equal(np.load(name+'.npy'), np.load(name+'r.npy'))
 assert np.load('mr.npy').flags.f_contiguous
-with np.load('r.npz',allow_pickle=False) as d:
-    assert d['z'].tolist()==[5,-2] and d['a'].tolist()==[True] and d['s'].tolist()==['abc']
-    assert d['온도'].dtype == np.dtype('<i2') and d['온도'].tolist() == [7]"#);
+for name in ('r_savez.npz', 'r_savez_compressed.npz'):
+    with np.load(name,allow_pickle=False) as d:
+        assert d['z'].tolist()==[5,-2] and d['a'].tolist()==[True] and d['s'].tolist()==['abc']
+        assert d['온도'].dtype == np.dtype('<i2') and d['온도'].tolist() == [7]"#);
     Ok(())
 }
