@@ -267,7 +267,10 @@ fn frobenius_and_l2_handle_extreme_magnitudes() {
         ] {
             assert!(
                 ((got - want) / want).abs() < 1e-14,
-                "scale {scale}: {got} vs {want}"
+                "scale {}: {} vs {}",
+                scale,
+                got,
+                want
             );
         }
     }
