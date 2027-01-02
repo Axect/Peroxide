@@ -542,7 +542,12 @@ fn same_signs(x: f64, y: f64) -> bool {
 #[inline]
 fn bisection_midpoint(a: f64, b: f64) -> f64 {
     let s = a + b;
-    if s.is_finite() {
+    // The ordered comparison avoids a measured AVX-512VL slowdown.
+    #[cfg(target_feature = "avx512vl")]
+    let finite = s.abs() <= f64::MAX;
+    #[cfg(not(target_feature = "avx512vl"))]
+    let finite = s.is_finite();
+    if finite {
         s / 2.0
     } else {
         a / 2.0 + b / 2.0
