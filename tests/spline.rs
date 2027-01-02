@@ -245,6 +245,19 @@ fn cubic_piece_lookup_matches_legacy_after_extension_and_calculus() {
     }
 }
 
+#[test]
+fn cubic_integral_matches_integrate_across_nodes() {
+    let x = seq(1, 5, 1);
+    let y: Vec<_> = x.iter().map(|t| t.sin()).collect();
+    let cs = cubic_spline(&x, &y).unwrap();
+    let ch = cubic_hermite_spline(&x, &y, Quadratic).unwrap();
+    let (cs_int, ch_int) = (cs.integral(), ch.integral());
+    for b in [1.5, 2.0, 2.5, 4.0, 4.7] {
+        assert!((cs_int.eval(b) - cs_int.eval(1.2) - cs.integrate((1.2, b))).abs() < 1e-12);
+        assert!((ch_int.eval(b) - ch_int.eval(1.2) - ch.integrate((1.2, b))).abs() < 1e-12);
+    }
+}
+
 // =============================================================================
 // B-Spline
 // =============================================================================
