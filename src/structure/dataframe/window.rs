@@ -217,29 +217,67 @@ impl Series {
         ensure!(width > 0, "Window must be positive");
         let len = self.len();
         self.numeric_window(|get| {
+            // A whole-column window is also absent if any row is null.
+            // Only use the count when it describes the current buffer length.
+            let whole_has_null = width == len
+                && self
+                    .validity
+                    .as_ref()
+                    .is_some_and(|mask| mask.len == len && mask.count > 0);
+            if width > len || whole_has_null {
+                return Self::from_optional_iter((0..len).map(|_| None::<f64>));
+            }
+            if width == 1 {
+                return Self::from_optional_iter((0..len).map(|i| get(i).map(|x| finish(one(x)))));
+            }
+
             let mut suffix = Vec::new();
             let mut prefix = None;
+            let mut k = 0;
             Self::from_optional_iter((0..len).map(|i| {
-                if width > len {
-                    return None;
-                }
-                let k = i % width;
                 let x = get(i).map(&one);
                 if k == 0 {
                     prefix = x;
                     if i != 0 {
-                        for j in (i - width + 1..i).rev() {
-                            let v = get(j).map(&one);
-                            suffix.push(match suffix.last() {
-                                None => v,
-                                Some(&tail) => v.zip(tail).map(|(a, b)| merge(a, b)),
+                        let start = i - width + 1;
+                        let count = (width - 1).min(len - i);
+                        if i == width {
+                            suffix.reserve_exact(count);
+                        }
+                        let end = start + count;
+                        if end == i {
+                            for j in (start..i).rev() {
+                                let v = get(j).map(&one);
+                                suffix.push(match suffix.last() {
+                                    None => v,
+                                    Some(&tail) => v.zip(tail).map(|(a, b)| merge(a, b)),
+                                });
+                                if v.is_none() {
+                                    // Every longer suffix contains the same null.
+                                    suffix.resize(count, None);
+                                    break;
+                                }
+                            }
+                        } else {
+                            // The final partial block uses only the longest suffixes.
+                            // Fold the shorter states into a single seed instead of storing them.
+                            let mut tail = get(i - 1).map(&one).and_then(|seed| {
+                                (end..i - 1)
+                                    .rev()
+                                    .try_fold(seed, |b, j| get(j).map(|x| merge(one(x), b)))
                             });
+                            for j in (start..end).rev() {
+                                tail = tail.and_then(|b| get(j).map(|x| merge(one(x), b)));
+                                suffix.push(tail);
+                            }
                         }
                     }
                 } else {
                     prefix = prefix.zip(x).map(|(a, b)| merge(a, b));
                 }
-                if k == width - 1 {
+                k += 1;
+                if k == width {
+                    k = 0;
                     prefix.map(&finish)
                 } else {
                     suffix.pop()?.zip(prefix).map(|(a, b)| finish(merge(a, b)))

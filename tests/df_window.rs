@@ -124,6 +124,64 @@ fn rolling_precision_and_recovery() -> anyhow::Result<()> {
 }
 
 #[test]
+fn rolling_suffixes_at_partial_block_and_null_boundaries() -> anyhow::Result<()> {
+    let mut s = Series::new((1..=13).collect::<Vec<i32>>());
+    s.set_null(0); // The first complete window is null, then the crossing window recovers.
+    s.set_null(6); // The final partial block uses only two of its three candidate suffixes.
+    let mean = s.rolling_mean(5)?.to_options::<f64>();
+    assert_eq!(
+        mean,
+        [
+            None, None, None, None, None, Some(4.), None, None, None, None, None, Some(10.),
+            Some(11.),
+        ]
+    );
+    let lo = s.rolling_min(5)?.to_options::<f64>();
+    let hi = s.rolling_max(5)?.to_options::<f64>();
+    let sd = s.rolling_std(5)?.to_options::<f64>();
+    for (i, avg) in mean.into_iter().enumerate() {
+        assert_eq!(lo[i], avg.map(|x| x - 2.));
+        assert_eq!(hi[i], avg.map(|x| x + 2.));
+        match avg {
+            Some(_) => assert!((sd[i].unwrap() - 2.5_f64.sqrt()).abs() < 1e-14),
+            None => assert_eq!(sd[i], None),
+        }
+    }
+
+    // A one-row tail still needs the entire previous suffix aggregate.
+    let dense = Series::new(vec![5., 1e20, 1., -1e20]);
+    assert_eq!(
+        dense.rolling_mean(3)?.to_options::<f64>()[3],
+        Some(1. / 3.)
+    );
+
+    let overflow = Series::new(vec![f64::MAX, f64::MAX, 1., 2.]);
+    let mean = overflow.rolling_mean(2)?.to_options::<f64>();
+    assert_eq!(
+        mean,
+        [None, Some(f64::INFINITY), Some(f64::MAX / 2.), Some(1.5)]
+    );
+
+    let negative_zero = Series::new(vec![-0.]);
+    let min: f64 = negative_zero.rolling_min(1)?.at_raw(0);
+    let mean: f64 = negative_zero.rolling_mean(1)?.at_raw(0);
+    assert_eq!(min.to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(mean.to_bits(), 0.0_f64.to_bits());
+
+    let nonnumeric = Series::new(vec![true]);
+    assert!(nonnumeric.rolling_mean(usize::MAX).is_err());
+
+    // Public value replacement can leave a null mark beyond the current length.
+    let mut shortened = Series::from_options(vec![Some(1.), Some(2.), None]);
+    shortened.values = Series::new(vec![1., 2.]).values;
+    assert_eq!(
+        shortened.rolling_mean(2)?.to_options::<f64>(),
+        [None, Some(1.5)]
+    );
+    Ok(())
+}
+
+#[test]
 fn gap_boundaries() -> anyhow::Result<()> {
     let nan = Some(f64::NAN);
     let s = Series::from_options(vec![
