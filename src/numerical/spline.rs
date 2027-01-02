@@ -288,6 +288,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::{max, min};
 use std::convert::From;
 use std::ops::{Index, Range};
+use std::sync::OnceLock;
 
 pub trait Spline<T> {
     fn eval(&self, t: f64) -> T;
@@ -357,28 +358,42 @@ pub trait PolynomialSpline {
     }
 }
 
-/// Batch evaluation selecting the same piece as the default `polynomial_at`.
-///
-/// For ordered, disjoint pieces the default binary search selects
-/// `min(#{i : !(t < end_i)}, len - 1)`; the walk reuses the previous piece while it
-/// still satisfies that rule. Returns `None` when the pieces are not ordered, or
-/// when the batch is too small to pay for the `O(len)` ordering check.
-fn eval_ordered_pieces(polynomials: &[(Range<f64>, Polynomial)], x: &[f64]) -> Option<Vec<f64>> {
+/// Raw and deserialized pieces may have arbitrary ranges. Only cache a proof
+/// for the current immutable ranges; a NaN endpoint fails either comparison.
+fn pieces_are_ordered(polynomials: &[(Range<f64>, Polynomial)], order: &OnceLock<bool>) -> bool {
+    *order.get_or_init(|| {
+        let mut previous_end = f64::NEG_INFINITY;
+        polynomials.iter().all(|(r, _)| {
+            let ordered = previous_end <= r.start && r.start <= r.end;
+            previous_end = r.end;
+            ordered
+        })
+    })
+}
+
+/// For ordered, disjoint pieces the default `polynomial_at` selects the first
+/// piece ending strictly after the query, clamped to the last piece.
+fn eval_ordered_pieces(
+    polynomials: &[(Range<f64>, Polynomial)],
+    order: &OnceLock<bool>,
+    x: &[f64],
+) -> Option<Vec<f64>> {
+    if x.is_empty() {
+        return Some(Vec::new());
+    }
     let len = polynomials.len();
-    let ordered = len > 0
-        && x.len().saturating_mul(8) >= len
-        && polynomials.iter().all(|(r, _)| r.start <= r.end)
-        && polynomials.windows(2).all(|w| w[0].0.end <= w[1].0.start);
-    if !ordered {
+    if len == 0
+        || (x.len().saturating_mul(8) < len && order.get().is_none())
+        || !pieces_are_ordered(polynomials, order)
+    {
         return None;
     }
 
-    let locate = |t: f64| {
-        polynomials
-            .partition_point(|(r, _)| !(t < r.end))
-            .min(len - 1)
-    };
-    if !x.windows(2).all(|w| w[0] <= w[1]) {
+    // The last piece is always the extrapolation fallback, so search only
+    // preceding pieces. A NaN query must select the last piece as well.
+    let search = &polynomials[..len - 1];
+    let locate = |t: f64| search.partition_point(|(r, _)| !(t < r.end));
+    if x.len() < 8 || !x.windows(2).all(|w| w[0] <= w[1]) {
         return Some(
             x.iter()
                 .map(|&t| polynomials[locate(t)].1.eval(t))
@@ -386,20 +401,22 @@ fn eval_ordered_pieces(polynomials: &[(Range<f64>, Polynomial)], x: &[f64]) -> O
         );
     }
 
-    // Nondecreasing queries: advance the piece index monotonically.
-    let fits = |i: usize, t: f64| {
-        (i == 0 || !(t < polynomials[i - 1].0.end)) && (i + 1 == len || t < polynomials[i].0.end)
-    };
-    let mut idx = 0;
+    let mut idx = locate(x[0]);
     Some(
         x.iter()
             .map(|&t| {
-                if !fits(idx, t) {
-                    idx = if idx + 1 < len && fits(idx + 1, t) {
-                        idx + 1
-                    } else {
-                        locate(t)
-                    };
+                if idx < search.len() && !(t < search[idx].0.end) {
+                    idx += 1;
+                    if idx < search.len() && !(t < search[idx].0.end) {
+                        // Sparse sorted queries often skip a few pieces. Bound
+                        // the search locally before falling back to a full lookup.
+                        let hi = (idx + 7).min(search.len());
+                        idx = if hi == search.len() || t < search[hi].0.end {
+                            idx + 1 + search[idx + 1..hi].partition_point(|(r, _)| !(t < r.end))
+                        } else {
+                            locate(t)
+                        };
+                    }
                 }
                 polynomials[idx].1.eval(t)
             })
@@ -503,7 +520,7 @@ pub fn cubic_hermite_spline(
 ///     Ok(())
 /// }
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(
     feature = "rkyv",
@@ -511,6 +528,17 @@ pub fn cubic_hermite_spline(
 )]
 pub struct CubicSpline {
     polynomials: Vec<(Range<f64>, Polynomial)>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[cfg_attr(feature = "rkyv", rkyv(with = rkyv::with::Skip))]
+    order: OnceLock<bool>,
+}
+
+impl std::fmt::Debug for CubicSpline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CubicSpline")
+            .field("polynomials", &self.polynomials)
+            .finish()
+    }
 }
 
 impl PolynomialSpline for CubicSpline {
@@ -519,7 +547,7 @@ impl PolynomialSpline for CubicSpline {
     }
 
     fn eval_polynomials(&self, x: &[f64]) -> Vec<f64> {
-        eval_ordered_pieces(&self.polynomials, x)
+        eval_ordered_pieces(&self.polynomials, &self.order, x)
             .unwrap_or_else(|| x.iter().map(|&t| self.polynomial_at(t).eval(t)).collect())
     }
 }
@@ -589,6 +617,7 @@ impl CubicSpline {
         let polynomials = CubicSpline::cubic_spline(node_x, node_y)?;
         Ok(CubicSpline {
             polynomials: zip_range(node_x, &polynomials),
+            order: OnceLock::from(true),
         })
     }
 
@@ -691,6 +720,8 @@ impl CubicSpline {
             &CubicSpline::cubic_spline(&ext_node_x, &ext_node_y)?,
         );
 
+        // The translated ranges start at the old final endpoint and adding
+        // the same finite offset preserves their nondecreasing order.
         self.polynomials
             .extend(polynomials.into_iter().map(|(r, p)| {
                 (
@@ -717,7 +748,10 @@ impl From<CubicSpline> for Vec<Polynomial> {
 
 impl From<Vec<(Range<f64>, Polynomial)>> for CubicSpline {
     fn from(polynomials: Vec<(Range<f64>, Polynomial)>) -> Self {
-        CubicSpline { polynomials }
+        Self {
+            polynomials,
+            order: OnceLock::new(),
+        }
     }
 }
 
@@ -759,14 +793,19 @@ impl Calculus for CubicSpline {
     }
 
     fn integrate<T: Into<f64> + Copy>(&self, interval: (T, T)) -> f64 {
-        integrate_pieces(&self.polynomials, interval.0.into(), interval.1.into())
+        integrate_pieces(
+            &self.polynomials,
+            &self.order,
+            interval.0.into(),
+            interval.1.into(),
+        )
     }
 }
 
 // =============================================================================
 // Cubic Hermite Spline
 // =============================================================================
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(
     feature = "rkyv",
@@ -774,6 +813,17 @@ impl Calculus for CubicSpline {
 )]
 pub struct CubicHermiteSpline {
     polynomials: Vec<(Range<f64>, Polynomial)>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[cfg_attr(feature = "rkyv", rkyv(with = rkyv::with::Skip))]
+    order: OnceLock<bool>,
+}
+
+impl std::fmt::Debug for CubicHermiteSpline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CubicHermiteSpline")
+            .field("polynomials", &self.polynomials)
+            .finish()
+    }
 }
 
 impl PolynomialSpline for CubicHermiteSpline {
@@ -782,7 +832,7 @@ impl PolynomialSpline for CubicHermiteSpline {
     }
 
     fn eval_polynomials(&self, x: &[f64]) -> Vec<f64> {
-        eval_ordered_pieces(&self.polynomials, x)
+        eval_ordered_pieces(&self.polynomials, &self.order, x)
             .unwrap_or_else(|| x.iter().map(|&t| self.polynomial_at(t).eval(t)).collect())
     }
 }
@@ -818,6 +868,7 @@ impl CubicHermiteSpline {
 
         Ok(CubicHermiteSpline {
             polynomials: r.into_iter().zip(u).collect(),
+            order: OnceLock::from(true),
         })
     }
 
@@ -849,7 +900,10 @@ impl From<CubicHermiteSpline> for Vec<Polynomial> {
 
 impl From<Vec<(Range<f64>, Polynomial)>> for CubicHermiteSpline {
     fn from(polynomials: Vec<(Range<f64>, Polynomial)>) -> Self {
-        CubicHermiteSpline { polynomials }
+        Self {
+            polynomials,
+            order: OnceLock::new(),
+        }
     }
 }
 
@@ -891,7 +945,12 @@ impl Calculus for CubicHermiteSpline {
     }
 
     fn integrate<T: Into<f64> + Copy>(&self, interval: (T, T)) -> f64 {
-        integrate_pieces(&self.polynomials, interval.0.into(), interval.1.into())
+        integrate_pieces(
+            &self.polynomials,
+            &self.order,
+            interval.0.into(),
+            interval.1.into(),
+        )
     }
 }
 
@@ -1452,22 +1511,49 @@ impl Spline<(f64, f64)> for BSpline {
 }
 
 /// Integrate piecewise polynomials over `interval`, with `integrate((b, a)) = -integrate((a, b))`.
-fn integrate_pieces(polynomials: &[(Range<f64>, Polynomial)], a: f64, b: f64) -> f64 {
+fn integrate_pieces(
+    polynomials: &[(Range<f64>, Polynomial)],
+    order: &OnceLock<bool>,
+    a: f64,
+    b: f64,
+) -> f64 {
     if a > b {
-        return -integrate_pieces(polynomials, b, a);
+        return -integrate_pieces(polynomials, order, b, a);
     }
-    let mut s = 0f64;
-    for (r, p) in polynomials.iter() {
+
+    let mut pieces = polynomials.iter();
+    let mut sum = 0.;
+    for (r, p) in pieces.by_ref() {
+        if r.start > b {
+            return sum;
+        }
+        if r.end < a {
+            // Search only after encountering a prefix the original loop
+            // would skip. Keep touching pieces, even with zero width:
+            // their integral can still contribute a NaN.
+            let tail = pieces.as_slice();
+            let start = if tail.len() >= 31 && pieces_are_ordered(polynomials, order) {
+                tail.partition_point(|(r, _)| r.end < a)
+            } else {
+                0
+            };
+            return integrate_tail(&tail[start..], a, b, sum);
+        }
+        sum += p.integrate((r.start.max(a), r.end.min(b)));
+    }
+    sum
+}
+
+#[inline(never)]
+fn integrate_tail(polynomials: &[(Range<f64>, Polynomial)], a: f64, b: f64, mut sum: f64) -> f64 {
+    for (r, p) in polynomials {
         if r.start > b {
             break;
         } else if r.end < a {
             continue;
         } else {
-            // r.start <= b, r.end >= a
-            let x = r.start.max(a);
-            let y = r.end.min(b);
-            s += p.integrate((x, y));
+            sum += p.integrate((r.start.max(a), r.end.min(b)));
         }
     }
-    s
+    sum
 }

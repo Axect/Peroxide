@@ -120,6 +120,131 @@ fn piecewise_integrate_is_antisymmetric_across_pieces() {
     assert_close(cs.integrate((0.5, 4.5)), split, 1e-14);
 }
 
+fn reference_piece_integral(pieces: &[(std::ops::Range<f64>, Polynomial)], a: f64, b: f64) -> f64 {
+    if a > b {
+        return -reference_piece_integral(pieces, b, a);
+    }
+    let mut sum = 0.0;
+    for (r, p) in pieces {
+        if r.start > b {
+            break;
+        }
+        if !(r.end < a) {
+            sum += p.integrate((r.start.max(a), r.end.min(b)));
+        }
+    }
+    sum
+}
+
+fn assert_piece_integrals(s: &(impl PolynomialSpline + Calculus)) {
+    let pieces = s.get_ranged_polynomials();
+    for (a, b) in [
+        (124.25, 126.5),  // narrow suffix
+        (126.5, 124.25),  // reversed suffix
+        (-1.0, 130.0),    // full span
+        (123.25, 123.75), // gap
+        (124.0, 125.0),   // touching pieces
+        (124.0, 124.0),   // zero width at a join
+        (200.0, 201.0),
+        (201.0, 200.0), // signed zero on a reversed miss
+        (f64::NEG_INFINITY, f64::INFINITY),
+        (124.0, f64::INFINITY),
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NAN, 126.5),
+        (124.25, f64::NAN),
+        (f64::NAN, f64::NAN),
+    ] {
+        let expected = reference_piece_integral(pieces, a, b);
+        let got = s.integrate((a, b));
+        assert!(
+            got.to_bits() == expected.to_bits() || (got.is_nan() && expected.is_nan()),
+            "{:?}..{:?}: got {:?}, expected {:?}",
+            a,
+            b,
+            got,
+            expected
+        );
+    }
+}
+
+#[test]
+fn cubic_piece_lookup_matches_legacy_for_raw_ranges() {
+    let p = |i| Polynomial::new(vec![0.25, i as f64]);
+    let mut pieces: Vec<_> = (0..128)
+        .map(|i| (i as f64..i as f64 + 0.25, p(i)))
+        .collect();
+    pieces[0].0.start = f64::NEG_INFINITY;
+    pieces[122].0 = 122.0..122.0;
+    pieces[123] = (123.0..124.0, Polynomial::new(vec![f64::INFINITY]));
+    pieces[127].0.end = f64::INFINITY;
+
+    let mut nonordered = pieces.clone();
+    nonordered[1].0 = 129.0..130.0; // historical early break before the suffix
+    let mut overlapping = pieces.clone();
+    overlapping[120].0.end = 126.0;
+    let mut reversed = pieces.clone();
+    reversed[121].0 = 121.5..121.0;
+    let mut nonfinite = pieces.clone();
+    nonfinite[0].0.start = f64::NAN;
+    nonfinite[119].0.end = f64::NAN;
+
+    let mut q: Vec<_> = (0..512).map(|i| i as f64 * 0.25).collect();
+    q.extend([
+        124.0,
+        0.0,
+        126.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ]);
+    for ranges in [
+        pieces,
+        nonordered,
+        overlapping,
+        reversed,
+        nonfinite,
+        vec![(0.0..1.0, p(1))],
+    ] {
+        let cs = CubicSpline::from(ranges.clone());
+        let ch = CubicHermiteSpline::from(ranges);
+        assert_batch_matches_pointwise(&cs, &[124.0]); // short, before cache initialization
+        assert_batch_matches_pointwise(&ch, &[f64::NAN]);
+        assert_piece_integrals(&cs);
+        assert_piece_integrals(&ch);
+        assert_batch_matches_pointwise(&cs, &q);
+        assert_batch_matches_pointwise(&ch, &q);
+    }
+
+    let cs = CubicSpline::default();
+    let ch = CubicHermiteSpline::default();
+    assert_piece_integrals(&cs);
+    assert_piece_integrals(&ch);
+    assert!(cs.eval_vec(&[]).is_empty() && ch.eval_vec(&[]).is_empty());
+    assert!(std::panic::catch_unwind(|| cs.eval_vec(&[1.0])).is_err());
+    assert!(std::panic::catch_unwind(|| ch.eval_vec(&[1.0])).is_err());
+}
+
+#[test]
+fn cubic_piece_lookup_matches_legacy_after_extension_and_calculus() {
+    let x = seq(0, 124, 1);
+    let y: Vec<_> = x.iter().map(|t| t.sin()).collect();
+    let mut cs = cubic_spline(&x, &y).unwrap();
+    // Read the original range order before extending it.
+    assert_piece_integrals(&cs);
+    cs.extend_with_nodes(vec![125.0, 126.0, 128.0], vec![1.0, 0.0, -1.0])
+        .unwrap();
+    let ch = cubic_hermite_spline(&x, &y, Quadratic).unwrap();
+    let q = query_grid(120.0, 129.0, &[124.0, 125.0, 126.0, 128.0]);
+    for s in [&cs, &cs.clone(), &cs.derivative(), &cs.integral()] {
+        assert_piece_integrals(s);
+        assert_batch_matches_pointwise(s, &q);
+    }
+    for s in [&ch, &ch.clone(), &ch.derivative(), &ch.integral()] {
+        assert_piece_integrals(s);
+        assert_batch_matches_pointwise(s, &q);
+    }
+}
+
 // =============================================================================
 // B-Spline
 // =============================================================================
