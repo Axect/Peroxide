@@ -423,23 +423,30 @@ mod archive {
         collections::{HashMap, HashSet},
         convert::TryFrom,
     };
-    use zip::{write::FileOptions, CompressionMethod, ZipArchive, ZipWriter};
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
     // Not an .npy member: even a user column named exactly META cannot collide.
     const META: &str = "__peroxide_frame_v1__";
     const PREFIX: &str = "__peroxide_";
+    const ARRAY_EXT: &str = ".npy";
     const MAX_META: usize = 8 * 1024 * 1024;
+    const LEGACY_MAX_DIRECT_LABEL: usize = u16::MAX as usize - ARRAY_EXT.len();
+    // ZIP limits the combined central-directory header and name to 65535 bytes.
+    // Our headers have 46 fixed bytes and no extra fields or comment.
+    const MAX_DIRECT_LABEL: usize = LEGACY_MAX_DIRECT_LABEL - 46;
+
+    fn direct_label(name: &str) -> bool {
+        !name.is_empty()
+            && !name.contains(['/', '\\', '\0', ':'])
+            && !name.starts_with(PREFIX)
+            && !name.ends_with(ARRAY_EXT)
+    }
 
     fn key(name: &str, i: usize) -> String {
-        if name.is_empty()
-            || name.contains(['/', '\\', '\0', ':'])
-            || name.starts_with(PREFIX)
-            || name.ends_with(".npy")
-            || name.len() > 65531
-        {
-            format!("{PREFIX}{i}.npy")
+        if name.len() <= MAX_DIRECT_LABEL && direct_label(name) {
+            format!("{name}{ARRAY_EXT}")
         } else {
-            format!("{name}.npy")
+            format!("{PREFIX}{i}{ARRAY_EXT}")
         }
     }
 
@@ -487,7 +494,8 @@ mod archive {
         /// `__peroxide_frame_v1__` member stores ordered labels and Rust type
         /// overrides and packed null masks (8 MiB maximum). NumPy sees the
         /// physical arrays, not the masks. Select array keys explicitly.
-        /// Empty, path-like, reserved and `.npy`-suffixed labels get indexed keys.
+        /// Empty, path-like, reserved and `.npy`-suffixed labels get indexed keys,
+        /// as do labels longer than 65,485 UTF-8 bytes.
         /// Headers must be unique. At most 512 MiB of uncompressed arrays including headers.
         /// ```no_run
         /// use peroxide::fuga::*;
@@ -545,14 +553,15 @@ mod archive {
                 }
             }
             let mut zip = ZipWriter::new(File::create(path)?);
-            let options = FileOptions::default().compression_method(CompressionMethod::Deflated);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             for (i, (name, s)) in self.ics.iter().zip(&self.data).enumerate() {
-                zip.start_file(key(name, i), options)?;
+                zip.start_file_with_options(options.name(key(name, i).as_bytes()))?;
                 let mut w = BufWriter::new(&mut zip);
                 write_series(&mut w, s, widths[i])?;
                 w.flush()?;
             }
-            zip.start_file(META, options)?;
+            zip.start_file_with_options(options.name(META.as_bytes()))?;
             zip.write_all(&meta)?;
             zip.finish()?;
             Ok(())
@@ -564,6 +573,8 @@ mod archive {
         /// types. Reject other members, duplicate names and oversized archives.
         pub fn read_npz(path: impl AsRef<Path>) -> Result<Self> {
             let mut zip = ZipArchive::new(File::open(path)?)?;
+            // ZIP indexes entries by name, so iteration alone cannot detect duplicates.
+            ensure!(!zip.has_duplicate_names(), "duplicate NPZ member");
             ensure!(zip.len() <= 65535, "too many NPZ members");
             let mut positions = HashMap::new();
             let mut order = Vec::new();
@@ -571,7 +582,7 @@ mod archive {
             let mut metadata = None;
             for i in 0..zip.len() {
                 let mut member = zip.by_index(i)?;
-                let name = std::str::from_utf8(member.name_raw())?.to_owned();
+                let name = std::str::from_utf8(member.name_raw())?;
                 ensure!(
                     matches!(
                         member.compression(),
@@ -580,10 +591,7 @@ mod archive {
                     "unsupported NPZ compression"
                 );
                 if name == META {
-                    ensure!(
-                        metadata.is_none() && member.size() <= MAX_META as u64,
-                        "invalid NPZ metadata"
-                    );
+                    ensure!(member.size() <= MAX_META as u64, "invalid NPZ metadata");
                     let mut buf = Vec::new();
                     let n = member.size();
                     (&mut member).take(n + 1).read_to_end(&mut buf)?;
@@ -592,12 +600,9 @@ mod archive {
                 } else {
                     ensure!(member.size() <= (MAX_BYTES - total) as u64, "oversized NPZ");
                     total += member.size() as usize;
-                    ensure!(
-                        positions.insert(name.clone(), i).is_none(),
-                        "duplicate NPZ member"
-                    );
+                    positions.insert(name.to_owned(), i);
                     order.push((
-                        name.strip_suffix(".npy")
+                        name.strip_suffix(ARRAY_EXT)
                             .context("not an NPY member")?
                             .to_owned(),
                         0,
@@ -617,6 +622,15 @@ mod archive {
                     ensure!(seen.insert(name), "duplicate NPZ label");
                     let pos = positions
                         .remove(&key(name, i))
+                        .or_else(|| {
+                            // Peroxide 0.46.0 allowed a longer direct member name.
+                            let legacy_lengths = MAX_DIRECT_LABEL + 1..=LEGACY_MAX_DIRECT_LABEL;
+                            if legacy_lengths.contains(&name.len()) && direct_label(name) {
+                                positions.remove(&format!("{name}{ARRAY_EXT}"))
+                            } else {
+                                None
+                            }
+                        })
                         .context("missing NPZ column")?;
                     let mask = if tag & 0x80 != 0 {
                         let rows = u32::from_le_bytes(bytes(&mut r)?) as usize;
