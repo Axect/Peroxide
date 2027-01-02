@@ -1,7 +1,7 @@
 //! Fixed-width FITS subset. All sizes and offsets are checked before decoding.
 use super::{
     DType::{self, *},
-    DTypeArray as A, DataFrame, Series, TypedVector,
+    DTypeArray as A, DataFrame, Series, TypedVector, Validity,
 };
 use crate::structure::matrix::{Matrix, Shape};
 use anyhow::{bail, ensure, Context, Result};
@@ -14,6 +14,7 @@ use std::{
 };
 
 const BLOCK: usize = 2880;
+const TABLE_CHUNK: usize = 64 << 10;
 const LIMIT: usize = 256 << 20;
 const MASK: &str = "PER_VALID";
 fn product(a: usize, b: usize) -> Result<usize> {
@@ -153,18 +154,25 @@ fn primary(file: &mut File) -> Result<Header> {
     }
     Ok(h)
 }
-fn payload(file: &mut File, size: usize) -> Result<Vec<u8>> {
+fn check_payload_size(file: &mut File, size: usize) -> Result<usize> {
     let padded = size.next_multiple_of(BLOCK);
     ensure!(
         file.metadata()?.len().checked_sub(file.stream_position()?) == Some(padded as u64),
         "Truncated FITS data or extra HDUs"
     );
-    let mut bytes = vec![0; padded];
+    Ok(padded - size)
+}
+
+fn check_padding(bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.iter().all(|&b| b == 0), "Invalid FITS data padding");
+    Ok(())
+}
+
+fn payload(file: &mut File, size: usize) -> Result<Vec<u8>> {
+    let padding = check_payload_size(file, size)?;
+    let mut bytes = vec![0; size + padding];
     file.read_exact(&mut bytes)?;
-    ensure!(
-        bytes[size..].iter().all(|&b| b == 0),
-        "Invalid FITS data padding"
-    );
+    check_padding(&bytes[size..])?;
     bytes.truncate(size);
     Ok(bytes)
 }
@@ -235,7 +243,7 @@ impl Matrix {
 struct Field {
     dtype: DType,
     width: usize,
-    null: Option<i128>,
+    null: Option<i64>,
 }
 impl Field {
     fn format(&self) -> (char, u64) {
@@ -336,7 +344,7 @@ impl Field {
                 _ => false,
             };
             ensure!(valid, "Invalid TNULL");
-            Some(value)
+            Some(i64::try_from(value)?)
         } else {
             None
         };
@@ -373,78 +381,146 @@ impl Field {
             A::Char(_) => unreachable!(),
         }
     }
-    fn decode(
+    fn allocate(&self, rows: usize) -> Series {
+        macro_rules! series {
+            ($($dtype:ident => $t:ty),+) => {
+                match self.dtype {
+                    $($dtype => Series::new(Vec::<$t>::with_capacity(rows)),)+
+                    Char => unreachable!(),
+                }
+            };
+        }
+        series!(
+            U8 => u8, I8 => i8, I16 => i16, U16 => u16, I32 => i32, U32 => u32,
+            I64 => i64, U64 => u64, ISIZE => isize, USIZE => usize,
+            F32 => f32, F64 => f64, Bool => bool, Str => String
+        )
+    }
+
+    fn decode_chunk(
         &self,
         bytes: &[u8],
         stride: usize,
         start: usize,
         mask: Option<usize>,
-    ) -> Result<Series> {
-        // Width and offsets are derived from the same validated schema as stride.
+        row_range: std::ops::Range<usize>,
+        s: &mut Series,
+    ) -> Result<()> {
+        // The output bitmap already describes the final length; append directly
+        // to the typed vector until all chunks have been decoded.
+        let validity = &mut s.validity;
+        let end = start + self.width;
         macro_rules! column {
-            ($t:ty,$b:ident,$value:expr) => {{
-                let mut s = Series::new(Vec::<$t>::with_capacity(bytes.len() / stride));
+            ($v:ident, $b:ident, $value:expr) => {
                 for (i, row) in bytes.chunks_exact(stride).enumerate() {
-                    let $b = &row[start..start + self.width];
-                    if mask.is_some_and(|m| row[m] == 0) || (self.dtype == Bool && $b[0] == 0) {
-                        s.push(<$t>::default());
-                        s.set_null(i);
+                    let cell = if mask.is_some_and(|m| row[m] == 0) {
+                        None
                     } else {
-                        s.push($value);
-                    }
+                        let $b = &row[start..end];
+                        $value
+                    };
+                    $v.push(cell.unwrap_or_else(|| {
+                        Validity::mark(validity, row_range.end, row_range.start + i);
+                        Default::default()
+                    }));
                 }
-                s
-            }};
+            };
         }
         macro_rules! integer {
-            ($raw:ty,$t:ty) => {{
-                let mut s = Series::new(Vec::<$t>::with_capacity(bytes.len() / stride));
-                let zero = self.format().1 as i128;
-                for (i, row) in bytes.chunks_exact(stride).enumerate() {
-                    let v =
-                        <$raw>::from_be_bytes(row[start..start + self.width].try_into()?) as i128;
-                    if mask.is_some_and(|m| row[m] == 0) || self.null == Some(v) {
-                        s.push(0 as $t);
-                        s.set_null(i);
+            ($v:ident, $raw:ty, $x:ident => $decode:expr) => {
+                column!($v, b, {
+                    let $x = <$raw>::from_be_bytes(b.try_into()?);
+                    if self.null == Some(i64::from($x)) {
+                        None
                     } else {
-                        s.push(<$t>::try_from(v + zero)?);
+                        Some($decode)
                     }
-                }
-                s
-            }};
+                })
+            };
         }
-        Ok(match self.dtype {
-            U8 => integer!(u8, u8),
-            I8 => integer!(i16, i8),
-            I16 => integer!(i16, i16),
-            U16 => integer!(i16, u16),
-            I32 => integer!(i32, i32),
-            U32 => integer!(i32, u32),
-            I64 => integer!(i64, i64),
-            U64 => integer!(i64, u64),
-            ISIZE => integer!(i64, isize),
-            USIZE => integer!(i64, usize),
-            F32 => column!(f32, b, f32::from_be_bytes(b.try_into()?)),
-            F64 => column!(f64, b, f64::from_be_bytes(b.try_into()?)),
-            Bool => column!(
-                bool,
+        // For unsigned FITS fields, adding TZERO to the signed on-disk value
+        // is equivalent to flipping its sign bit. TNULL tests the raw value.
+        match &mut s.values {
+            A::U8(v) => integer!(v, u8, x => x),
+            A::I8(v) => integer!(v, i16, x => i8::try_from(x)?),
+            A::I16(v) => integer!(v, i16, x => x),
+            A::U16(v) => integer!(v, i16, x => (x as u16) ^ (1 << 15)),
+            A::I32(v) => integer!(v, i32, x => x),
+            A::U32(v) => integer!(v, i32, x => (x as u32) ^ (1 << 31)),
+            A::I64(v) => integer!(v, i64, x => x),
+            A::U64(v) => integer!(v, i64, x => (x as u64) ^ (1 << 63)),
+            A::ISIZE(v) => integer!(v, i64, x => isize::try_from(x)?),
+            A::USIZE(v) => integer!(v, i64, x => usize::try_from((x as u64) ^ (1 << 63))?),
+            A::F32(v) => column!(v, b, Some(f32::from_be_bytes(b.try_into()?))),
+            A::F64(v) => column!(v, b, Some(f64::from_be_bytes(b.try_into()?))),
+            A::Bool(v) => column!(
+                v,
                 b,
                 match b[0] {
-                    b'T' => true,
-                    b'F' => false,
+                    0 => None,
+                    b'T' => Some(true),
+                    b'F' => Some(false),
                     _ => bail!("Invalid FITS logical"),
                 }
             ),
-            Str => column!(String, b, {
+            A::Str(v) => column!(v, b, {
                 let text = std::str::from_utf8(b)?
                     .trim_end_matches('\0')
                     .trim_end_matches(' ');
                 ensure!(printable(text), "Invalid FITS ASCII string");
-                text.to_owned()
+                Some(text.to_owned())
             }),
-            Char => unreachable!(),
-        })
+            A::Char(_) => unreachable!(),
+        }
+        Ok(())
     }
+}
+
+fn table_payload(
+    file: &mut File,
+    fields: &[Field],
+    rows: usize,
+    width: usize,
+    mask: bool,
+) -> Result<Vec<Series>> {
+    // layout has checked the stride and both allocation limits. Reject short
+    // files and extra HDUs before allocating any row or column storage.
+    let padding = check_payload_size(file, width * rows)?;
+    let mut data: Vec<_> = fields.iter().map(|f| f.allocate(rows)).collect();
+    let chunk_rows = (TABLE_CHUNK / width).max(1);
+    let mut bytes = vec![0; chunk_rows.min(rows) * width + padding];
+    let mask_start = width - fields.len();
+    let mut remaining = rows;
+    while remaining != 0 {
+        let n = remaining.min(chunk_rows);
+        let first = rows - remaining;
+        remaining -= n;
+        let len = n * width;
+        let nread = len + if remaining == 0 { padding } else { 0 };
+        file.read_exact(&mut bytes[..nread])?;
+        check_padding(&bytes[len..nread])?;
+        let body = &bytes[..len];
+        if mask {
+            ensure!(
+                body.chunks_exact(width)
+                    .all(|row| row[mask_start..].iter().all(|&b| b <= 1)),
+                "Invalid FITS validity byte"
+            );
+        }
+        let mut start = 0;
+        for (j, (f, s)) in fields.iter().zip(&mut data).enumerate() {
+            f.decode_chunk(
+                body,
+                width,
+                start,
+                mask.then_some(mask_start + j),
+                first..rows,
+                s,
+            )?;
+            start += f.width;
+        }
+    }
+    Ok(data)
 }
 
 impl DataFrame {
@@ -588,21 +664,7 @@ impl DataFrame {
         let rows = h.number("NAXIS2")?;
         let width = layout(&fields, mask, rows)?;
         ensure!(width == h.number("NAXIS1")?, "Wrong FITS row width");
-        let bytes = payload(&mut file, width * rows)?;
-        if mask {
-            ensure!(
-                bytes
-                    .chunks_exact(width)
-                    .all(|row| row[width - count..].iter().all(|&b| b <= 1)),
-                "Invalid FITS validity byte"
-            );
-        }
-        let mut data = Vec::with_capacity(count);
-        let mut pos = 0;
-        for (j, f) in fields.iter().enumerate() {
-            data.push(f.decode(&bytes, width, pos, mask.then(|| width - count + j))?);
-            pos += f.width;
-        }
+        let data = table_payload(&mut file, &fields, rows, width, mask)?;
         Ok(Self { data, ics })
     }
 }
