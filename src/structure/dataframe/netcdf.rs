@@ -1,5 +1,9 @@
 use super::{DTypeArray, DataFrame, Series, TypedVector};
+#[cfg(feature = "nc")]
+use anyhow::Context;
 use anyhow::{ensure, Result};
+#[cfg(feature = "nc")]
+use std::io::{Seek, SeekFrom};
 use std::{collections::HashSet, error::Error, fs::File, io::Read};
 
 #[cfg(feature = "nc")]
@@ -18,8 +22,8 @@ type NcResult<T> = std::result::Result<T, Box<dyn Error>>;
 /// missing requested names are errors. Reads limit decoded data to 1 GiB.
 ///
 /// `nc-native` reads CDF-1/2 and writes CDF-1 by default. `nc` (alias
-/// `netcdf`) links system libnetcdf, writes NetCDF-4, and reads classic and
-/// NetCDF-4 files. With both, classic signatures use the native reader.
+/// `netcdf`) links system libnetcdf, writes NetCDF-4, and reads local
+/// CDF-1/2/5 and NetCDF-4 files. With both, CDF-1/2 use the native reader.
 /// The C writer stores bool and byte-sized char as u8, usize/isize as
 /// u64/i64. Larger characters and embedded NULs in strings are rejected.
 ///
@@ -65,22 +69,68 @@ fn read(path: &str, names: Option<&[&str]>) -> Result<DataFrame> {
             ensure!(seen.insert(name), "duplicate variable: {name}");
         }
     }
-    let mut file = File::open(path)?;
+    // Open as a local path first. Pass the same absolute path to libnetcdf,
+    // not a relative name that it might interpret as a URL or mode selector.
+    #[cfg(feature = "nc")]
+    let path = std::path::absolute(path)?;
+    let mut file = File::open(&path)?;
     let mut magic = [0; 4];
     file.read_exact(&mut magic)?;
-    match &magic {
-        #[cfg(feature = "nc-native")]
-        b"CDF\x01" | b"CDF\x02" => classic::read(file, magic[3], names),
-        #[cfg(feature = "nc")]
-        b"\x89HDF" => {
-            file.read_exact(&mut magic)?;
-            ensure!(&magic == b"\r\n\x1a\n", "invalid HDF5 signature");
-            c::read(path, names)
-        }
-        #[cfg(all(feature = "nc", not(feature = "nc-native")))]
-        b"CDF\x01" | b"CDF\x02" => c::read(path, names),
-        _ => anyhow::bail!("unsupported NetCDF signature or disabled backend: {magic:?}"),
+
+    #[cfg(feature = "nc-native")]
+    if matches!(&magic, b"CDF\x01" | b"CDF\x02") {
+        return classic::read(file, magic[3], names);
     }
+    #[cfg(feature = "nc")]
+    if matches!(&magic, b"CDF\x01" | b"CDF\x02" | b"CDF\x05")
+        || has_hdf5_signature(&mut file, magic)?
+    {
+        // Libnetcdf can zero-pad a short classic header. Even an empty CDF-5
+        // needs magic, an 8-byte record count and three 12-byte list headers.
+        if &magic == b"CDF\x05" {
+            ensure!(file.metadata()?.len() >= 48, "truncated CDF-5 header");
+        }
+        return c::read(path.to_str().context("non-UTF-8 NetCDF path")?, names);
+    }
+    anyhow::bail!("unsupported NetCDF signature or disabled backend: {magic:?}")
+}
+
+#[cfg(feature = "nc")]
+fn has_hdf5_signature(file: &mut File, prefix: [u8; 4]) -> Result<bool> {
+    const SIGNATURE: [u8; 8] = *b"\x89HDF\r\n\x1a\n";
+    // Libnetcdf gives leading HDF4 magic priority over a later HDF5
+    // signature. Do not select its HDF4 backend, even with a later match.
+    if &prefix == b"\x0e\x03\x13\x01" {
+        return Ok(false);
+    }
+
+    let mut magic = [0; SIGNATURE.len()];
+    if prefix == SIGNATURE[..4] {
+        magic[..4].copy_from_slice(&prefix);
+        file.read_exact(&mut magic[4..])?;
+        if magic == SIGNATURE {
+            return Ok(true);
+        }
+    }
+
+    // HDF5 can start after a user block at 512, 1024, 2048, ... .
+    // Read only whole signatures within the file, with no offset overflow.
+    let last = file
+        .metadata()?
+        .len()
+        .saturating_sub(SIGNATURE.len() as u64);
+    for shift in 9..u64::BITS {
+        let offset = 1u64 << shift;
+        if offset > last {
+            break;
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut magic)?;
+        if magic == SIGNATURE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn valid_name(name: &str) -> bool {
