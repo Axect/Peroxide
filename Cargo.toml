@@ -79,15 +79,14 @@ rayon = { version = "1.10", optional = true }
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "katex-header.html"]
 features = [
+  "O3",
   "arrow-ipc",
-  "blas",
   "complex",
   "csv",
   "json",
   "nc-native",
   "npz",
   "fits",
-  "lapack",
   "num-complex",
   "parallel",
   "parquet",
