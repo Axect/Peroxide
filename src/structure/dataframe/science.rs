@@ -1,5 +1,7 @@
 use super::{DTypeArray, DataFrame, Series, TypedVector};
-use crate::statistics::stat::{cor, cov, OrderedStat, QType, Statistics};
+use crate::statistics::stat::{
+    cor, cov, prepared_quantiles, stable_mean, OrderedStat, QType, Statistics,
+};
 use crate::structure::matrix::{matrix, Matrix, Shape};
 use crate::traits::matrix::MatrixTrait;
 use anyhow::{ensure, Context, Result};
@@ -62,6 +64,36 @@ fn center_scale(v: &mut [f64]) -> Result<()> {
         *x /= scale;
     }
     Ok(())
+}
+
+fn mad_about(mut v: Vec<f64>, median: f64) -> Result<f64> {
+    for x in &mut v {
+        *x = finite((*x - median).abs())?;
+    }
+    finite(v.median())
+}
+
+struct CenteredSample {
+    values: Vec<f64>,
+    mean: f64,
+    sd: f64,
+}
+
+impl CenteredSample {
+    fn new(mut values: Vec<f64>) -> Result<Self> {
+        center_scale(&mut values)?;
+        let mean = values.mean();
+        let sd = values.sd() * ((values.len() - 1) as f64 / values.len() as f64).sqrt();
+        Ok(Self { values, mean, sd })
+    }
+
+    fn moment(&self, order: i32) -> Result<f64> {
+        finite(stable_mean(
+            self.values
+                .iter()
+                .map(|&x| ((x - self.mean) / self.sd).powi(order)),
+        ))
+    }
 }
 
 impl Series {
@@ -157,12 +189,9 @@ impl Series {
 
     /// Raw median absolute deviation about the median (no normal consistency factor).
     pub fn mad(&self) -> Result<f64> {
-        let mut v = self.sample()?.into_owned();
+        let v = self.sample()?.into_owned();
         let median = v.median();
-        for x in &mut v {
-            *x = finite((*x - median).abs())?;
-        }
-        finite(v.median())
+        mad_about(v, median)
     }
 
     /// Population standardized third central moment (no bias correction).
@@ -176,14 +205,7 @@ impl Series {
     }
 
     fn moment(&self, order: i32) -> Result<f64> {
-        let mut v = self.sample()?.into_owned();
-        center_scale(&mut v)?;
-        let mu = v.mean();
-        let sd = v.sd() * ((v.len() - 1) as f64 / v.len() as f64).sqrt();
-        for x in &mut v {
-            *x = ((*x - mu) / sd).powi(order);
-        }
-        finite(v.mean())
+        CenteredSample::new(self.sample()?.into_owned())?.moment(order)
     }
 
     /// Nonnegative relative weights. Skip null pairs and zero weights; require
@@ -403,15 +425,45 @@ impl DataFrame {
         use DescribeStat::*;
         self.validate()?;
         let mut labels = Vec::with_capacity(stats.len());
+        let mut quantile_count = 0;
+        let mut needs_median = false;
         for &stat in stats {
             labels.push(match stat {
+                Count => "count".to_owned(),
+                Mean => "mean".to_owned(),
+                Sd => "sd".to_owned(),
+                Min => "min".to_owned(),
+                Max => "max".to_owned(),
+                Median => {
+                    needs_median = true;
+                    "median".to_owned()
+                }
                 Quantile(q) => {
                     ensure!((0.0..=1.0).contains(&q), "Invalid probability");
+                    quantile_count += 1;
                     format!("quantile({})", q)
                 }
-                _ => format!("{:?}", stat).to_ascii_lowercase(),
+                Sem => "sem".to_owned(),
+                Mad => {
+                    needs_median = true;
+                    "mad".to_owned()
+                }
+                Skewness => "skewness".to_owned(),
+                Kurtosis => "kurtosis".to_owned(),
             });
         }
+        let needs_sample = stats.iter().any(|stat| !matches!(stat, Count));
+        let requests = (quantile_count + usize::from(needs_median) > 1).then(|| {
+            stats
+                .iter()
+                .filter_map(|stat| match *stat {
+                    Quantile(q) => Some((q, QType::Type7)),
+                    _ => None,
+                })
+                // MAD and Median share the Type 2 median, not a Type 7 request.
+                .chain(needs_median.then_some((0.5, QType::Type2)))
+                .collect::<Vec<_>>()
+        });
         let mut out = Self::new(vec![]);
         out.push("stat", Series::new(labels));
         for (name, s) in self.ics.iter().zip(&self.data) {
@@ -419,35 +471,70 @@ impl DataFrame {
                 continue;
             }
             ensure!(name != "stat", "Reserved summary column: stat");
-            let mut values = Vec::with_capacity(stats.len());
-            let sample = if stats.iter().any(|stat| !matches!(stat, Count)) {
-                Some(s.sample()?)
+            if !needs_sample {
+                let count = (s.len() - s.null_count()) as f64;
+                out.push(name, Series::new(vec![count; stats.len()]));
+                continue;
+            }
+            let v = s.sample()?;
+            let mut quantiles = requests
+                .as_ref()
+                .map(|r| prepared_quantiles(&v, r).into_iter());
+            let mut median = if needs_median {
+                quantiles.as_mut().and_then(|q| q.next_back())
             } else {
                 None
             };
+            let (mut mean, mut sd, mut min, mut max) = (None, None, None, None);
+            let (mut mad, mut centered) = (None, None);
+            let mut moments = [None, None];
+            let mut values = Vec::with_capacity(stats.len());
             for &stat in stats {
-                let Some(v) = &sample else {
-                    values.push((s.len() - s.null_count()) as f64);
-                    continue;
-                };
                 let value = match stat {
                     Count => v.len() as f64,
-                    Mean => v.mean(),
+                    Mean => *mean.get_or_insert_with(|| v.mean()),
                     Sd => {
                         ensure!(v.len() >= 2, "SD needs two observations");
-                        v.sd()
+                        *sd.get_or_insert_with(|| v.sd())
                     }
-                    Min => v.iter().copied().fold(f64::INFINITY, f64::min),
-                    Max => v.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                    Median => v.median(),
-                    Quantile(q) => v.quantile(q, QType::Type7),
+                    Min => {
+                        *min.get_or_insert_with(|| v.iter().copied().fold(f64::INFINITY, f64::min))
+                    }
+                    Max => *max
+                        .get_or_insert_with(|| v.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
+                    Median => *median.get_or_insert_with(|| v.median()),
+                    Quantile(q) => match &mut quantiles {
+                        Some(batch) => batch.next().unwrap(),
+                        None => v.quantile(q, QType::Type7),
+                    },
                     Sem => {
                         ensure!(v.len() >= 2, "SEM needs two observations");
-                        v.sd() / (v.len() as f64).sqrt()
+                        *sd.get_or_insert_with(|| v.sd()) / (v.len() as f64).sqrt()
                     }
-                    Mad => s.mad()?,
-                    Skewness => s.skewness()?,
-                    Kurtosis => s.kurtosis()?,
+                    Mad => match mad {
+                        Some(value) => value,
+                        None => {
+                            let center = *median.get_or_insert_with(|| v.median());
+                            let value = mad_about(v.to_vec(), center)?;
+                            mad = Some(value);
+                            value
+                        }
+                    },
+                    Skewness | Kurtosis => {
+                        let i = usize::from(matches!(stat, Kurtosis));
+                        match moments[i] {
+                            Some(value) => value,
+                            None => {
+                                if centered.is_none() {
+                                    centered = Some(CenteredSample::new(v.to_vec())?);
+                                }
+                                let moment = centered.as_ref().unwrap().moment(3 + i as i32)?;
+                                let value = if i == 0 { moment } else { moment - 3. };
+                                moments[i] = Some(value);
+                                value
+                            }
+                        }
+                    }
                 };
                 values.push(finite(value)?);
             }

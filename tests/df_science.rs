@@ -69,6 +69,165 @@ fn pairwise_rows_and_summary() -> anyhow::Result<()> {
 }
 
 #[test]
+fn summary_reuses_reductions_without_changing_request_order() -> anyhow::Result<()> {
+    for len in [8, 260] {
+        let sample: Vec<_> = (0..len)
+            .map(|i| 1e16 + ((37 * i % 53) as f64) * 2.)
+            .collect();
+        let series = Series::from_options(sample.iter().flat_map(|&x| [None, Some(x)]).collect());
+        let mut df = DataFrame::new(vec![series.clone()]);
+        df.set_header(vec!["x"]);
+        let summary = df.describe_with(&[
+            Quantile(0.9),
+            Sem,
+            Median,
+            Mad,
+            Sd,
+            Skewness,
+            Count,
+            Quantile(0.1),
+            Kurtosis,
+            Mean,
+            Quantile(0.9),
+            Sd,
+            Median,
+            Mad,
+            Kurtosis,
+            Skewness,
+        ])?;
+        assert_eq!(
+            summary["stat"].clone().into_vec::<String>()?,
+            [
+                "quantile(0.9)",
+                "sem",
+                "median",
+                "mad",
+                "sd",
+                "skewness",
+                "count",
+                "quantile(0.1)",
+                "kurtosis",
+                "mean",
+                "quantile(0.9)",
+                "sd",
+                "median",
+                "mad",
+                "kurtosis",
+                "skewness",
+            ]
+        );
+        let (p90, p10, median, mad) = (
+            series.quantile(0.9)?,
+            series.quantile(0.1)?,
+            series.median()?,
+            series.mad()?,
+        );
+        let (skewness, kurtosis) = (series.skewness()?, series.kurtosis()?);
+        let expected = [
+            p90,
+            series.sem()?,
+            median,
+            mad,
+            sample.sd(),
+            skewness,
+            len as f64,
+            p10,
+            kurtosis,
+            sample.mean(),
+            p90,
+            sample.sd(),
+            median,
+            mad,
+            kurtosis,
+            skewness,
+        ];
+        for (actual, expected) in summary["x"].to_f64_vec()?.into_iter().zip(expected) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn summary_quantiles_preserve_signed_zero_and_integer_conversion() -> anyhow::Result<()> {
+    let mut df = DataFrame::new(vec![
+        Series::from(vec![0., -0., 0., -0.]),
+        Series::from_options(vec![
+            Some(1u64 << 63),
+            None,
+            Some((1u64 << 63) + 2048),
+            None,
+        ]),
+    ]);
+    df.set_header(vec!["zeros", "integers"]);
+    let summary = df.describe_with(&[
+        Quantile(1.),
+        Quantile(0.),
+        Median,
+        Quantile(0.5),
+        Quantile(-0.),
+    ])?;
+    assert_eq!(
+        summary["zeros"]
+            .to_f64_vec()?
+            .into_iter()
+            .map(f64::to_bits)
+            .collect::<Vec<_>>(),
+        [0., -0., -0., -0., -0.].map(f64::to_bits)
+    );
+    let base = (1u64 << 63) as f64;
+    assert_eq!(
+        summary["integers"].to_f64_vec()?,
+        [base + 2048., base, base, base, base]
+    );
+    Ok(())
+}
+
+#[test]
+fn summary_count_bypasses_numeric_validation_but_other_stats_do_not() -> anyhow::Result<()> {
+    let mut df = DataFrame::new(vec![
+        Series::from_options(vec![None::<i32>]),
+        Series::from(vec![f64::NAN]),
+        Series::from(vec![u64::MAX]),
+    ]);
+    df.set_header(vec!["missing", "nan", "inexact"]);
+    let summary = df.describe_with(&[Count, Count])?;
+    assert_eq!(summary["missing"].to_f64_vec()?, [0., 0.]);
+    assert_eq!(summary["nan"].to_f64_vec()?, [1., 1.]);
+    assert_eq!(summary["inexact"].to_f64_vec()?, [1., 1.]);
+    assert_eq!(df.describe_with(&[])?.nrow(), 0);
+    assert_eq!(
+        df.describe_with(&[Median, Quantile(f64::NAN)])
+            .unwrap_err()
+            .to_string(),
+        "Invalid probability"
+    );
+    for name in ["missing", "nan", "inexact"] {
+        let single = DataFrame::new(vec![df[name].clone()]);
+        assert!(single
+            .describe_with(&[Count, Quantile(0.), Median])
+            .is_err());
+    }
+    let single = DataFrame::new(vec![Series::from(vec![1.])]);
+    for (stat, error) in [
+        (Sd, "SD needs two observations"),
+        (Sem, "SEM needs two observations"),
+        (Kurtosis, "Constant sample"),
+    ] {
+        assert_eq!(
+            single
+                .describe_with(&[stat, Quantile(0.75), Median])
+                .unwrap_err()
+                .to_string(),
+            error
+        );
+    }
+    let extreme = DataFrame::new(vec![Series::from(vec![f64::MAX, -f64::MAX, f64::MAX])]);
+    assert!(extreme.describe_with(&[Quantile(1.), Mad]).is_err());
+    Ok(())
+}
+
+#[test]
 fn ownership_and_matrix_layouts() -> anyhow::Result<()> {
     let v = vec![String::from("hi")];
     let ptr = v.as_ptr();
