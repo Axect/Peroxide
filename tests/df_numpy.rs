@@ -164,25 +164,60 @@ fn archive_names_types_and_ragged_lengths() -> anyhow::Result<()> {
     df.push("__peroxide_0", Series::new(vec!['한']));
     df.push("__peroxide_frame_v1__", Series::new(vec![isize::MIN]));
     df.push("한.npy", Series::new(Vec::<bool>::new()));
+    df.push("온도", Series::new(vec![-2i16, 5]));
     df.push("", Series::new(vec![1.0, 2.0, 3.0]));
     df.write_npz(&p)?;
     assert_eq!(DataFrame::read_npz(&p)?, df);
     df.ics[1] = df.ics[0].clone();
     assert!(df.write_npz(&p).is_err());
     use std::io::Write;
-    for names in [
-        ["x.npy", "x.npy"],
-        ["x.npy", "__peroxide_frame_v1__"],
-        ["x.npy", "bad.txt"],
-    ] {
+    for names in [["x.npy", "__peroxide_frame_v1__"], ["x.npy", "bad.txt"]] {
         let mut z = zip::ZipWriter::new(fs::File::create(&p)?);
         for name in names {
-            z.start_file(name, zip::write::FileOptions::default())?;
+            z.start_file(name, zip::write::SimpleFileOptions::default())?;
             z.write_all(&fixture(1, "|u1", "(1,)", &[1]))?;
         }
         z.finish()?;
         assert!(DataFrame::read_npz(&p).is_err());
     }
+    Ok(())
+}
+
+#[cfg(feature = "npz")]
+#[test]
+fn archive_rejects_duplicate_members() -> anyhow::Result<()> {
+    // Python zipfile with two writestr("x.npy", ...) calls, each deflating
+    // the same NumPy uint8 array [1]. The Rust ZIP writer refuses duplicates.
+    let duplicate = b"\
+        \x50\x4b\x03\x04\x14\x00\x00\x00\x08\x00\x00\x00\x21\x00\x7b\xb2\
+        \xa6\xc0\x48\x00\x00\x00\x81\x00\x00\x00\x05\x00\x00\x00\x78\x2e\
+        \x6e\x70\x79\x9b\xec\x17\xea\x1b\x10\xc9\xc8\x50\xc6\x50\xad\x9e\
+        \x92\x5a\x9c\x5c\xa4\x6e\xa5\xa0\x5e\x53\x6a\xa8\xae\xa3\xa0\x9e\
+        \x96\x5f\x54\x52\x94\x98\x17\x9f\x5f\x94\x92\x0a\x12\x77\x4b\xcc\
+        \x29\x4e\xd5\x51\x50\x2f\xce\x48\x2c\x48\x55\xb7\x52\xd0\x30\xd4\
+        \xd1\xd4\x51\xa8\x55\xa0\x00\x70\x31\x02\x00\x50\x4b\x03\x04\x14\
+        \x00\x00\x00\x08\x00\x00\x00\x21\x00\x7b\xb2\xa6\xc0\x48\x00\x00\
+        \x00\x81\x00\x00\x00\x05\x00\x00\x00\x78\x2e\x6e\x70\x79\x9b\xec\
+        \x17\xea\x1b\x10\xc9\xc8\x50\xc6\x50\xad\x9e\x92\x5a\x9c\x5c\xa4\
+        \x6e\xa5\xa0\x5e\x53\x6a\xa8\xae\xa3\xa0\x9e\x96\x5f\x54\x52\x94\
+        \x98\x17\x9f\x5f\x94\x92\x0a\x12\x77\x4b\xcc\x29\x4e\xd5\x51\x50\
+        \x2f\xce\x48\x2c\x48\x55\xb7\x52\xd0\x30\xd4\xd1\xd4\x51\xa8\x55\
+        \xa0\x00\x70\x31\x02\x00\x50\x4b\x01\x02\x14\x03\x14\x00\x00\x00\
+        \x08\x00\x00\x00\x21\x00\x7b\xb2\xa6\xc0\x48\x00\x00\x00\x81\x00\
+        \x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\
+        \x00\x00\x00\x00\x78\x2e\x6e\x70\x79\x50\x4b\x01\x02\x14\x03\x14\
+        \x00\x00\x00\x08\x00\x00\x00\x21\x00\x7b\xb2\xa6\xc0\x48\x00\x00\
+        \x00\x81\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x80\x01\x6b\x00\x00\x00\x78\x2e\x6e\x70\x79\x50\x4b\x05\x06\
+        \x00\x00\x00\x00\x02\x00\x02\x00\x66\x00\x00\x00\xd6\x00\x00\x00\
+        \x00\x00";
+    let dir = Scratch::new("duplicate");
+    let path = dir.0.join("duplicate.npz");
+    fs::write(&path, duplicate)?;
+    assert_eq!(
+        DataFrame::read_npz(&path).unwrap_err().to_string(),
+        "duplicate NPZ member"
+    );
     Ok(())
 }
 
@@ -204,7 +239,8 @@ for v in (1,2,3):
     with open(f'{v}.npy','wb') as f: np.lib.format.write_array(f,np.array(['λ𐀀','a'],dtype='>U2'),version=(v,0))
 np.save('m.npy',np.asfortranarray(np.arange(6,dtype='>f8').reshape(2,3)))
 np.save('z.npy',np.array([[1+2j,3-4j]],dtype='>c16'))
-for f in (np.savez,np.savez_compressed): f(f.__name__,z=np.array([5,-2],dtype='>i8'),a=np.array([True]),s=np.array([b'abc']))"#);
+for f in (np.savez,np.savez_compressed):
+    f(f.__name__,z=np.array([5,-2],dtype='>i8'),a=np.array([True]),s=np.array([b'abc']),온도=np.array([7],dtype='i2'))"#);
     let p = |name: &str| dir.0.join(name);
     for v in 1..=3 {
         let s = Series::read_npy(p(&format!("{v}.npy")))?;
@@ -220,8 +256,9 @@ for f in (np.savez,np.savez_compressed): f(f.__name__,z=np.array([5,-2],dtype='>
     z.write_npy(p("zr.npy"))?;
     for name in ["savez.npz", "savez_compressed.npz"] {
         let df = DataFrame::read_npz(p(name))?;
-        assert_eq!(df.column_names(), ["z", "a", "s"]);
+        assert_eq!(df.column_names(), ["z", "a", "s", "온도"]);
         assert_eq!(df["z"], Series::new(vec![5i64, -2]));
+        assert_eq!(df["온도"], Series::new(vec![7i16]));
         df.write_npz(p("r.npz"))?;
     }
     run(r#"import numpy as np
@@ -229,6 +266,7 @@ assert np.load('s.npy').tolist()==['λ𐀀','a']
 for name in 'mz': np.testing.assert_array_equal(np.load(name+'.npy'), np.load(name+'r.npy'))
 assert np.load('mr.npy').flags.f_contiguous
 with np.load('r.npz',allow_pickle=False) as d:
-    assert d['z'].tolist()==[5,-2] and d['a'].tolist()==[True] and d['s'].tolist()==['abc']"#);
+    assert d['z'].tolist()==[5,-2] and d['a'].tolist()==[True] and d['s'].tolist()==['abc']
+    assert d['온도'].dtype == np.dtype('<i2') and d['온도'].tolist() == [7]"#);
     Ok(())
 }

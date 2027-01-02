@@ -423,7 +423,7 @@ mod archive {
         collections::{HashMap, HashSet},
         convert::TryFrom,
     };
-    use zip::{write::FileOptions, CompressionMethod, ZipArchive, ZipWriter};
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
     // Not an .npy member: even a user column named exactly META cannot collide.
     const META: &str = "__peroxide_frame_v1__";
@@ -545,14 +545,15 @@ mod archive {
                 }
             }
             let mut zip = ZipWriter::new(File::create(path)?);
-            let options = FileOptions::default().compression_method(CompressionMethod::Deflated);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             for (i, (name, s)) in self.ics.iter().zip(&self.data).enumerate() {
-                zip.start_file(key(name, i), options)?;
+                zip.start_file_with_options(options.name(key(name, i).as_bytes()))?;
                 let mut w = BufWriter::new(&mut zip);
                 write_series(&mut w, s, widths[i])?;
                 w.flush()?;
             }
-            zip.start_file(META, options)?;
+            zip.start_file_with_options(options.name(META.as_bytes()))?;
             zip.write_all(&meta)?;
             zip.finish()?;
             Ok(())
@@ -564,6 +565,8 @@ mod archive {
         /// types. Reject other members, duplicate names and oversized archives.
         pub fn read_npz(path: impl AsRef<Path>) -> Result<Self> {
             let mut zip = ZipArchive::new(File::open(path)?)?;
+            // ZIP indexes entries by name, so iteration alone cannot detect duplicates.
+            ensure!(!zip.has_duplicate_names(), "duplicate NPZ member");
             ensure!(zip.len() <= 65535, "too many NPZ members");
             let mut positions = HashMap::new();
             let mut order = Vec::new();
@@ -571,7 +574,7 @@ mod archive {
             let mut metadata = None;
             for i in 0..zip.len() {
                 let mut member = zip.by_index(i)?;
-                let name = std::str::from_utf8(member.name_raw())?.to_owned();
+                let name = std::str::from_utf8(member.name_raw())?;
                 ensure!(
                     matches!(
                         member.compression(),
@@ -580,10 +583,7 @@ mod archive {
                     "unsupported NPZ compression"
                 );
                 if name == META {
-                    ensure!(
-                        metadata.is_none() && member.size() <= MAX_META as u64,
-                        "invalid NPZ metadata"
-                    );
+                    ensure!(member.size() <= MAX_META as u64, "invalid NPZ metadata");
                     let mut buf = Vec::new();
                     let n = member.size();
                     (&mut member).take(n + 1).read_to_end(&mut buf)?;
@@ -592,10 +592,7 @@ mod archive {
                 } else {
                     ensure!(member.size() <= (MAX_BYTES - total) as u64, "oversized NPZ");
                     total += member.size() as usize;
-                    ensure!(
-                        positions.insert(name.clone(), i).is_none(),
-                        "duplicate NPZ member"
-                    );
+                    positions.insert(name.to_owned(), i);
                     order.push((
                         name.strip_suffix(".npy")
                             .context("not an NPY member")?
