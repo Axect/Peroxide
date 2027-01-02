@@ -161,8 +161,10 @@
 //!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-csv-{}", std::process::id()));
 //!     #     std::fs::create_dir(&dir).expect("create doctest directory");
 //!     #     let dir = ScratchDir(dir);
-//!     #     let matrix_path = dir.0.join("matrix.csv");
-//!     #     let header_path = dir.0.join("header.csv");
+//!         let matrix_path = "matrix.csv";
+//!         let header_path = "header.csv";
+//!     #     let matrix_path = dir.0.join(matrix_path);
+//!     #     let header_path = dir.0.join(header_path);
 //!     #     let matrix_path = matrix_path.to_str().expect("UTF-8 temp path");
 //!     #     let header_path = header_path.to_str().expect("UTF-8 temp path");
 //!         let a = ml_matrix("1 2;3 4");
@@ -1575,7 +1577,8 @@ impl Matrix {
     /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-write-{}", std::process::id()));
     /// #     std::fs::create_dir(&dir)?;
     /// #     let dir = ScratchDir(dir);
-    /// #     let path = dir.0.join("matrix.csv");
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
     /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
     ///     a.write(path)?;
@@ -1615,7 +1618,8 @@ impl Matrix {
     /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-write-round-{}", std::process::id()));
     /// #     std::fs::create_dir(&dir)?;
     /// #     let dir = ScratchDir(dir);
-    /// #     let path = dir.0.join("matrix.csv");
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
     /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
     ///     a.write_round(path, 0)?;
@@ -1700,7 +1704,8 @@ impl Matrix {
     /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-read-{}", std::process::id()));
     /// #     std::fs::create_dir(&dir)?;
     /// #     let dir = ScratchDir(dir);
-    /// #     let path = dir.0.join("matrix.csv");
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
     /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
     ///     a.write_round(path, 0)?;

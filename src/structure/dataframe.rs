@@ -234,7 +234,8 @@
 //!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-dataframe-csv-{}", std::process::id()));
 //!     #     std::fs::create_dir(&dir)?;
 //!     #     let dir = ScratchDir(dir);
-//!     #     let path = dir.0.join("data.csv");
+//!         let path = "data.csv";
+//!     #     let path = dir.0.join(path);
 //!     #     let path = path.to_str().expect("UTF-8 temp path");
 //!         // Write CSV
 //!         let mut df = DataFrame::new(vec![]);
@@ -282,7 +283,8 @@
 //!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-dataframe-nc-{}", std::process::id()));
 //!     #     std::fs::create_dir(&dir)?;
 //!     #     let dir = ScratchDir(dir);
-//!     #     let path = dir.0.join("data.nc");
+//!         let path = "data.nc";
+//!     #     let path = dir.0.join(path);
 //!     #     let path = path.to_str().expect("UTF-8 temp path");
 //!         // Write netcdf
 //!         let mut df = DataFrame::new(vec![]);
@@ -329,7 +331,8 @@
 //!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-dataframe-parquet-{}", std::process::id()));
 //!     #     std::fs::create_dir(&dir)?;
 //!     #     let dir = ScratchDir(dir);
-//!     #     let path = dir.0.join("data.parquet");
+//!         let path = "data.parquet";
+//!     #     let path = dir.0.join(path);
 //!     #     let path = path.to_str().expect("UTF-8 temp path");
 //!         // Write parquet
 //!         let mut df = DataFrame::new(vec![]);
