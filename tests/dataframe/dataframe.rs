@@ -166,6 +166,8 @@ fn test_slice_beyond_end() {
     let s = df.slice(2, 100);
     assert_eq!(s.nrow(), 2);
     assert_eq!(s["x"], Series::new(vec![3, 4]));
+    assert_eq!(df.slice(2, usize::MAX), s);
+    assert_eq!(df.slice(usize::MAX, 1), df.head(0));
 }
 
 // =========================================================================
@@ -302,6 +304,69 @@ fn test_series_stats_non_numeric() {
 // =========================================================================
 // Phase 6: DataFrame Statistics
 // =========================================================================
+
+#[test]
+fn test_stats_empty_and_singleton() {
+    let empty = Series::new(Vec::<u64>::new());
+    assert_eq!(empty.sum().unwrap(), 0.0);
+    assert!(empty.mean().is_err());
+    assert!(empty.var().is_err());
+    assert!(empty.sd().is_err());
+    assert!(empty.min().is_err());
+    assert!(empty.max().is_err());
+    let mut df = DataFrame::new(vec![]);
+    df.push("empty", empty);
+    df.push("text", Series::new(Vec::<String>::new()));
+    assert_eq!(df.sum().column_names(), vec!["empty"]);
+    assert_eq!(df.mean().ncol(), 0);
+    assert_eq!(df.describe().column_names(), vec!["stat"]);
+
+    let one = Series::new(vec![42f32]);
+    assert!(one.var().is_err());
+    assert!(one.sd().is_err());
+    let mut df = DataFrame::new(vec![]);
+    df.push("one", one);
+    df.push("flag", Series::new(vec![false]));
+    assert_eq!(
+        df.describe()["one"],
+        Series::new(vec![1., 42., 0., 42., 42.])
+    );
+    assert_eq!(df.mean().column_names(), vec!["one"]);
+}
+
+#[test]
+fn test_stats_extremes_and_cancellation() {
+    let ints = Series::new(vec![i64::MAX, 1, i64::MIN]);
+    assert_eq!(ints.min().unwrap(), Scalar::new(i64::MIN));
+    assert_eq!(ints.max().unwrap(), Scalar::new(i64::MAX));
+    assert_eq!(ints.sum().unwrap(), 0.);
+    assert_eq!(ints.mean().unwrap(), 1. / 3.);
+    let floats = Series::new(vec![f64::MAX, f64::MAX]);
+    assert_eq!(floats.mean().unwrap(), f64::MAX);
+    assert_eq!(floats.sd().unwrap(), 0.);
+    let spread = Series::new(vec![-1e200, 1e200]);
+    assert!(spread.var().unwrap().is_infinite());
+    assert!(spread.sd().unwrap().is_finite());
+}
+
+#[test]
+fn test_stats_nonfinite_extrema() {
+    let x = Series::new(vec![-4., f64::NAN, 2.]);
+    assert_eq!(x.min().unwrap(), Scalar::new(2f64));
+    let mut df = DataFrame::new(vec![]);
+    df.push("x", x);
+    df.push("nan", Series::new(vec![f64::NAN; 3]));
+    df.push("inf", Series::new(vec![1., 2., f64::INFINITY]));
+    let desc = df.describe();
+    let x: &[f64] = desc["x"].as_slice();
+    assert!(x[1].is_nan() && x[2].is_nan());
+    assert_eq!(&x[3..], &[-4., 2.]);
+    let nan: &[f64] = desc["nan"].as_slice();
+    assert_eq!(&nan[3..], &[f64::INFINITY, f64::NEG_INFINITY]);
+    let inf: &[f64] = desc["inf"].as_slice();
+    assert_eq!(inf[1], f64::INFINITY);
+    assert!(inf[2].is_nan());
+}
 
 #[test]
 fn test_df_describe() {

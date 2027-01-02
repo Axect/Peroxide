@@ -1172,3 +1172,121 @@ fn test_taylor_series_sin_at_zero_jet5() {
     assert_close(y.taylor_coeff(4), 0.0);
     assert_close_eps(y.taylor_coeff(5), 1.0 / 120.0, 1e-15);
 }
+
+// --- division edge cases ---
+
+#[test]
+fn test_div_is_correctly_rounded() {
+    // x / y must not round through 1 / y.
+    let z = Jet::<1>::new(7.0, [5.0]) / 3.0;
+    assert_eq!(z.value(), 7.0 / 3.0);
+    assert_eq!(z.dx(), 5.0 / 3.0);
+    let w = Jet::<1>::new(7.0, [5.0]) / Jet::<1>::constant(3.0);
+    assert_eq!(w.value(), 7.0 / 3.0);
+    assert_eq!(w.dx(), 5.0 / 3.0);
+}
+
+#[test]
+fn test_div_by_subnormal_stays_finite() {
+    // 1 / 1e-310 overflows, but 1e-300 / 1e-310 = 1e10 is finite.
+    let a = Jet::<2>::new(1e-300, [1e-300, 0.0]);
+    let b = 1e-310;
+    let z = a / b;
+    assert_eq!(z.value(), 1e-300 / b);
+    assert_eq!(z.taylor_coeff(1), 1e-300 / b);
+    assert_eq!(z.taylor_coeff(2), 0.0);
+    let w = a / Jet::<2>::constant(b);
+    assert_eq!(w.value(), 1e-300 / b);
+    assert_eq!(w.taylor_coeff(1), 1e-300 / b);
+    assert_eq!(w.taylor_coeff(2), 0.0);
+}
+
+#[test]
+fn test_ln_at_subnormal_stays_finite() {
+    // d/dt ln(a(t)) = a'/a with a = 1e-310, a' = 1e-300.
+    let z = Jet::<1>::new(1e-310, [1e-300]).ln();
+    assert_eq!(z.dx(), 1e-300 / 1e-310);
+}
+
+// --- powi via binary exponentiation ---
+
+fn assert_rel(actual: f64, expected: f64, rel: f64) {
+    assert!(
+        (actual - expected).abs() <= rel * expected.abs(),
+        "actual = {:.17e}, expected = {:.17e}",
+        actual,
+        expected
+    );
+}
+
+#[test]
+fn test_powi_matches_binomial_coefficients() {
+    // (x + t)^n has Taylor coefficients C(n, k) x^(n-k), also for negative n.
+    let x0 = -1.3;
+    let x = Jet::<4>::var(x0);
+    for n in [-37, -8, -3, -1, 1, 2, 3, 6, 13, 64, 101] {
+        let y = x.powi(n);
+        let mut c = 1.0;
+        for k in 0..=4 {
+            assert_rel(y.taylor_coeff(k), c * x0.powi(n - k as i32), 1e-13);
+            c *= (n - k as i32) as f64 / (k + 1) as f64;
+        }
+    }
+}
+
+#[test]
+fn test_powi_zero_base() {
+    let y = Jet::<3>::var(0.0).powi(2);
+    assert_eq!(y.taylor_coeff(0), 0.0);
+    assert_eq!(y.taylor_coeff(1), 0.0);
+    assert_eq!(y.taylor_coeff(2), 1.0);
+    assert_eq!(y.taylor_coeff(3), 0.0);
+    assert_eq!(Jet::<1>::var(0.0).powi(5).taylor_coeff(1), 0.0);
+}
+
+#[test]
+fn negative_powers_delay_reciprocal_rounding() {
+    let a = 1. - 2f64.powi(-53);
+    let n = -1_048_576;
+    let y = Jet::<1>::var(a).powi(n);
+    let expected = (n as f64 * (a - 1.).ln_1p()).exp();
+    assert_rel(y.value(), expected, 1e-13);
+    assert_rel(y.dx(), n as f64 * expected / a, 1e-13);
+    let y = Jet::<1>::var(2f64.powi(512)).powi(-2);
+    assert_eq!(y.value(), f64::from_bits(1 << 50));
+    let tiny = Jet::<1>::new(2f64.powi(-500), [2f64.powi(-600)]).powi(-2);
+    assert_eq!(tiny.value(), 2f64.powi(1000));
+    assert_eq!(tiny.dx(), -2f64.powi(901));
+    let x = Jet::<2>::new(0.5, [2f64.powi(-400), 0.]);
+    let y = x.powi(-512);
+    assert_eq!(y.value(), 2f64.powi(512));
+    assert_eq!(y.dx(), -2f64.powi(122));
+    assert_eq!(y.taylor_coeff(2), 513. * 2f64.powi(-278));
+    let d = 2f64.powi(511);
+    let y = Jet::<2>::new(1., [d, 0.]).powi(-2);
+    assert_eq!(y.taylor_coeff(2), 3. * 2f64.powi(1022));
+    // The second coefficient of the positive power rounds to zero,
+    // even though the inverse power's coefficient is normal.
+    let x = Jet::<2>::new(0.75, [2f64.powi(-400), 0.]);
+    let y = x.powi(-1000);
+    let expected = 500500. * 2f64.powi(-800) * 0.75f64.powi(-1002);
+    assert_rel(y.taylor_coeff(2), expected, 2e-13);
+}
+
+#[test]
+fn test_powi_extreme_exponents() {
+    // (1 + t)^n: coefficients 1, n, n(n-1)/2.
+    let x = Jet::<2>::var(1.0);
+    for n in [i32::MIN, i32::MIN + 1, i32::MAX] {
+        let y = x.powi(n);
+        let nf = n as f64;
+        assert_eq!(y.value(), 1.0);
+        assert_eq!(y.dx(), nf);
+        assert_rel(y.taylor_coeff(2), nf * (nf - 1.0) / 2.0, 1e-15);
+    }
+    // Values that overflow or underflow follow f64::powi.
+    let y = Jet::<1>::var(2.0).powi(i32::MIN);
+    assert_eq!(y.value(), 2.0f64.powi(i32::MIN));
+    assert_eq!(y.dx(), 0.0);
+    assert_eq!(Jet::<1>::var(0.5).powi(i32::MIN).value(), f64::INFINITY);
+}

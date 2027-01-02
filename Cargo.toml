@@ -1,6 +1,6 @@
 [package]
 name = "peroxide"
-version = "0.45.0"
+version = "0.46.0"
 authors = ["axect <axect@outlook.kr>"]
 edition = "2018"
 description = "Rust comprehensive scientific computation library contains linear algebra, numerical analysis, statistics and machine learning tools with familiar syntax"
@@ -15,14 +15,25 @@ exclude = [
   "src/bin/",
   "benches/",
   "examples/",
-  "test_data/",
+  # Ship only the fixtures used by the NetCDF and linalg integration tests.
+  "/test_data/*",
+  "!/test_data/rand_mat/",
+  "/test_data/rand_mat/*",
+  "!/test_data/rand_mat/randmat_[5-9].nc",
+  "!/test_data/rand_mat/randmat_1[0-9].nc",
+  "!/test_data/rand_mat/randmat_20.nc",
   "peroxide-ad2",
   "outputs/",
   "paper/",
+  "/list.md",
 ]
 
 [badges]
 maintenance = { status = "actively-developed" }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
 
 [dev-dependencies]
 float-cmp = "0.10"
@@ -33,14 +44,13 @@ serde_json = "1.0"
 csv = { version = "1.3", optional = true, default-features = false }
 rand = { version = "0.9", features = ["small_rng"], optional = true }
 rand_distr = { version = "0.5", optional = true }
-order-stat = "0.1"
 puruspe = "0.4.5"
 matrixmultiply = { version = "0.3", features = ["threading"] }
 peroxide-ad = "0.3"
 peroxide-num = "0.1"
 anyhow = "1.0"
 paste = "1.0"
-netcdf = { version = "0.7", optional = true, default-features = false }
+zip = { version = "0.6.6", optional = true, default-features = false, features = ["deflate"] }
 pyo3 = { version = "0.29", optional = true, features = [
   "auto-initialize",
 ] }
@@ -53,10 +63,13 @@ lapack-src = { version = "0.13", optional = true, default-features = false }
 openblas-src = { version = "0.10", optional = true, default-features = false }
 serde = { version = "1.0", features = ["derive"], optional = true }
 rkyv = { version = "0.8", optional = true }
-json = { version = "0.12", optional = true }
-parquet = { version = "55", features = ["arrow", "snap"], optional = true }
-arrow = { version = "55", optional = true }
-indexmap = { version = "1", optional = true }
+serde_json = { version = "1.0", optional = true, features = ["preserve_order", "float_roundtrip"] }
+# Shared with serde_json/preserve_order, not needed by either Parquet profile.
+indexmap = { version = "2", optional = true }
+parquet = { version = "55", default-features = false, features = ["arrow", "snap"], optional = true }
+arrow-array = { version = "55", optional = true }
+arrow-schema = { version = "55", optional = true }
+arrow-ipc = { version = "55", optional = true, default-features = false }
 # Already used by puruspe. The deterministic core uses it for real convolution.
 num-complex = { version = "0.4", default-features = false }
 rustfft = { version = "6.4", optional = true }
@@ -66,17 +79,18 @@ rayon = { version = "1.10", optional = true }
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "katex-header.html"]
 features = [
-  "arrow",
-  "blas",
+  "O3",
+  "arrow-ipc",
   "complex",
   "csv",
-  "indexmap",
   "json",
-  "lapack",
+  "nc-native",
+  "npz",
+  "fits",
   "num-complex",
   "parallel",
   "parquet",
-  "pyo3",
+  "plot",
   "rayon",
   "rkyv",
   "serde",
@@ -119,9 +133,20 @@ O3-accelerate = ["O3", "blas-src/accelerate", "lapack-src/accelerate"]
 O3-mkl        = ["O3", "blas-src/intel-mkl-dynamic-parallel", "lapack-src/intel-mkl-dynamic-parallel"]
 O3-netlib     = ["O3", "blas-src/netlib",     "lapack-src/netlib"]
 plot = ["pyo3"]
-nc = ["netcdf"]
-parquet = ["dep:parquet", "arrow", "indexmap"]
+fits = []
+hdf5 = ["dep:cc", "dep:pkg-config"]
+nc-native = []
+nc = []
+netcdf = ["nc"]
+json = ["dep:serde_json", "indexmap"]
+arrow = ["dep:arrow-array", "dep:arrow-schema"]
+arrow-ipc = ["arrow", "dep:arrow-ipc"]
+# Uncompressed and Snappy only; the full feature restores all upstream codecs.
+parquet-lite = ["dep:parquet", "arrow"]
+parquet = ["parquet-lite", "parquet/default"]
 num-complex = ["num-complex/std"]
 rustfft = ["dep:rustfft", "complex"]
 complex = ["num-complex", "num-traits", "matrixmultiply/cgemm"]
 parallel = ["rayon"]
+npy = []
+npz = ["npy", "dep:zip"]

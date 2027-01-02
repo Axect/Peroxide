@@ -453,7 +453,7 @@ impl Printable for Scalar {
 
 impl Printable for Series {
     fn print(&self) {
-        self.values.print();
+        println!("{}", self);
     }
 }
 

@@ -117,7 +117,17 @@
 //!     df.print();
 //!
 //!     # #[cfg(feature="parquet")] {
-//!     df.write_parquet("example_data/test.parquet", SNAPPY).unwrap();
+//!     #     struct ScratchDir(std::path::PathBuf);
+//!     #     impl Drop for ScratchDir {
+//!     #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+//!     #     }
+//!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-prelude-fuga-parquet-{}", std::process::id()));
+//!     #     std::fs::create_dir(&dir).expect("create doctest directory");
+//!     #     let dir = ScratchDir(dir);
+//!     let path = "data.parquet";
+//!     #     let path = dir.0.join(path);
+//!     #     let path = path.to_str().expect("UTF-8 temp path");
+//!     df.write_parquet(path, SNAPPY).unwrap();
 //!     # }
 //! }
 //! ```
@@ -137,7 +147,17 @@
 //!     df.print();
 //!
 //!     # #[cfg(feature="parquet")] {
-//!     df.write_parquet("example_data/test.parquet").unwrap();
+//!     #     struct ScratchDir(std::path::PathBuf);
+//!     #     impl Drop for ScratchDir {
+//!     #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+//!     #     }
+//!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-prelude-parquet-{}", std::process::id()));
+//!     #     std::fs::create_dir(&dir).expect("create doctest directory");
+//!     #     let dir = ScratchDir(dir);
+//!     let path = "data.parquet";
+//!     #     let path = dir.0.join(path);
+//!     #     let path = path.to_str().expect("UTF-8 temp path");
+//!     df.write_parquet(path).unwrap();
 //!     # }
 //! }
 //! ```
@@ -164,13 +184,16 @@ pub use peroxide_num::{ExpLogOps, PowOps, TrigOps};
 
 pub use simpler::SimpleNorm;
 
+#[cfg(feature = "json")]
+pub use crate::structure::dataframe::JsonLayout;
 #[cfg(feature = "csv")]
 pub use crate::structure::dataframe::WithCSV;
 #[allow(unused_imports)]
 pub use crate::structure::{
     ad::*,
     dataframe::{
-        DType, DTypeArray, DTypeValue, DataFrame, Scalar, Series, TypedScalar, TypedVector,
+        Agg, AsofDirection, AsofTolerance, DType, DTypeArray, DTypeValue, DataFrame, DescribeStat,
+        GroupBy, PivotAgg, RankMethod, Scalar, Series, TypedScalar, TypedVector,
     },
     matrix::{
         combine, diag, gemm, gemv, gen_householder, inv_l, inv_u, matrix, ml_matrix, py_matrix,
@@ -180,7 +203,7 @@ pub use crate::structure::{
     vector::*,
 };
 
-#[cfg(feature = "nc")]
+#[cfg(any(feature = "nc", feature = "nc-native"))]
 pub use crate::structure::dataframe::WithNetCDF;
 
 #[cfg(feature = "complex")]
@@ -229,7 +252,7 @@ pub use simpler::{
 #[allow(unused_imports)]
 pub use crate::statistics::stat::Metric::*;
 
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 pub use simpler::SimpleParquet;
 
 #[cfg(feature = "plot")]

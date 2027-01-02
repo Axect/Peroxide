@@ -154,11 +154,24 @@
 //!     fn main() {
 //!     # #[cfg(feature="csv")]
 //!     # {
+//!     #     struct ScratchDir(std::path::PathBuf);
+//!     #     impl Drop for ScratchDir {
+//!     #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+//!     #     }
+//!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-csv-{}", std::process::id()));
+//!     #     std::fs::create_dir(&dir).expect("create doctest directory");
+//!     #     let dir = ScratchDir(dir);
+//!         let matrix_path = "matrix.csv";
+//!         let header_path = "header.csv";
+//!     #     let matrix_path = dir.0.join(matrix_path);
+//!     #     let header_path = dir.0.join(header_path);
+//!     #     let matrix_path = matrix_path.to_str().expect("UTF-8 temp path");
+//!     #     let header_path = header_path.to_str().expect("UTF-8 temp path");
 //!         let a = ml_matrix("1 2;3 4");
-//!         a.write("example_data/matrix.csv").expect("Can't write file");
+//!         a.write(matrix_path).expect("Can't write file");
 //!
 //!         let b = ml_matrix("1 2; 3 4; 5 6");
-//!         b.write_with_header("example_data/header.csv", vec!["odd", "even"])
+//!         b.write_with_header(header_path, vec!["odd", "even"])
 //!             .expect("Can't write header file");
 //!     # }
 //!         println!("Complete!")
@@ -604,15 +617,13 @@ use self::csv::{ReaderBuilder, StringRecord, WriterBuilder};
 
 #[cfg(feature = "O3")]
 extern crate blas;
-#[cfg(feature = "O3")]
-use blas::daxpy;
 #[cfg(feature = "parallel")]
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 pub use self::Shape::{Col, Row};
-use crate::numerical::eigen::{eigen, EigenMethod};
+use crate::numerical::eigen::jacobi_eigenvalues;
 #[cfg(feature = "O3")]
 use crate::structure::blas_lapack::{
     dgecon, dgemm, dgemv, dgeqrf, dgesvd, dgetrf, dgetri, dgetrs, dorgqr, dpotrf,
@@ -631,8 +642,8 @@ use crate::traits::{
 };
 #[allow(unused_imports)]
 use crate::util::{
-    low_level::{copy_vec_ptr, swap_vec_ptr},
-    non_macro::{cbind, eye, rbind, zeros},
+    low_level::swap_vec_ptr,
+    non_macro::{eye, zeros},
     useful::{nearly_eq, tab},
 };
 use peroxide_num::{ExpLogOps, Numeric, PowOps, TrigOps};
@@ -824,7 +835,8 @@ impl Matrix {
     /// assert_eq!(a.trace(), 5f64);
     /// ```
     pub fn trace(&self) -> f64 {
-        self.diag().iter().sum()
+        assert_eq!(self.row, self.col);
+        self.data.iter().step_by(self.col + 1).sum()
     }
 
     /// Matrix exponential
@@ -1069,15 +1081,55 @@ impl fmt::Display for Matrix {
 /// PartialEq implements
 impl PartialEq for Matrix {
     fn eq(&self, other: &Matrix) -> bool {
+        if self.shape() != other.shape() {
+            return false;
+        }
         if self.shape == other.shape {
             self.data
-                .clone()
-                .into_iter()
-                .zip(other.data.clone())
-                .all(|(x, y)| nearly_eq(x, y))
-                && self.row == other.row
+                .iter()
+                .zip(&other.data)
+                .all(|(&x, &y)| nearly_eq(x, y))
         } else {
-            self.eq(&other.change_shape())
+            self.iter()
+                .zip(other.iter())
+                .all(|(&x, &y)| nearly_eq(x, y))
+        }
+    }
+}
+
+// Change physical storage order without transposing the logical matrix.
+// Group nearby source rows so a wide stride does not repeatedly evict
+// cache lines before the next column can use them.
+pub(crate) fn reorder<T: Copy + Default>(src: &[T], outer: usize, inner: usize) -> Vec<T> {
+    if src.is_empty() || outer == 1 || inner == 1 {
+        return src.to_vec();
+    }
+    if outer.min(inner) < 16 || src.len() < 4096 {
+        let mut out = Vec::with_capacity(src.len());
+        for j in 0..inner {
+            out.extend((0..outer).map(|i| src[i * inner + j]));
+        }
+        return out;
+    }
+    let mut out = vec![T::default(); src.len()];
+    for first in (0..outer).step_by(32) {
+        let end = (first + 32).min(outer);
+        for (j, dst) in out.chunks_exact_mut(outer).enumerate() {
+            for (i, slot) in dst[first..end].iter_mut().enumerate() {
+                *slot = src[(first + i) * inner + j];
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn reorder_square<T>(data: &mut [T], n: usize) {
+    for base in (0..n).step_by(32) {
+        let end = (base + 32).min(n);
+        for j in base..n {
+            for i in base..end.min(j) {
+                data.swap(i * n + j, j * n + i);
+            }
         }
     }
 }
@@ -1141,22 +1193,12 @@ impl MatrixTrait for Matrix {
     /// assert_eq!(b.layout(), Col);
     /// ```
     fn change_shape(&self) -> Self {
-        // Compute offsets from coordinates. The modular permutation i * stride
-        // can overflow usize even when every matrix offset fits (e.g. wasm32).
         let (outer, inner, shape) = match self.shape {
             Row => (self.row, self.col, Col),
             Col => (self.col, self.row, Row),
         };
-        let mut data = Vec::with_capacity(self.data.len());
-        if !self.data.is_empty() {
-            for j in 0..inner {
-                for i in 0..outer {
-                    data.push(self.data[i * inner + j]);
-                }
-            }
-        }
         Self {
-            data,
+            data: reorder(&self.data, outer, inner),
             shape,
             row: self.row,
             col: self.col,
@@ -1177,7 +1219,13 @@ impl MatrixTrait for Matrix {
     /// assert_eq!(b.layout(), Col);
     /// ```
     fn change_shape_mut(&mut self) {
-        *self = self.change_shape();
+        if self.row == self.col {
+            reorder_square(&mut self.data, self.row);
+        } else if self.row.min(self.col) > 1 {
+            *self = self.change_shape();
+            return;
+        }
+        self.shape = if self.shape == Row { Col } else { Row };
     }
 
     /// Spread data(1D vector) to 2D formatted String
@@ -1223,9 +1271,9 @@ impl MatrixTrait for Matrix {
         }
 
         // Find maximum length of data
-        let sample = self.data.clone();
-        let mut space: usize = sample
-            .into_iter()
+        let mut space: usize = self
+            .data
+            .iter()
             .map(
                 |x| min(format!("{:.4}", x).len(), x.to_string().len()), // Choose minimum of approx vs normal
             )
@@ -1249,12 +1297,9 @@ impl MatrixTrait for Matrix {
             for j in 0..c {
                 let st1 = format!("{:.4}", self[(i, j)]); // Round at fourth position
                 let st2 = self[(i, j)].to_string(); // Normal string
-                let mut st = st2.clone();
 
                 // Select more small thing
-                if st1.len() < st2.len() {
-                    st = st1;
-                }
+                let st = if st1.len() < st2.len() { st1 } else { st2 };
 
                 result.push_str(&tab(&st, space));
             }
@@ -1282,11 +1327,16 @@ impl MatrixTrait for Matrix {
     /// ```
     fn col(&self, index: usize) -> Vec<f64> {
         assert!(index < self.col);
-        let mut container: Vec<f64> = vec![0f64; self.row];
-        for i in 0..self.row {
-            container[i] = self[(i, index)];
+        match self.shape {
+            Col => self.data[index * self.row..(index + 1) * self.row].to_vec(),
+            Row => self
+                .data
+                .iter()
+                .skip(index)
+                .step_by(self.col)
+                .copied()
+                .collect(),
         }
-        container
     }
 
     /// Extract Row
@@ -1304,11 +1354,16 @@ impl MatrixTrait for Matrix {
     /// ```
     fn row(&self, index: usize) -> Vec<f64> {
         assert!(index < self.row);
-        let mut container: Vec<f64> = vec![0f64; self.col];
-        for i in 0..self.col {
-            container[i] = self[(index, i)];
+        match self.shape {
+            Row => self.data[index * self.col..(index + 1) * self.col].to_vec(),
+            Col => self
+                .data
+                .iter()
+                .skip(index)
+                .step_by(self.row)
+                .copied()
+                .collect(),
         }
-        container
     }
 
     /// Extract diagonal components
@@ -1346,9 +1401,11 @@ impl MatrixTrait for Matrix {
     /// println!("{}", a); // [[1,3],[2,4]]
     /// ```
     fn transpose(&self) -> Self {
-        match self.shape {
-            Row => matrix(self.data.clone(), self.col, self.row, Col),
-            Col => matrix(self.data.clone(), self.col, self.row, Row),
+        Self {
+            data: self.data.clone(),
+            row: self.col,
+            col: self.row,
+            shape: if self.shape == Row { Col } else { Row },
         }
     }
 
@@ -1408,11 +1465,7 @@ impl MatrixTrait for Matrix {
     ///
     /// To send `Matrix` to `inline-python`
     fn to_vec(&self) -> Vec<Vec<f64>> {
-        let mut result = vec![vec![0f64; self.col]; self.row];
-        for (i, slot) in result.iter_mut().enumerate().take(self.row) {
-            *slot = self.row(i);
-        }
-        result
+        (0..self.row).map(|i| self.row(i)).collect()
     }
 
     fn to_diag(&self) -> Matrix {
@@ -1517,8 +1570,18 @@ impl Matrix {
     /// use peroxide::fuga::*;
     ///
     /// fn main() -> Result<(), Box<dyn Error>> {
+    /// #     struct ScratchDir(std::path::PathBuf);
+    /// #     impl Drop for ScratchDir {
+    /// #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    /// #     }
+    /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-write-{}", std::process::id()));
+    /// #     std::fs::create_dir(&dir)?;
+    /// #     let dir = ScratchDir(dir);
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
+    /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     a.write("example_data/test.csv")?;
+    ///     a.write(path)?;
     ///
     ///     Ok(())
     /// }
@@ -1548,8 +1611,18 @@ impl Matrix {
     /// use peroxide::fuga::*;
     ///
     /// fn main() -> Result<(), Box<dyn Error>> {
+    /// #     struct ScratchDir(std::path::PathBuf);
+    /// #     impl Drop for ScratchDir {
+    /// #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    /// #     }
+    /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-write-round-{}", std::process::id()));
+    /// #     std::fs::create_dir(&dir)?;
+    /// #     let dir = ScratchDir(dir);
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
+    /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     a.write_round("example_data/test.csv", 0)?;
+    ///     a.write_round(path, 0)?;
     ///
     ///     Ok(())
     /// }
@@ -1622,20 +1695,23 @@ impl Matrix {
     /// #[macro_use]
     /// extern crate peroxide;
     /// use peroxide::fuga::*;
-    /// use std::process;
     ///
     /// fn main() -> Result<(), Box<dyn Error>> {
+    /// #     struct ScratchDir(std::path::PathBuf);
+    /// #     impl Drop for ScratchDir {
+    /// #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    /// #     }
+    /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-read-{}", std::process::id()));
+    /// #     std::fs::create_dir(&dir)?;
+    /// #     let dir = ScratchDir(dir);
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
+    /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     a.write_round("example_data/test.csv", 0)?;
+    ///     a.write_round(path, 0)?;
     ///
-    ///     let b = Matrix::read("example_data/test.csv", false, ','); // header = false, delimiter = ','
-    ///     match b {
-    ///         Ok(mat) => println!("{}", mat),
-    ///         Err(err) => {
-    ///             println!("{}", err);
-    ///             process::exit(1);
-    ///         }
-    ///     }
+    ///     let b = Matrix::read(path, false, ',')?; // header = false, delimiter = ','
+    ///     println!("{}", b);
     ///
     ///     Ok(())
     /// }
@@ -1711,89 +1787,98 @@ impl Matrix {
 // =============================================================================
 // Mathematics for Matrix
 // =============================================================================
+
+/// Applies `f(x, y)` in place, where `x` runs over `out` and `y` over the elements of `rhs`
+/// in the same storage order as `out`.
+///
+/// `out` is stored in `rhs.shape` when `same_layout` holds, and in the opposite layout
+/// otherwise. The opposite layout is read with strides instead of copying `rhs`, in the
+/// element order of `rhs.change_shape().data`.
+fn zip_assign(out: &mut [f64], rhs: &Matrix, same_layout: bool, f: impl Fn(f64, f64) -> f64) {
+    if same_layout {
+        for (x, &y) in out.iter_mut().zip(&rhs.data) {
+            *x = f(*x, y);
+        }
+        return;
+    }
+    let (outer, inner) = storage_dims(rhs);
+    if out.is_empty() || outer == 0 {
+        return;
+    }
+    for (j, line) in out.chunks_exact_mut(outer).enumerate() {
+        for (x, &y) in line.iter_mut().zip(rhs.data[j..].iter().step_by(inner)) {
+            *x = f(*x, y);
+        }
+    }
+}
+
+/// New buffer holding `f(x, y)`, with `x` from `lhs` and `y` paired as in [`zip_assign`].
+fn zip_new(lhs: &[f64], rhs: &Matrix, same_layout: bool, f: impl Fn(f64, f64) -> f64) -> Vec<f64> {
+    if same_layout {
+        return lhs.iter().zip(&rhs.data).map(|(&x, &y)| f(x, y)).collect();
+    }
+    let (outer, inner) = storage_dims(rhs);
+    let mut out = Vec::with_capacity(lhs.len());
+    if lhs.is_empty() || outer == 0 {
+        return out;
+    }
+    for (j, line) in lhs.chunks_exact(outer).enumerate() {
+        out.extend(
+            line.iter()
+                .zip(rhs.data[j..].iter().step_by(inner))
+                .map(|(&x, &y)| f(x, y)),
+        );
+    }
+    out
+}
+
+/// Number of contiguous lines and their length in the storage of `m`
+fn storage_dims(m: &Matrix) -> (usize, usize) {
+    match m.shape {
+        Row => (m.row, m.col),
+        Col => (m.col, m.row),
+    }
+}
+
+/// Elementwise `f(lhs, rhs)` of two matrices with equal dimensions, reusing the buffer of `lhs`
+fn zip_owned(lhs: Matrix, rhs: &Matrix, f: impl Fn(f64, f64) -> f64) -> Matrix {
+    assert_eq!(lhs.row, rhs.row);
+    assert_eq!(lhs.col, rhs.col);
+    let mut lhs = lhs;
+    let same_layout = lhs.shape == rhs.shape;
+    zip_assign(&mut lhs.data, rhs, same_layout, f);
+    lhs
+}
+
+/// Elementwise `f(lhs, rhs)` of two matrices with equal dimensions, in the layout of `lhs`
+fn zip_ref(lhs: &Matrix, rhs: &Matrix, f: impl Fn(f64, f64) -> f64) -> Matrix {
+    assert_eq!(lhs.row, rhs.row);
+    assert_eq!(lhs.col, rhs.col);
+    let data = zip_new(&lhs.data, rhs, lhs.shape == rhs.shape, f);
+    matrix(data, lhs.row, lhs.col, lhs.shape)
+}
+
+/// Elementwise `f(x)` reusing the buffer of `m`
+fn map_owned(mut m: Matrix, f: impl Fn(f64) -> f64) -> Matrix {
+    for x in m.data.iter_mut() {
+        *x = f(*x);
+    }
+    m
+}
+
 impl Vector for Matrix {
     type Scalar = f64;
 
     fn add_vec(&self, other: &Self) -> Self {
-        assert_eq!(self.row, other.row);
-        assert_eq!(self.col, other.col);
-
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                if self.shape != other.shape {
-                    return self.add(&other.change_shape());
-                }
-                let x = &self.data;
-                let mut y = other.data.clone();
-                let n_i32 = x.len() as i32;
-                let a_f64 = 1f64;
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => {
-                let mut result = matrix(self.data.clone(), self.row, self.col, self.shape);
-                for i in 0..self.row {
-                    for j in 0..self.col {
-                        result[(i, j)] += other[(i, j)];
-                    }
-                }
-                result
-            }
-        }
+        zip_ref(self, other, |x, y| x + y)
     }
 
     fn sub_vec(&self, other: &Self) -> Self {
-        assert_eq!(self.row, other.row);
-        assert_eq!(self.col, other.col);
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                if self.shape != other.shape {
-                    return self.sub(&other.change_shape());
-                }
-                let x = &other.data;
-                let mut y = self.data.clone();
-                let n_i32 = x.len() as i32;
-                let a_f64 = -1f64;
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => {
-                let mut result = matrix(self.data.clone(), self.row, self.col, self.shape);
-                for i in 0..self.row {
-                    for j in 0..self.col {
-                        result[(i, j)] -= other[(i, j)];
-                    }
-                }
-                result
-            }
-        }
+        zip_ref(self, other, |x, y| x - y)
     }
 
     fn mul_scalar(&self, other: Self::Scalar) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let a_f64 = other;
-                let n_i32 = x.len() as i32;
-
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => {
-                let scalar = other;
-                self.fmap(|x| x * scalar)
-            }
-        }
+        self.fmap(|x| x * other)
     }
 }
 
@@ -1849,13 +1934,7 @@ impl Normed for Matrix {
     /// ```
     fn norm(&self, kind: Norm) -> f64 {
         match kind {
-            Norm::F => {
-                let mut s = 0f64;
-                for i in 0..self.data.len() {
-                    s += self.data[i].powi(2);
-                }
-                s.sqrt()
-            }
+            Norm::F => crate::structure::vector::euclidean_norm(&self.data),
             Norm::Lpq(p, q) => {
                 let mut s = 0f64;
                 for j in 0..self.col {
@@ -1876,8 +1955,16 @@ impl Normed for Matrix {
                     return scale;
                 }
                 let a = self.fmap(|x| x / scale);
-                let eig = eigen(&(&a.t() * &a), EigenMethod::Jacobi);
-                scale * eig.eigenvalue.norm(Norm::LInf).sqrt()
+                // A A^T and A^T A have the same nonzero eigenvalues. Keep
+                // the Jacobi problem and its workspace on the smaller axis.
+                let gram = if a.row < a.col {
+                    &a * &a.t()
+                } else {
+                    &a.t() * &a
+                };
+                // Only the largest eigenvalue is needed: skip eigenvectors and sorting.
+                let eig = jacobi_eigenvalues(gram);
+                scale * eig.norm(Norm::LInf).sqrt()
             }
             Norm::Lp(_) => unimplemented!(),
         }
@@ -1906,23 +1993,32 @@ impl ParallelNormed for Matrix {
     ///
     fn par_norm(&self, kind: Norm) -> f64 {
         match kind {
-            Norm::F => {
-                let mut s = 0f64;
-                for i in 0..self.data.len() {
-                    s += self.data[i].powi(2);
-                }
-                s.sqrt()
-            }
+            Norm::F => crate::structure::vector::euclidean_norm(&self.data),
             Norm::Lpq(p, q) => {
-                let s = (0..self.col)
-                    .into_par_iter()
-                    .map(|j| {
-                        let s_row = (0..self.row)
-                            .map(|i| self[(i, j)].abs().powf(p))
-                            .sum::<f64>();
-                        s_row.powf(q / p)
-                    })
-                    .sum::<f64>();
+                let column_term = |j| {
+                    // Same per-column summation order as indexing `self[(i, j)]`.
+                    let s_row = match self.shape {
+                        Col => self.data[j * self.row..(j + 1) * self.row]
+                            .iter()
+                            .map(|x| x.abs().powf(p))
+                            .sum::<f64>(),
+                        Row => self
+                            .data
+                            .iter()
+                            .skip(j)
+                            .step_by(self.col)
+                            .map(|x| x.abs().powf(p))
+                            .sum::<f64>(),
+                    };
+                    s_row.powf(q / p)
+                };
+                // Zero or one column cannot split. Multiple columns keep Rayon's
+                // reduction tree even in a one-worker pool.
+                let s = if self.col <= 1 {
+                    (0..self.col).map(column_term).sum::<f64>()
+                } else {
+                    (0..self.col).into_par_iter().map(column_term).sum::<f64>()
+                };
                 s.powf(1f64 / q)
             }
             Norm::L1 | Norm::LInf | Norm::L2 => self.norm(kind),
@@ -1937,9 +2033,42 @@ impl InnerProduct for Matrix {
         if self.shape == rhs.shape {
             self.data.dot(&rhs.data)
         } else {
-            self.data.dot(&rhs.change_shape().data)
+            #[cfg(feature = "O3")]
+            {
+                self.data.dot(&rhs.change_shape().data)
+            }
+            #[cfg(not(feature = "O3"))]
+            {
+                dot_transposed_layout(&self.data, rhs)
+            }
         }
     }
+}
+
+/// `xs.dot(&rhs.change_shape().data)` without materializing the reshaped copy.
+///
+/// Reads `rhs` in the opposite storage order and accumulates exactly as
+/// `dot_f64_unrolled`: eight interleaved partial sums over full chunks of eight,
+/// a sequential tail, and the same final reduction tree.
+#[cfg(not(feature = "O3"))]
+fn dot_transposed_layout(xs: &[f64], rhs: &Matrix) -> f64 {
+    let (outer, inner) = match rhs.shape {
+        Row => (rhs.row, rhs.col),
+        Col => (rhs.col, rhs.row),
+    };
+    let n = xs.len().min(rhs.data.len());
+    let full = n - n % 8;
+    let mut s = [0f64; 8];
+    let mut tail = 0f64;
+    let ys = (0..inner).flat_map(|j| (0..outer).map(move |i| rhs.data[i * inner + j]));
+    for (k, (&x, y)) in xs[..n].iter().zip(ys).enumerate() {
+        if k < full {
+            s[k % 8] += x * y;
+        } else {
+            tail += x * y;
+        }
+    }
+    (((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]))) + tail
 }
 
 /// Frobenius inner product in parallel
@@ -1955,74 +2084,143 @@ impl ParallelInnerProduct for Matrix {
 }
 
 /// Matrix as Linear operator for Vector
-#[allow(non_snake_case)]
 impl LinearOp<Vec<f64>, Vec<f64>> for Matrix {
     fn apply(&self, other: &Vec<f64>) -> Vec<f64> {
-        assert_eq!(self.col, other.len());
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = other;
-                let mut y = vec![0f64; self.row];
-                let A = &self.data;
-                let m_i32 = self.row as i32;
-                let n_i32 = self.col as i32;
-                match self.shape {
-                    Row => unsafe {
-                        dgemv(b'T', n_i32, m_i32, 1f64, A, n_i32, x, 1, 0f64, &mut y, 1);
-                    },
-                    Col => unsafe {
-                        dgemv(b'N', m_i32, n_i32, 1f64, A, m_i32, x, 1, 0f64, &mut y, 1);
-                    },
+        assert_eq!(self.col, other.len(), "gemv: b.len() must equal a.col");
+        let mut c = vec![0f64; self.row];
+        matvec::<true>(&self.data, self.shape == Row, 1., other, 0., &mut c);
+        c
+    }
+}
+
+// Preserve the layout previously produced by successive column and row binds.
+pub(crate) fn kron_data<M, T>(a: &M, b: &M, layout: Shape) -> (Vec<T>, usize, usize, Shape)
+where
+    M: MatrixTrait<Scalar = T>,
+    T: Copy + Mul<Output = T>,
+{
+    let (m, n) = a.shape();
+    let (p, q) = b.shape();
+    let rows = m.checked_mul(p).expect("Kronecker row count overflow");
+    let cols = n.checked_mul(q).expect("Kronecker column count overflow");
+    let size = rows.checked_mul(cols).expect("Kronecker size overflow");
+    let mut data = Vec::with_capacity(size);
+    let shape = if m == 1 && n == 1 {
+        layout
+    } else if m == 1 {
+        Col
+    } else {
+        Row
+    };
+    if size != 0 {
+        if shape == Col {
+            for j in 0..n {
+                let x = a[(0, j)];
+                for l in 0..q {
+                    data.extend((0..p).map(|k| x * b[(k, l)]));
                 }
-                y
             }
-            _ => {
-                let mut c = vec![0f64; self.row];
-                gemv(1f64, self, other, 0f64, &mut c);
-                c
+        } else {
+            for i in 0..m {
+                for k in 0..p {
+                    for j in 0..n {
+                        let x = a[(i, j)];
+                        if layout == Row {
+                            data.extend(b.as_slice()[k * q..(k + 1) * q].iter().map(|&y| x * y));
+                        } else {
+                            data.extend((0..q).map(|l| x * b[(k, l)]));
+                        }
+                    }
+                }
             }
         }
     }
+    (data, rows, cols, shape)
+}
+
+// Keep mixed-layout traversal out of the same-layout hot path.
+#[inline(never)]
+fn hadamard_mixed(lhs: &Matrix, rhs: &Matrix) -> Matrix {
+    let data = if lhs.row <= 1 || lhs.col <= 1 {
+        zip_new(&lhs.data, rhs, true, |x, y| x * y)
+    } else {
+        hadamard_mixed_data(lhs, rhs)
+    };
+    Matrix {
+        data,
+        row: lhs.row,
+        col: lhs.col,
+        shape: lhs.shape,
+    }
+}
+
+fn hadamard_mixed_data(lhs: &Matrix, rhs: &Matrix) -> Vec<f64> {
+    let (outer, inner) = storage_dims(rhs);
+    // Small operands or a short output stride favor reading RHS sequentially.
+    if lhs.data.len() < 256 || outer < 4 {
+        let mut out = vec![0.0; lhs.data.len()];
+        for (i, src) in rhs.data.chunks_exact(inner).enumerate() {
+            for (j, &y) in src.iter().enumerate() {
+                let k = j * outer + i;
+                out[k] = lhs.data[k] * y;
+            }
+        }
+        return out;
+    }
+
+    // For inputs larger than L1, strides of four 64-byte cache lines or
+    // multiples of that stride can concentrate reads in fewer sets. Reuse
+    // adjacent RHS values on the same visit in that case.
+    const WIDTH: usize = 4;
+    if lhs.data.len() >= 8192 && inner % (WIDTH * 8) == 0 {
+        return hadamard_grouped::<WIDTH>(&lhs.data, &rhs.data, outer, inner);
+    }
+    zip_new(&lhs.data, rhs, false, |x, y| x * y)
+}
+
+fn hadamard_grouped<const WIDTH: usize>(
+    lhs: &[f64],
+    rhs: &[f64],
+    outer: usize,
+    inner: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0; lhs.len()];
+    let group = WIDTH * outer;
+    for (block, (dst, lhs)) in out
+        .chunks_exact_mut(group)
+        .zip(lhs.chunks_exact(group))
+        .enumerate()
+    {
+        let first = block * WIDTH;
+        for (i, src) in rhs.chunks_exact(inner).enumerate() {
+            for (j, &y) in src[first..][..WIDTH].iter().enumerate() {
+                let k = j * outer + i;
+                dst[k] = lhs[k] * y;
+            }
+        }
+    }
+    out
 }
 
 impl MatrixProduct for Matrix {
     fn kronecker(&self, other: &Self) -> Self {
-        let r1 = self.row;
-        let c1 = self.col;
-
-        let mut result = self[(0, 0)] * other;
-
-        for j in 1..c1 {
-            let n = self[(0, j)] * other;
-            result = cbind(result, n).unwrap();
+        let (data, row, col, shape) = kron_data(self, other, other.shape);
+        Self {
+            data,
+            row,
+            col,
+            shape,
         }
-
-        for i in 1..r1 {
-            let mut m = self[(i, 0)] * other;
-            for j in 1..c1 {
-                let n = self[(i, j)] * other;
-                m = cbind(m, n).unwrap();
-            }
-            result = rbind(result, m).unwrap();
-        }
-        result
     }
 
     fn hadamard(&self, other: &Self) -> Matrix {
         assert_eq!(self.row, other.row);
         assert_eq!(self.col, other.col);
-
-        let r = self.row;
-        let c = self.col;
-
-        let mut m = matrix(vec![0f64; r * c], r, c, self.shape);
-        for i in 0..r {
-            for j in 0..c {
-                m[(i, j)] = self[(i, j)] * other[(i, j)]
-            }
+        if self.shape != other.shape {
+            return hadamard_mixed(self, other);
         }
-        m
+        let data = zip_new(&self.data, other, true, |x, y| x * y);
+        matrix(data, self.row, self.col, self.shape)
     }
 }
 
@@ -2071,34 +2269,7 @@ impl Add<Matrix> for Matrix {
     type Output = Self;
 
     fn add(self, other: Self) -> Self {
-        assert_eq!(&self.row, &other.row);
-        assert_eq!(&self.col, &other.col);
-
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                if self.shape != other.shape {
-                    return self.add(other.change_shape());
-                }
-                let x = &self.data;
-                let mut y = other.data.clone();
-                let n_i32 = x.len() as i32;
-                let a_f64 = 1f64;
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => {
-                let mut result = matrix(self.data.clone(), self.row, self.col, self.shape);
-                for i in 0..self.row {
-                    for j in 0..self.col {
-                        result[(i, j)] += other[(i, j)];
-                    }
-                }
-                result
-            }
-        }
+        zip_owned(self, &other, |x, y| x + y)
     }
 }
 
@@ -2129,19 +2300,8 @@ where
 {
     type Output = Self;
     fn add(self, other: T) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![other.into(); x.len()];
-                let n_i32 = x.len() as i32;
-                unsafe {
-                    daxpy(n_i32, 1f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x + other.into()),
-        }
+        let s = other.into();
+        map_owned(self, |x| x + s)
     }
 }
 
@@ -2152,19 +2312,8 @@ where
 {
     type Output = Matrix;
     fn add(self, other: T) -> Self::Output {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![other.into(); x.len()];
-                let n_i32 = x.len() as i32;
-                unsafe {
-                    daxpy(n_i32, 1f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x + other.into()),
-        }
+        let s = other.into();
+        self.fmap(|x| x + s)
     }
 }
 
@@ -2275,24 +2424,7 @@ impl Neg for Matrix {
     type Output = Self;
 
     fn neg(self) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let n_i32 = x.len() as i32;
-                unsafe {
-                    daxpy(n_i32, -1f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => matrix(
-                self.data.into_iter().map(|x: f64| -x).collect::<Vec<f64>>(),
-                self.row,
-                self.col,
-                self.shape,
-            ),
-        }
+        map_owned(self, |x| -x)
     }
 }
 
@@ -2301,28 +2433,7 @@ impl Neg for &Matrix {
     type Output = Matrix;
 
     fn neg(self) -> Self::Output {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let n_i32 = x.len() as i32;
-                unsafe {
-                    daxpy(n_i32, -1f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => matrix(
-                self.data
-                    .clone()
-                    .into_iter()
-                    .map(|x: f64| -x)
-                    .collect::<Vec<f64>>(),
-                self.row,
-                self.col,
-                self.shape,
-            ),
-        }
+        self.fmap(|x| -x)
     }
 }
 
@@ -2344,33 +2455,7 @@ impl Sub<Matrix> for Matrix {
     type Output = Self;
 
     fn sub(self, other: Self) -> Self {
-        assert_eq!(&self.row, &other.row);
-        assert_eq!(&self.col, &other.col);
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                if self.shape != other.shape {
-                    return self.sub(other.change_shape());
-                }
-                let x = &other.data;
-                let mut y = self.data.clone();
-                let n_i32 = x.len() as i32;
-                let a_f64 = -1f64;
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => {
-                let mut result = matrix(self.data.clone(), self.row, self.col, self.shape);
-                for i in 0..self.row {
-                    for j in 0..self.col {
-                        result[(i, j)] -= other[(i, j)];
-                    }
-                }
-                result
-            }
-        }
+        zip_owned(self, &other, |x, y| x - y)
     }
 }
 
@@ -2390,19 +2475,8 @@ where
     type Output = Self;
 
     fn sub(self, other: T) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let mut y = self.data;
-                let x = vec![other.into(); y.len()];
-                let n_i32 = y.len() as i32;
-                unsafe {
-                    daxpy(n_i32, -1f64, &x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x - other.into()),
-        }
+        let s = other.into();
+        map_owned(self, |x| x - s)
     }
 }
 
@@ -2414,19 +2488,8 @@ where
     type Output = Matrix;
 
     fn sub(self, other: T) -> Self::Output {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let mut y = self.data.clone();
-                let x = vec![other.into(); y.len()];
-                let n_i32 = y.len() as i32;
-                unsafe {
-                    daxpy(n_i32, -1f64, &x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x - other.into()),
-        }
+        let s = other.into();
+        self.fmap(|x| x - s)
     }
 }
 
@@ -2447,7 +2510,8 @@ impl Sub<Matrix> for f64 {
     type Output = Matrix;
 
     fn sub(self, other: Matrix) -> Matrix {
-        -other.sub(self)
+        // `-(x - s)` rather than `s - x` keeps the historical sign of zero results.
+        map_owned(other, |x| -(x - self))
     }
 }
 
@@ -2455,7 +2519,7 @@ impl<'a> Sub<&'a Matrix> for f64 {
     type Output = Matrix;
 
     fn sub(self, other: &'a Matrix) -> Self::Output {
-        -other.sub(self)
+        other.fmap(|x| -(x - self))
     }
 }
 
@@ -2463,7 +2527,7 @@ impl Sub<Matrix> for i32 {
     type Output = Matrix;
 
     fn sub(self, other: Matrix) -> Matrix {
-        -other.sub(self)
+        f64::from(self) - other
     }
 }
 
@@ -2471,7 +2535,7 @@ impl<'a> Sub<&'a Matrix> for i32 {
     type Output = Matrix;
 
     fn sub(self, other: &'a Matrix) -> Self::Output {
-        -other.sub(self)
+        f64::from(self) - other
     }
 }
 
@@ -2479,7 +2543,7 @@ impl Sub<Matrix> for usize {
     type Output = Matrix;
 
     fn sub(self, other: Matrix) -> Matrix {
-        -other.sub(self as f64)
+        self as f64 - other
     }
 }
 
@@ -2487,7 +2551,7 @@ impl<'a> Sub<&'a Matrix> for usize {
     type Output = Matrix;
 
     fn sub(self, other: &'a Matrix) -> Self::Output {
-        -other.sub(self as f64)
+        self as f64 - other
     }
 }
 
@@ -2499,21 +2563,7 @@ impl Mul<f64> for Matrix {
     type Output = Self;
 
     fn mul(self, other: f64) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let a_f64 = other;
-                let n_i32 = x.len() as i32;
-
-                unsafe {
-                    daxpy(n_i32, a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x * other),
-        }
+        map_owned(self, |x| x * other)
     }
 }
 
@@ -2705,7 +2755,7 @@ impl Mul<Matrix> for Vec<f64> {
     fn mul(self, other: Matrix) -> Self::Output {
         assert_eq!(self.len(), other.row);
         let mut c = vec![0f64; other.col];
-        gevm(1f64, &self, &other, 0f64, &mut c);
+        matvec::<true>(&other.data, other.shape == Col, 1., &self, 0., &mut c);
         c
     }
 }
@@ -2716,7 +2766,7 @@ impl<'b> Mul<&'b Matrix> for &Vec<f64> {
     fn mul(self, other: &'b Matrix) -> Self::Output {
         assert_eq!(self.len(), other.row);
         let mut c = vec![0f64; other.col];
-        gevm(1f64, self, other, 0f64, &mut c);
+        matvec::<true>(&other.data, other.shape == Col, 1., self, 0., &mut c);
         c
     }
 }
@@ -2729,21 +2779,7 @@ impl Div<f64> for Matrix {
     type Output = Self;
 
     fn div(self, other: f64) -> Self {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let a_f64 = other;
-                let n_i32 = x.len() as i32;
-
-                unsafe {
-                    daxpy(n_i32, 1f64 / a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x / other),
-        }
+        map_owned(self, |x| x / other)
     }
 }
 
@@ -2775,21 +2811,7 @@ impl Div<f64> for &Matrix {
     type Output = Matrix;
 
     fn div(self, other: f64) -> Self::Output {
-        match () {
-            #[cfg(feature = "O3")]
-            () => {
-                let x = &self.data;
-                let mut y = vec![0f64; x.len()];
-                let a_f64 = other;
-                let n_i32 = x.len() as i32;
-
-                unsafe {
-                    daxpy(n_i32, 1f64 / a_f64, x, 1, &mut y, 1);
-                }
-                matrix(y, self.row, self.col, self.shape)
-            }
-            _ => self.fmap(|x| x / other),
-        }
+        self.fmap(|x| x / other)
     }
 }
 
@@ -2894,12 +2916,7 @@ impl FPMatrix for Matrix {
         }
         match self.shape {
             Row => {
-                let new_data = self
-                    .data
-                    .clone()
-                    .into_iter()
-                    .take(n * self.col)
-                    .collect::<Vec<f64>>();
+                let new_data = self.data[..n * self.col].to_vec();
                 matrix(new_data, n, self.col, Row)
             }
             Col => {
@@ -2918,12 +2935,7 @@ impl FPMatrix for Matrix {
         }
         match self.shape {
             Col => {
-                let new_data = self
-                    .data
-                    .clone()
-                    .into_iter()
-                    .take(n * self.row)
-                    .collect::<Vec<f64>>();
+                let new_data = self.data[..n * self.row].to_vec();
                 matrix(new_data, self.row, n, Col)
             }
             Row => {
@@ -3055,16 +3067,7 @@ impl FPMatrix for Matrix {
         F: Fn(f64, f64) -> f64,
     {
         assert_eq!(self.data.len(), other.data.len());
-        let mut a = other.clone();
-        if self.shape != other.shape {
-            a = a.change_shape();
-        }
-        let result = self
-            .data
-            .iter()
-            .zip(a.data.iter())
-            .map(|(x, y)| f(*x, *y))
-            .collect::<Vec<f64>>();
+        let result = zip_new(&self.data, other, self.shape == other.shape, f);
         matrix(result, self.row, self.col, self.shape)
     }
 
@@ -3243,14 +3246,24 @@ impl LinearAlgebra<Matrix> for Matrix {
     /// Backward Substitution for Upper Triangular
     fn back_subs(&self, b: &[f64]) -> Vec<f64> {
         let n = self.col;
+        assert!(n <= self.row, "Index out of range");
+        let (sr, sc) = match self.shape {
+            Row => (self.col, 1),
+            Col => (1, self.row),
+        };
+        let a = &self.data;
         let mut y = vec![0f64; n];
-        y[n - 1] = b[n - 1] / self[(n - 1, n - 1)];
+        y[n - 1] = b[n - 1] / a[(n - 1) * (sr + sc)];
         for i in (0..n - 1).rev() {
-            let mut s = 0f64;
-            for j in i + 1..n {
-                s += self[(i, j)] * y[j];
-            }
-            y[i] = 1f64 / self[(i, i)] * (b[i] - s);
+            let s = if sc == 1 {
+                a[i * sr + i + 1..i * sr + n]
+                    .iter()
+                    .zip(&y[i + 1..])
+                    .fold(0f64, |s, (&u, &y)| s + u * y)
+            } else {
+                (i + 1..n).fold(0f64, |s, j| s + a[i + j * sc] * y[j])
+            };
+            y[i] = 1f64 / a[i * (sr + sc)] * (b[i] - s);
         }
         y
     }
@@ -3258,14 +3271,27 @@ impl LinearAlgebra<Matrix> for Matrix {
     /// Forward substitution for Lower Triangular
     fn forward_subs(&self, b: &[f64]) -> Vec<f64> {
         let n = self.col;
+        assert!(n <= self.row, "Index out of range");
+        let (sr, sc) = match self.shape {
+            Row => (self.col, 1),
+            Col => (1, self.row),
+        };
+        let a = &self.data;
         let mut y = vec![0f64; n];
-        y[0] = b[0] / self[(0, 0)];
+        y[0] = b[0] / a[0];
         for i in 1..n {
-            let mut s = 0f64;
-            for j in 0..i {
-                s += self[(i, j)] * y[j];
-            }
-            y[i] = 1f64 / self[(i, i)] * (b[i] - s);
+            let (done, rest) = y.split_at_mut(i);
+            let s = if sc == 1 {
+                a[i * sr..i * sr + i]
+                    .iter()
+                    .zip(done.iter())
+                    .fold(0f64, |s, (&l, &y)| s + l * y)
+            } else {
+                done.iter()
+                    .enumerate()
+                    .fold(0f64, |s, (j, &y)| s + a[i + j * sc] * y)
+            };
+            rest[0] = 1f64 / a[i * (sr + sc)] * (b[i] - s);
         }
         y
     }
@@ -3295,32 +3321,17 @@ impl LinearAlgebra<Matrix> for Matrix {
     /// assert_eq!(u, matrix(vec![4.0,3.0,0.0,-0.5],2,2,Row));
     /// ```
     fn lu(&self) -> PQLU<Matrix> {
-        assert_eq!(self.col, self.row);
-        let n = self.row;
-        let len: usize = n * n;
-
-        let mut l = eye(n);
-        let mut u = matrix(vec![0f64; len], n, n, self.shape);
-
-        let mut temp = self.clone();
-        let (p, q) = gecp(&mut temp);
-        for i in 0..n {
+        let (p, q, mut u) = lu_packed(self);
+        let n = u.row;
+        let l = matrix(full_l(&u, &p), n, n, Row);
+        // U reuses the packed storage
+        let (sr, sc) = match u.shape {
+            Row => (n, 1),
+            Col => (1, n),
+        };
+        for i in 1..n {
             for j in 0..i {
-                // Inverse multiplier
-                l[(i, j)] = -temp[(i, j)];
-            }
-            for j in i..n {
-                u[(i, j)] = temp[(i, j)];
-            }
-        }
-        // Pivoting L
-        for i in 0..n - 1 {
-            unsafe {
-                let l_i = l.col_mut(i);
-                for j in i + 1..l.col - 1 {
-                    let dst = p[j];
-                    std::ptr::swap(l_i[j], l_i[dst]);
-                }
+                u.data[i * sr + j * sc] = 0f64;
             }
         }
         PQLU { p, q, l, u }
@@ -3343,9 +3354,10 @@ impl LinearAlgebra<Matrix> for Matrix {
                     if pq == 0f64 {
                         return None;
                     }
+                    let row = if i + 1 < n { self.row(i) } else { Vec::new() };
                     for j in i + 1..n {
                         q[j] = w.col(j).dot(&m_i) / pq;
-                        p[j] = z.col(j).dot(&self.row(i)) / pq;
+                        p[j] = z.col(j).dot(&row) / pq;
                     }
                     for j in i + 1..n {
                         for k in 0..i + 1 {
@@ -3370,17 +3382,17 @@ impl LinearAlgebra<Matrix> for Matrix {
                     if p_ii == 0f64 {
                         return None;
                     }
+                    let row = if i + 1 < n { self.row(i) } else { Vec::new() };
                     for j in i + 1..n {
                         q[(i, j)] = w.col(j).dot(&m_i) / p_ii;
-                        p[(i, j)] = z.col(j).dot(&self.row(i)) / p_ii;
+                        p[(i, j)] = z.col(j).dot(&row) / p_ii;
                         for k in 0..j {
                             w[(k, j)] -= q[(i, j)] * w[(k, i)];
                             z[(k, j)] -= p[(i, j)] * z[(k, i)];
                         }
                     }
-                    unsafe {
-                        let col_ptr = z.col_mut(i);
-                        col_ptr.into_iter().for_each(|x| *x /= p_ii);
+                    for k in 0..n {
+                        z[(k, i)] /= p_ii;
                     }
                 }
                 Some(WAZD { w, z, d: eye(n) })
@@ -3390,7 +3402,7 @@ impl LinearAlgebra<Matrix> for Matrix {
 
     /// QR Decomposition
     ///
-    /// Translation of [RosettaCode#Python](https://rosettacode.org/wiki/QR_decomposition#Python)
+    /// Native QR applies Householder reflectors to the evolving trailing matrix.
     ///
     /// # Example
     /// ```
@@ -3403,9 +3415,9 @@ impl LinearAlgebra<Matrix> for Matrix {
     /// {
     ///     assert_eq!(r, qr.r);
     /// }
+    /// assert!((&qr.q * &qr.r - a).as_slice().iter().all(|x| x.abs() < 1e-12));
     /// qr.r.print();
     /// ```
-    #[allow(non_snake_case)]
     fn qr(&self) -> QR<Matrix> {
         match () {
             #[cfg(feature = "O3")]
@@ -3421,25 +3433,55 @@ impl LinearAlgebra<Matrix> for Matrix {
                 }
             }
             _ => {
-                let m = self.row;
-                let n = self.col;
-
-                let mut r = self.clone();
-                let mut q = eye(m);
-                let sub = if m == n { 1 } else { 0 };
-                for i in 0..n - sub {
-                    let mut H = eye(m);
-                    let hh = gen_householder(&self.col(i).skip(i));
-                    for j in i..m {
-                        for k in i..m {
-                            H[(j, k)] = hh[(j - i, k - i)];
-                        }
-                    }
-                    q = &q * &H;
-                    r = &H * &r;
+                let (m, n) = (self.row, self.col);
+                // A reflection of a single element would only flip its sign
+                let k = min(m.saturating_sub(1), n);
+                if k == 0 {
+                    return QR {
+                        q: eye(m),
+                        r: self.clone(),
+                    };
                 }
 
-                QR { q, r }
+                // Column-major R, reduced in place by Householder reflectors H_0, ..., H_{k-1}.
+                // The essential part of v_i is kept below the diagonal of column i.
+                let mut a = match self.shape {
+                    Col => self.data.clone(),
+                    Row => self.change_shape().data,
+                };
+                let mut betas = Vec::with_capacity(k);
+                let mut taus = Vec::with_capacity(k);
+                for i in 0..k {
+                    let (head, tail) = a.split_at_mut((i + 1) * m);
+                    let v = &mut head[i * m + i..];
+                    let (beta, tau) = householder(v);
+                    for col in tail.chunks_exact_mut(m) {
+                        reflect_scaled(v, tau, &mut col[i..]);
+                    }
+                    betas.push(beta);
+                    taus.push(tau);
+                }
+
+                // Q = H_0 ... H_{k-1}, accumulated backward: H_i only touches rows and columns i..m
+                // The diagonal of `a` still holds v_i[0] = 1 here
+                let mut q = vec![0f64; m.checked_mul(m).expect("QR: m * m overflows usize")];
+                q.iter_mut().step_by(m + 1).for_each(|t| *t = 1f64);
+                for i in (0..k).rev() {
+                    let v = &a[i * m + i..(i + 1) * m];
+                    for col in q[i * m..].chunks_exact_mut(m) {
+                        reflect(v, taus[i], &mut col[i..]);
+                    }
+                }
+
+                for (j, col) in a.chunks_exact_mut(m).enumerate().take(k) {
+                    col[j] = betas[j];
+                    col[j + 1..].fill(0f64);
+                }
+
+                QR {
+                    q: matrix(q, m, m, Col).change_shape(),
+                    r: matrix(a, m, n, Col).change_shape(),
+                }
             }
         }
     }
@@ -3528,6 +3570,10 @@ impl LinearAlgebra<Matrix> for Matrix {
     fn rref(&self) -> Matrix {
         let max_abs = self.data.iter().fold(0f64, |acc, &x| acc.max(x.abs()));
         let epsilon = (max_abs * 1e-12).max(1e-15);
+        let (sr, sc) = match self.shape {
+            Row => (self.col, 1),
+            Col => (1, self.row),
+        };
 
         let mut lead = 0usize;
         let mut result = self.clone();
@@ -3546,20 +3592,31 @@ impl LinearAlgebra<Matrix> for Matrix {
                     }
                 }
             }
-            unsafe {
-                result.swap(i, r, Row);
+            let pivot = r * sr;
+            if i != r {
+                let other = i * sr;
+                for c in 0..result.col {
+                    let offset = c * sc;
+                    result.data.swap(other + offset, pivot + offset);
+                }
             }
             let tmp = result[(r, lead)];
             if tmp.abs() > epsilon {
-                unsafe {
-                    result.row_mut(r).iter_mut().for_each(|t| *(*t) /= tmp);
+                for c in 0..result.col {
+                    result.data[pivot + c * sc] /= tmp;
                 }
             }
             for j in 0..result.row {
                 if j != r {
-                    let tmp1 = result.row(r).mul_scalar(result[(j, lead)]);
-                    let tmp2 = result.row(j).sub_vec(&tmp1);
-                    result.subs_row(j, &tmp2);
+                    // Read the multiplier before overwriting its lead entry.
+                    // Even a zero multiplier must propagate nonfinite products.
+                    let scale = result[(j, lead)];
+                    let row = j * sr;
+                    for c in 0..result.col {
+                        let offset = c * sc;
+                        let product = result.data[pivot + offset] * scale;
+                        result.data[row + offset] -= product;
+                    }
                 }
             }
             lead += 1;
@@ -3791,13 +3848,10 @@ impl LinearAlgebra<Matrix> for Matrix {
             }
             #[cfg(not(feature = "O3"))]
             SolveKind::LU => {
-                let lu = self.lu();
-                let (p, q, l, u) = lu.extract();
-                let mut v = b.to_vec();
-                v.swap_with_perm(&p.into_iter().enumerate().collect::<Vec<_>>());
-                let z = l.forward_subs(&v);
-                let mut y = u.back_subs(&z);
-                y.swap_with_perm(&q.into_iter().enumerate().rev().collect::<Vec<_>>());
+                let n = self.col;
+                assert!(b.len() >= n, "index out of bounds");
+                let mut y = b[..n].to_vec();
+                lu_solve_in_place(self, &mut y, 1);
                 y
             }
             SolveKind::WAZ => {
@@ -3827,25 +3881,38 @@ impl LinearAlgebra<Matrix> for Matrix {
             }
             #[cfg(not(feature = "O3"))]
             SolveKind::LU => {
-                let lu = self.lu();
-                let (p, q, l, u) = lu.extract();
-                let mut x = matrix(vec![0f64; self.col * m.col], self.col, m.col, Col);
-                for i in 0..m.col {
-                    let mut v = m.col(i).clone();
-                    for (r, &s) in p.iter().enumerate() {
-                        v.swap(r, s);
+                let n = self.col;
+                let k = m.col;
+                if k == 0 {
+                    // Keep the factorization panics (non-square, NaN pivots) of a real solve.
+                    let _ = lu_packed(self);
+                    return matrix(Vec::<f64>::new(), n, 0, Col);
+                }
+                assert_eq!(self.col, self.row);
+                assert!(m.row >= n, "Index out of range");
+                // Right-hand sides as an n x k row-major block, so every substitution step
+                // streams one factor row against contiguous rows of all right-hand sides.
+                let mut w = vec![0f64; n * k];
+                match m.shape {
+                    Row => {
+                        w.copy_from_slice(&m.data[..n * k]);
                     }
-                    let z = l.forward_subs(&v);
-                    let mut y = u.back_subs(&z);
-                    for (r, &s) in q.iter().enumerate().rev() {
-                        y.swap(r, s);
-                    }
-                    unsafe {
-                        let mut c = x.col_mut(i);
-                        copy_vec_ptr(&mut c, &y);
+                    Col => {
+                        for (c, col) in m.data.chunks_exact(m.row).enumerate() {
+                            for (i, &x) in col[..n].iter().enumerate() {
+                                w[i * k + c] = x;
+                            }
+                        }
                     }
                 }
-                x
+                lu_solve_in_place(self, &mut w, k);
+                let mut data = vec![0f64; n * k];
+                for (i, row) in w.chunks_exact(k).enumerate() {
+                    for (c, &x) in row.iter().enumerate() {
+                        data[c * n + i] = x;
+                    }
+                }
+                matrix(data, n, k, Col)
             }
             SolveKind::WAZ => {
                 let wazd = match self.waz(Form::Identity) {
@@ -3944,14 +4011,15 @@ impl MutMatrix for Matrix {
 impl Div<Matrix> for f64 {
     type Output = Matrix;
     fn div(self, m: Matrix) -> Matrix {
-        m.fmap(|x| self / x)
+        map_owned(m, |x| self / x)
     }
 }
 
 impl Div<Matrix> for f32 {
     type Output = Matrix;
     fn div(self, m: Matrix) -> Matrix {
-        m.fmap(|x| self as f64 / x)
+        let s = self as f64;
+        map_owned(m, |x| s / x)
     }
 }
 
@@ -4276,7 +4344,113 @@ pub fn gemm(alpha: f64, a: &Matrix, b: &Matrix, beta: f64, c: &mut Matrix) {
     }
 }
 
-/// General Matrix-Vector multiplication
+/// `c <- beta * c`, overwriting `c` when `beta` is zero as BLAS does
+fn scale_by_beta(beta: f64, c: &mut [f64]) {
+    if beta == 0f64 {
+        c.fill(0f64);
+    } else if beta != 1f64 {
+        c.iter_mut().for_each(|c_i| *c_i *= beta);
+    }
+}
+
+// Both directions are the same product once the effective layout is known.
+// Compute the dot before multiplying by alpha: alpha*x can overflow even
+// when A*x and the final result are both finite.
+#[inline]
+fn matvec<const ZEROED: bool>(
+    data: &[f64],
+    rows_contiguous: bool,
+    alpha: f64,
+    x: &[f64],
+    beta: f64,
+    y: &mut [f64],
+) {
+    let (m, k) = (y.len(), x.len());
+    assert_eq!(m.checked_mul(k), Some(data.len()));
+    if m == 0 {
+        return;
+    }
+    if k == 0 || alpha == 0. {
+        scale_by_beta(beta, y);
+        return;
+    }
+    let product = |out: &mut [f64]| {
+        #[cfg(feature = "O3")]
+        if let (Ok(m), Ok(k)) = (i32::try_from(m), i32::try_from(k)) {
+            let (op, rows, cols) = if rows_contiguous {
+                (b'T', k, m)
+            } else {
+                (b'N', m, k)
+            };
+            // SAFETY: the public entry points check the two vector lengths;
+            // both matrix layouts contain exactly rows * cols elements.
+            // Operators and the temporary product already own a zeroed
+            // buffer. Only explicit overwrite calls need BLAS to clear it.
+            let accumulate = if ZEROED || beta != 0. { 1. } else { 0. };
+            unsafe {
+                dgemv(op, rows, cols, 1., data, rows, x, 1, accumulate, out, 1);
+            }
+            return;
+        }
+        if rows_contiguous {
+            for (v, row) in out.iter_mut().zip(data.chunks_exact(k)) {
+                *v = dot_f64_unrolled(row, x);
+            }
+        } else {
+            if !ZEROED && beta == 0. {
+                out.fill(0.);
+            }
+            for (&factor, col) in x.iter().zip(data.chunks_exact(m)) {
+                axpy(factor, col, out);
+            }
+        }
+    };
+    // Separate dot lanes (including those inside BLAS) can overflow when
+    // adjacent products would cancel. Retry only affected outputs in order.
+    let checked_product = |out: &mut [f64]| {
+        product(out);
+        // A branchless reduction lets the compiler vectorize the common
+        // all-finite case. Only locate individual lanes on the retry path.
+        if out.iter().fold(true, |ok, v| ok & v.is_finite()) {
+            return;
+        }
+        for (i, v) in out.iter_mut().enumerate() {
+            if !v.is_finite() {
+                *v = x
+                    .iter()
+                    .enumerate()
+                    .map(|(j, xj)| {
+                        let offset = if rows_contiguous {
+                            i * k + j
+                        } else {
+                            j * m + i
+                        };
+                        data[offset] * xj
+                    })
+                    .sum();
+            }
+        }
+    };
+    if beta == 0. {
+        checked_product(y);
+        if alpha != 1. {
+            for v in y {
+                *v *= alpha;
+            }
+        }
+    } else {
+        let mut tmp = vec![0.; m];
+        checked_product(&mut tmp);
+        for (v, p) in y.iter_mut().zip(tmp) {
+            *v = alpha * p + beta * *v;
+        }
+    }
+}
+
+/// General Matrix-Vector multiplication: `c <- alpha * a * b + beta * c`
+///
+/// A zero `beta` ignores previous output values. A zero `alpha` ignores the inputs.
+/// For an empty inner dimension, Peroxide returns `beta * c`.
 ///
 /// # Panics
 /// Panics if `b.len() != a.col` or `c.len() != a.row`.
@@ -4295,40 +4469,17 @@ pub fn gemm(alpha: f64, a: &Matrix, b: &Matrix, beta: f64, c: &mut Matrix) {
 ///     assert_eq!(c, c!(14, 32));
 /// }
 /// ```
+#[inline]
 pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
     assert_eq!(a.col, b.len(), "gemv: b.len() must equal a.col");
     assert_eq!(a.row, c.len(), "gemv: c.len() must equal a.row");
-    let m = a.row;
-    let k = a.col;
-    let n = 1usize;
-    let (rsa, csa) = match a.shape {
-        Row => (a.col as isize, 1isize),
-        Col => (1isize, a.row as isize),
-    };
-    let (rsb, csb) = (1isize, 1isize);
-    let (rsc, csc) = (1isize, 1isize);
-
-    unsafe {
-        matrixmultiply::dgemm(
-            m,
-            k,
-            n,
-            alpha,
-            a.ptr(),
-            rsa,
-            csa,
-            b.as_ptr(),
-            rsb,
-            csb,
-            beta,
-            c.as_mut_ptr(),
-            rsc,
-            csc,
-        )
-    }
+    matvec::<false>(&a.data, a.shape == Row, alpha, b, beta, c);
 }
 
-/// General Vector-Matrix multiplication
+/// General Vector-Matrix multiplication: `c <- alpha * a * b + beta * c`
+///
+/// A zero `beta` ignores previous output values. A zero `alpha` ignores the inputs.
+/// For an empty inner dimension, Peroxide returns `beta * c`.
 ///
 /// # Panics
 /// Panics if `a.len() != b.row` or `c.len() != b.col`.
@@ -4347,37 +4498,11 @@ pub fn gemv(alpha: f64, a: &Matrix, b: &[f64], beta: f64, c: &mut [f64]) {
 ///     assert_eq!(c, c!(9, 12, 15));
 /// }
 /// ```
+#[inline]
 pub fn gevm(alpha: f64, a: &[f64], b: &Matrix, beta: f64, c: &mut [f64]) {
     assert_eq!(a.len(), b.row, "gevm: a.len() must equal b.row");
     assert_eq!(b.col, c.len(), "gevm: c.len() must equal b.col");
-    let m = 1usize;
-    let k = a.len();
-    let n = b.col;
-    let (rsa, csa) = (1isize, 1isize);
-    let (rsb, csb) = match b.shape {
-        Row => (b.col as isize, 1isize),
-        Col => (1isize, b.row as isize),
-    };
-    let (rsc, csc) = (1isize, 1isize);
-
-    unsafe {
-        matrixmultiply::dgemm(
-            m,
-            k,
-            n,
-            alpha,
-            a.as_ptr(),
-            rsa,
-            csa,
-            b.ptr(),
-            rsb,
-            csb,
-            beta,
-            c.as_mut_ptr(),
-            rsc,
-            csc,
-        )
-    }
+    matvec::<false>(&b.data, b.shape == Col, alpha, a, beta, c);
 }
 
 //fn matmul(a: &Matrix, b: &Matrix) -> Matrix {
@@ -4425,6 +4550,25 @@ pub fn gevm(alpha: f64, a: &[f64], b: &Matrix, beta: f64, c: &mut [f64]) {
 // BLAS & LAPACK Area
 // =============================================================================
 
+#[cfg(feature = "O3")]
+fn blas_dimensions(m: usize, n: usize, k: usize) -> Option<(i32, i32, i32)> {
+    Some((
+        i32::try_from(m).ok()?,
+        i32::try_from(n).ok()?,
+        i32::try_from(k).ok()?,
+    ))
+}
+
+#[cfg(all(test, feature = "O3"))]
+#[test]
+fn blas_dimension_boundary() {
+    let limit = i32::MAX as usize;
+    assert_eq!(blas_dimensions(1, 1, limit), Some((1, 1, i32::MAX)));
+    assert_eq!(blas_dimensions(1, 1, limit + 1), None);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(blas_dimensions(1, 1, (1usize << 32) + 1), None);
+}
+
 /// Matrix multiplication with BLAS
 ///
 /// * m1: m x k matrix
@@ -4437,9 +4581,9 @@ pub fn blas_mul(m1: &Matrix, m2: &Matrix) -> Matrix {
     assert_eq!(k, m2.row);
     let n = m2.col;
 
-    let m_i32 = m as i32;
-    let n_i32 = n as i32;
-    let k_i32 = k as i32;
+    let Some((m_i32, n_i32, k_i32)) = blas_dimensions(m, n, k) else {
+        return matmul(m1, m2);
+    };
 
     let a = &m1.data;
     let b = &m2.data;
@@ -5031,10 +5175,6 @@ pub fn gen_householder(a: &Vec<f64>) -> Matrix {
 ///
 /// The result has the same layout as the one of LAPACK.
 fn golub_reinsch_svd(mat: &Matrix, is_thin: bool) -> SVD<Matrix> {
-    assert!(
-        mat.data.iter().all(|x| x.is_finite()),
-        "SVD: matrix must not contain NaN or infinity"
-    );
     assert!(!mat.data.is_empty(), "SVD: matrix must not be empty");
 
     // Column-major data of an m x n matrix with m >= n: `mat`, or its transpose if `mat` is wide
@@ -5047,8 +5187,11 @@ fn golub_reinsch_svd(mat: &Matrix, is_thin: bool) -> SVD<Matrix> {
         mat.change_shape().data
     };
 
-    // Squares of the scaled elements can't overflow
-    let scale = a.iter().fold(0f64, |acc, x| acc.max(x.abs()));
+    // Squares of the scaled elements can't overflow. `max` ignores NaN, so check it separately.
+    let (scale, is_finite) = a.iter().fold((0f64, true), |(acc, fin), x| {
+        (acc.max(x.abs()), fin & x.is_finite())
+    });
+    assert!(is_finite, "SVD: matrix must not contain NaN or infinity");
     if scale > 0f64 {
         a.iter_mut().for_each(|x| *x /= scale);
     }
@@ -5076,16 +5219,13 @@ fn golub_reinsch_svd(mat: &Matrix, is_thin: bool) -> SVD<Matrix> {
     }
 
     // Column-major data of a matrix is row-major data of its transpose
-    let (u, vt) = if is_wide {
+    let (u, mut vt) = if is_wide {
         (matrix(v, n, n, Col), matrix(u, u_col, m, Row))
     } else {
         (matrix(u, m, u_col, Col), matrix(v, n, n, Row))
     };
-    SVD {
-        s,
-        u,
-        vt: vt.change_shape(),
-    }
+    vt.change_shape_mut();
+    SVD { s, u, vt }
 }
 
 /// Returns d, e, U, V such that A = U·B·V^t, where B is upper bidiagonal with the
@@ -5093,7 +5233,8 @@ fn golub_reinsch_svd(mat: &Matrix, is_thin: bool) -> SVD<Matrix> {
 ///
 /// Only the first `u_col` (at least n) columns of U are returned. The others don't contribute to A.
 ///
-/// `a`, U and V are column-major. `a` must be m x n with m >= n, and is overwritten.
+/// `a`, U and V are column-major. `a` must be m x n with m >= n, and is overwritten with the
+/// reflectors: the left ones below the diagonal and the right ones right of the superdiagonal.
 fn bidiagonalize(
     a: &mut [f64],
     m: usize,
@@ -5103,8 +5244,10 @@ fn bidiagonalize(
     let mut d = vec![0f64; n];
     let mut e = vec![0f64; n - 1];
     let mut left_tau = vec![0f64; n];
-    let mut right: Vec<(Vec<f64>, f64)> = Vec::with_capacity(n - 1);
+    let mut right_tau = vec![0f64; n - 1];
     let mut w = vec![0f64; m];
+    // The current right reflector, stored in the row k of `a` while it isn't used
+    let mut y_buf = vec![0f64; n - 1];
 
     for k in 0..n {
         // Zero the elements below the diagonal
@@ -5119,20 +5262,28 @@ fn bidiagonalize(
 
         // Zero the elements right of the superdiagonal
         if k + 1 < n {
-            let mut y: Vec<f64> = tail.chunks_exact(m).map(|col| col[k]).collect();
-            let (beta, tau) = householder(&mut y);
+            let y = &mut y_buf[k..];
+            for (y_j, col) in y.iter_mut().zip(tail.chunks_exact(m)) {
+                *y_j = col[k];
+            }
+            let (beta, tau) = householder(y);
             e[k] = beta;
+            right_tau[k] = tau;
             if tau != 0f64 {
                 let w = &mut w[k + 1..];
                 w.fill(0f64);
-                for (col, &y_j) in tail.chunks_exact(m).zip(&y) {
+                for (col, &y_j) in tail.chunks_exact(m).zip(y.iter()) {
                     axpy(y_j, &col[k + 1..], w);
                 }
-                for (col, &y_j) in tail.chunks_exact_mut(m).zip(&y) {
+                for (col, &y_j) in tail.chunks_exact_mut(m).zip(y.iter()) {
                     axpy(-tau * y_j, w, &mut col[k + 1..]);
+                    col[k] = y_j;
+                }
+            } else {
+                for (col, &y_j) in tail.chunks_exact_mut(m).zip(y.iter()) {
+                    col[k] = y_j;
                 }
             }
-            right.push((y, tau));
         }
     }
 
@@ -5146,9 +5297,16 @@ fn bidiagonalize(
     }
     let mut v = vec![0f64; n * n];
     v.iter_mut().step_by(n + 1).for_each(|x| *x = 1f64);
-    for (k, (y, tau)) in right.iter().enumerate().rev() {
+    for (k, &tau) in right_tau.iter().enumerate().rev() {
+        if tau == 0f64 {
+            continue;
+        }
+        let y = &mut y_buf[k..];
+        for (y_j, col) in y.iter_mut().zip(a[(k + 1) * m..].chunks_exact(m)) {
+            *y_j = col[k];
+        }
         for col in v[(k + 1) * n..].chunks_exact_mut(n) {
-            reflect(y, *tau, &mut col[k + 1..]);
+            reflect(y, tau, &mut col[k + 1..]);
         }
     }
 
@@ -5275,6 +5433,35 @@ fn reflect(v: &[f64], tau: f64, x: &mut [f64]) {
     }
 }
 
+/// x <- (I - tau·v·v^t)·x for v from `householder`, without intermediate overflow
+///
+/// Since |v_j| <= 1 and tau <= 2, the update is bounded by 2·len(x)·max|x_j|.
+/// If it overflows, x is scaled by a power of 2 so that max|x_j| <= 1, which is exact
+/// up to underflow of elements negligible against the largest one.
+fn reflect_scaled(v: &[f64], tau: f64, x: &mut [f64]) {
+    if tau == 0f64 {
+        return;
+    }
+    let s = tau * dot_f64_unrolled(v, x);
+    if s.is_finite() {
+        axpy(-s, v, x);
+        return;
+    }
+    let max = x.iter().fold(0f64, |acc, t| acc.max(t.abs()));
+    if !max.is_finite() {
+        axpy(-s, v, x);
+        return;
+    }
+    // max >= 1 here, so 0 < e <= 1024; 2^±e itself may not be representable, hence two factors
+    let e = max.log2().ceil() as i32;
+    let (e_1, e_2) = (e / 2, e - e / 2);
+    let (down_1, down_2) = (2f64.powi(-e_1), 2f64.powi(-e_2));
+    x.iter_mut().for_each(|t| *t = *t * down_1 * down_2);
+    axpy(-tau * dot_f64_unrolled(v, x), v, x);
+    let (up_1, up_2) = (2f64.powi(e_1), 2f64.powi(e_2));
+    x.iter_mut().for_each(|t| *t = *t * up_1 * up_2);
+}
+
 /// y <- a·x + y
 fn axpy(a: f64, x: &[f64], y: &mut [f64]) {
     for (y_i, x_i) in y.iter_mut().zip(x) {
@@ -5382,83 +5569,303 @@ fn gepp(m: &mut Matrix) -> Vec<usize> {
     r
 }
 
+/// Index of the last maximum of `|x|` in a non-empty slice (ties pick the last one, NaN panics),
+/// with the same semantics as `Iterator::max_by` over `partial_cmp(..).unwrap()`.
+#[inline]
+fn last_abs_max(v: &[f64]) -> (usize, f64) {
+    v.iter()
+        .map(|x| x.abs())
+        .enumerate()
+        .max_by(|x1, x2| x1.1.partial_cmp(&x2.1).unwrap())
+        .unwrap()
+}
+
+/// Swap rows `a` and `b` (`a < b`) of a row-major square buffer over columns `from..n`.
+#[inline]
+fn swap_row_tail(data: &mut [f64], n: usize, a: usize, b: usize, from: usize) {
+    let (top, bottom) = data.split_at_mut(b * n);
+    top[a * n + from..a * n + n].swap_with_slice(&mut bottom[from..n]);
+}
+
 /// LU via Gauss Elimination with Complete Pivoting
-fn gecp(m: &mut Matrix) -> (Vec<usize>, Vec<usize>) {
+///
+/// Works in place on the native storage order of `m`, so every inner loop is contiguous.
+/// On return the strict lower part holds the negated multipliers and the upper part holds `U`.
+fn gecp(m: &mut Matrix, r: &mut [usize], s: &mut [usize]) {
     let n = m.col;
-    let mut r = vec![0usize; n - 1];
-    let mut s = vec![0usize; n - 1];
+    let shape = m.shape;
+    let a = &mut m.data[..n * n];
     for k in 0..n - 1 {
-        // Find pivot
-        let (r_k, s_k) = match m.shape {
-            Col => {
-                let mut row_ics = 0usize;
-                let mut col_ics = 0usize;
-                let mut max_val = 0f64;
-                for i in k..n {
-                    let c = m
-                        .col(i)
-                        .into_iter()
-                        .skip(k)
-                        .enumerate()
-                        .max_by(|x1, x2| x1.1.abs().partial_cmp(&x2.1.abs()).unwrap())
-                        .unwrap();
-                    let c_ics = c.0 + k;
-                    let c_val = c.1.abs();
-                    if c_val > max_val {
-                        row_ics = c_ics;
+        // Find pivot: the first line (column for Col, row for Row) whose maximum strictly beats
+        // the previous ones, and the last maximum inside that line.
+        let mut row_ics = 0usize;
+        let mut col_ics = 0usize;
+        let mut max_val = 0f64;
+        for i in k..n {
+            let (c_ics, c_val) = last_abs_max(&a[i * n + k..i * n + n]);
+            if c_val > max_val {
+                match shape {
+                    Col => {
+                        row_ics = c_ics + k;
                         col_ics = i;
-                        max_val = c_val;
                     }
-                }
-                (row_ics, col_ics)
-            }
-            Row => {
-                let mut row_ics = 0usize;
-                let mut col_ics = 0usize;
-                let mut max_val = 0f64;
-                for i in k..n {
-                    let c = m
-                        .row(i)
-                        .into_iter()
-                        .skip(k)
-                        .enumerate()
-                        .max_by(|x1, x2| x1.1.abs().partial_cmp(&x2.1.abs()).unwrap())
-                        .unwrap();
-                    let c_ics = c.0 + k;
-                    let c_val = c.1.abs();
-                    if c_val > max_val {
-                        col_ics = c_ics;
+                    Row => {
                         row_ics = i;
-                        max_val = c_val;
+                        col_ics = c_ics + k;
                     }
                 }
-                (row_ics, col_ics)
+                max_val = c_val;
             }
-        };
+        }
+        let (r_k, s_k) = (row_ics, col_ics);
         r[k] = r_k;
         s[k] = s_k;
 
-        // Interchange rows
-        for j in k..n {
-            let tmp = m[(k, j)];
-            m[(k, j)] = m[(r_k, j)];
-            m[(r_k, j)] = tmp;
-        }
-
-        // Interchange cols
-        for i in 0..n {
-            let tmp = m[(i, k)];
-            m[(i, k)] = m[(i, s_k)];
-            m[(i, s_k)] = tmp;
-        }
-
-        // Form the multipliers
-        for i in k + 1..n {
-            m[(i, k)] = -m[(i, k)] / m[(k, k)];
-            for j in k + 1..n {
-                m[(i, j)] += m[(i, k)] * m[(k, j)];
+        match shape {
+            Row => {
+                // Interchange rows (columns k..n only)
+                if r_k > k {
+                    swap_row_tail(a, n, k, r_k, k);
+                } else if r_k < k {
+                    swap_row_tail(a, n, r_k, k, k);
+                }
+                // Interchange cols (all rows)
+                if s_k != k {
+                    for row in a.chunks_exact_mut(n) {
+                        row.swap(k, s_k);
+                    }
+                }
+                // Form the multipliers and update the trailing block
+                let (top, bottom) = a.split_at_mut((k + 1) * n);
+                let pivot_row = &top[k * n..];
+                let pivot = pivot_row[k];
+                let u_k = &pivot_row[k + 1..n];
+                for row in bottom.chunks_exact_mut(n) {
+                    let l_ik = -row[k] / pivot;
+                    row[k] = l_ik;
+                    for (x, &u) in row[k + 1..].iter_mut().zip(u_k) {
+                        *x += l_ik * u;
+                    }
+                }
+            }
+            Col => {
+                // Interchange rows (columns k..n only)
+                if r_k != k {
+                    for col in a[k * n..].chunks_exact_mut(n) {
+                        col.swap(k, r_k);
+                    }
+                }
+                // Interchange cols (all rows)
+                if s_k > k {
+                    swap_row_tail(a, n, k, s_k, 0);
+                } else if s_k < k {
+                    swap_row_tail(a, n, s_k, k, 0);
+                }
+                // Form the multipliers and update the trailing block
+                let (left, right) = a.split_at_mut((k + 1) * n);
+                let col_k = &mut left[k * n..];
+                let pivot = col_k[k];
+                for x in col_k[k + 1..].iter_mut() {
+                    *x = -*x / pivot;
+                }
+                let l_k = &col_k[k + 1..];
+                for col in right.chunks_exact_mut(n) {
+                    let u_kj = col[k];
+                    for (x, &l) in col[k + 1..].iter_mut().zip(l_k) {
+                        *x += l * u_kj;
+                    }
+                }
             }
         }
     }
-    (r, s)
+}
+
+/// Packed complete-pivoting LU of a square matrix, in the storage order of `m`.
+///
+/// The strict lower part holds the negated multipliers (`L` before its row pivoting, see
+/// [`pivot_l`]; its unit diagonal is implicit) and the upper part holds `U`.
+fn lu_packed(m: &Matrix) -> (Vec<usize>, Vec<usize>, Matrix) {
+    assert_eq!(m.col, m.row);
+    let n = m.row;
+    let mut a = m.clone();
+    let mut p = vec![0; n - 1];
+    let mut q = vec![0; n - 1];
+    gecp(&mut a, &mut p, &mut q);
+    let (sr, sc) = match a.shape {
+        Row => (n, 1),
+        Col => (1, n),
+    };
+    let data = &mut a.data[..n * n];
+    for i in 1..n {
+        for j in 0..i {
+            let x = &mut data[i * sr + j * sc];
+            *x = -*x;
+        }
+    }
+    (p, q, a)
+}
+
+/// Row-pivot the columns of `L` (`for i, for j in i+1..n-1: swap L[j][i], L[p[j]][i]`).
+fn pivot_l(data: &mut [f64], n: usize, sr: usize, sc: usize, p: &[usize]) {
+    for i in 0..n.saturating_sub(1) {
+        for j in i + 1..n - 1 {
+            data.swap(j * sr + i * sc, p[j] * sr + i * sc);
+        }
+    }
+}
+
+/// Full row-major `L` (unit diagonal, pivoted) from the packed lower part of [`lu_packed`].
+fn full_l(packed: &Matrix, p: &[usize]) -> Vec<f64> {
+    let n = packed.row;
+    let (sr, sc) = match packed.shape {
+        Row => (n, 1),
+        Col => (1, n),
+    };
+    let mut l = vec![0f64; n * n];
+    for i in 0..n {
+        l[i * n + i] = 1f64;
+        for j in 0..i {
+            l[i * n + j] = packed.data[i * sr + j * sc];
+        }
+    }
+    // Pivots from a zero trailing block (p[j] < j) move entries onto or above the diagonal,
+    // so the swaps run on the full matrix.
+    pivot_l(&mut l, n, n, 1, p);
+    l
+}
+
+/// Reuse the damped normal matrix and both pivot buffers across LM trials.
+/// `a` is row-major and is overwritten with the packed factors.
+pub(crate) fn solve_normal_step(
+    a: &mut Matrix,
+    p: &mut [usize],
+    q: &mut [usize],
+    step: &mut [f64],
+) -> bool {
+    let n = step.len();
+    assert_eq!((a.row, a.col, a.shape), (n, n, Row));
+    gecp(a, p, q);
+    if (0..n).any(|i| a.data[i * n + i] == 0. || !a.data[i * n + i].is_finite())
+        || p.iter().enumerate().any(|(i, &r)| r < i)
+    {
+        return false;
+    }
+    for (i, row) in a.data.chunks_exact_mut(n).enumerate() {
+        for v in &mut row[..i] {
+            *v = -*v;
+        }
+    }
+    pivot_l(&mut a.data, n, n, 1, p);
+    lu_solve_rows(&a.data, None, n, p, q, step, 1);
+    true
+}
+
+/// Complete-pivoting solve of `self * X = W` in place, `W` being `n x k` row-major.
+#[cfg(not(feature = "O3"))]
+fn lu_solve_in_place(m: &Matrix, w: &mut [f64], k: usize) {
+    let (p, q, lu) = lu_packed(m);
+    let mut lu = match lu.shape {
+        Row => lu,
+        Col => lu.change_shape(),
+    };
+    let n = lu.row;
+    if p.iter().enumerate().all(|(j, &r)| r >= j) {
+        // Every swap stays in the strict lower part: keep L packed with an implicit unit diagonal.
+        pivot_l(&mut lu.data, n, n, 1, &p);
+        lu_solve_rows(&lu.data, None, n, &p, &q, w, k);
+    } else {
+        let l = full_l(&lu, &p);
+        lu_solve_rows(&lu.data, Some(&l), n, &p, &q, w, k);
+    }
+}
+
+/// Solve `A X = B` in place for `k` right-hand sides stored row-major in `w` (`n x k`),
+/// given the row-major packed LU of [`lu_packed`] with `L` pivoted, or a separate full `L`.
+///
+/// Each column of `X` is bitwise identical to permuting the column, applying
+/// `forward_subs` on `L`, `back_subs` on `U` and the reverse column permutation.
+fn lu_solve_rows(
+    lu: &[f64],
+    full_l: Option<&[f64]>,
+    n: usize,
+    p: &[usize],
+    q: &[usize],
+    w: &mut [f64],
+    k: usize,
+) {
+    for (r, &s) in p.iter().enumerate() {
+        if r != s {
+            let (a, b) = (r.min(s), r.max(s));
+            let (top, bottom) = w.split_at_mut(b * k);
+            top[a * k..(a + 1) * k].swap_with_slice(&mut bottom[..k]);
+        }
+    }
+    let mut scalar = [0.];
+    let mut scratch;
+    let acc: &mut [f64] = if k == 1 {
+        &mut scalar
+    } else {
+        scratch = vec![0.; k];
+        &mut scratch
+    };
+    // Forward substitution with L (a unit diagonal gives `1 / 1 * x == x` exactly)
+    let l_mat = full_l.unwrap_or(lu);
+    if let Some(l) = full_l {
+        let d = l[0];
+        for x in w[..k].iter_mut() {
+            *x /= d;
+        }
+    }
+    for i in 1..n {
+        acc.fill(0f64);
+        let (done, rest) = w.split_at_mut(i * k);
+        for (&l, y) in l_mat[i * n..i * n + i].iter().zip(done.chunks_exact(k)) {
+            for (s, &y) in acc.iter_mut().zip(y) {
+                *s += l * y;
+            }
+        }
+        match full_l {
+            None => {
+                for (x, &s) in rest[..k].iter_mut().zip(acc.iter()) {
+                    *x -= s;
+                }
+            }
+            Some(l) => {
+                let inv = 1f64 / l[i * n + i];
+                for (x, &s) in rest[..k].iter_mut().zip(acc.iter()) {
+                    *x = inv * (*x - s);
+                }
+            }
+        }
+    }
+    // Backward substitution with U
+    if n > 0 {
+        let d = lu[n * n - 1];
+        for x in w[(n - 1) * k..n * k].iter_mut() {
+            *x /= d;
+        }
+    }
+    for i in (0..n.saturating_sub(1)).rev() {
+        acc.fill(0f64);
+        let (head, done) = w.split_at_mut((i + 1) * k);
+        for (&u, y) in lu[i * n + i + 1..(i + 1) * n]
+            .iter()
+            .zip(done.chunks_exact(k))
+        {
+            for (s, &y) in acc.iter_mut().zip(y) {
+                *s += u * y;
+            }
+        }
+        let inv = 1f64 / lu[i * n + i];
+        for (x, &s) in head[i * k..].iter_mut().zip(acc.iter()) {
+            *x = inv * (*x - s);
+        }
+    }
+    for (r, &s) in q.iter().enumerate().rev() {
+        if r != s {
+            let (a, b) = (r.min(s), r.max(s));
+            let (top, bottom) = w.split_at_mut(b * k);
+            top[a * k..(a + 1) * k].swap_with_slice(&mut bottom[..k]);
+        }
+    }
 }

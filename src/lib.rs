@@ -84,7 +84,8 @@
 //! - Communication with Python
 //!   - [Plot with `matplotlib`](util/plot/index.html)
 //! - [DataFrame](structure/dataframe/index.html)
-//!   - Read & Write with `parquet` or `netcdf` or `csv` format
+//!   - Nullable columns, grouped aggregation, joins, pivots, windows and matrix conversion
+//!   - Optional CSV, JSON / JSONL, Arrow IPC, Parquet, NumPy, FITS, NetCDF and HDF5 I/O
 //!   - Shape & info: `nrow`, `ncol`, `shape`, `dtypes`, `is_empty`, `contains`
 //!   - Row operations: `head`, `tail`, `slice`
 //!   - Column operations: `select`, `rename`, `column_names`, `select_dtypes`
@@ -179,16 +180,9 @@ extern crate serde;
 #[cfg(feature = "rand")]
 extern crate rand;
 
-// extern crate json;
-
-extern crate order_stat;
-
 extern crate puruspe;
 
 extern crate matrixmultiply;
-
-#[cfg(feature = "nc")]
-extern crate netcdf;
 
 extern crate peroxide_ad;
 

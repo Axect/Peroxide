@@ -609,16 +609,17 @@ impl<const N: usize> Div<Jet<N>> for Jet<N> {
     /// $z_0 = a_0 / b_0$,
     /// $z_n = \frac{1}{b_0}\left(a_n - \sum_{k=1}^{n} b_k \, z_{n-k}\right)$
     fn div(self, rhs: Jet<N>) -> Self::Output {
+        // Divide by b0 directly: multiplying by 1/b0 double-rounds and
+        // overflows for subnormal b0 even when the quotient is finite.
         let b0 = rhs.coeff(0);
-        let inv_b0 = 1.0 / b0;
         let mut z = Self::zero();
-        z.set_coeff(0, self.coeff(0) * inv_b0);
+        z.set_coeff(0, self.coeff(0) / b0);
         for n in 1..=N {
             let mut s = 0.0f64;
             for k in 1..=n {
                 s += rhs.coeff(k) * z.coeff(n - k);
             }
-            z.set_coeff(n, inv_b0 * (self.coeff(n) - s));
+            z.set_coeff(n, (self.coeff(n) - s) / b0);
         }
         z
     }
@@ -665,11 +666,10 @@ impl<const N: usize> Div<f64> for Jet<N> {
     type Output = Self;
 
     fn div(self, rhs: f64) -> Self::Output {
-        let inv = 1.0 / rhs;
         let mut z = self;
-        z.value *= inv;
+        z.value /= rhs;
         for d in z.deriv.iter_mut() {
-            *d *= inv;
+            *d /= rhs;
         }
         z
     }
@@ -743,7 +743,6 @@ impl<const N: usize> ExpLogOps for Jet<N> {
     /// $z_n = \frac{1}{a_0}\left(a_n - \frac{1}{n}\sum_{k=1}^{n-1} k\, z_k\, a_{n-k}\right)$
     fn ln(&self) -> Self {
         let a0 = self.coeff(0);
-        let inv_a0 = 1.0 / a0;
         let mut z = Self::zero();
         z.set_coeff(0, a0.ln());
         for n in 1..=N {
@@ -751,7 +750,7 @@ impl<const N: usize> ExpLogOps for Jet<N> {
             for k in 1..n {
                 s += (k as f64) * z.coeff(k) * self.coeff(n - k);
             }
-            z.set_coeff(n, inv_a0 * (self.coeff(n) - s / (n as f64)));
+            z.set_coeff(n, (self.coeff(n) - s / (n as f64)) / a0);
         }
         z
     }
@@ -783,21 +782,70 @@ impl<const N: usize> ExpLogOps for Jet<N> {
 impl<const N: usize> PowOps for Jet<N> {
     type Float = f64;
 
-    /// Integer power via repeated multiplication.
+    /// Integer power via binary exponentiation ($O(\log |n|)$ jet products).
+    /// For negative exponents, delaying the reciprocal near unit magnitude
+    /// avoids amplifying its rounding error. For small bases or extreme
+    /// intermediate coefficients, powering the reciprocal can reduce
+    /// underflow and overflow.
+    #[inline(always)]
     fn powi(&self, n: i32) -> Self {
-        if n == 0 {
-            return Self::constant(1.0);
+        match n {
+            0 => return Self::constant(1.),
+            1 => return *self,
+            2 => return *self * *self,
+            3 => return *self * *self * *self,
+            -1 => return 1. / *self,
+            -2 => {
+                let inv = 1. / *self;
+                return inv * inv;
+            }
+            _ => {}
         }
-        let abs_n = n.unsigned_abs() as usize;
-        let mut result = *self;
-        for _ in 1..abs_n {
-            result = result * *self;
-        }
-        if n < 0 {
-            Self::constant(1.0) / result
-        } else {
+        let power = |mut base: Self| {
+            let mut e = n.unsigned_abs();
+            while e & 1 == 0 {
+                base = base * base;
+                e >>= 1;
+            }
+            let mut result = base;
+            e >>= 1;
+            while e != 0 {
+                base = base * base;
+                if e & 1 == 1 {
+                    result = result * base;
+                }
+                e >>= 1;
+            }
             result
+        };
+        if n > 0 {
+            return power(*self);
         }
+        if self.value.abs() <= 0.5 {
+            return power(1. / *self);
+        }
+        let result = power(*self);
+        if !result.value.is_normal() {
+            return power(1. / *self);
+        }
+        // The primal must not depend on the directional seed. If a
+        // Taylor coefficient is lost, retry only that order and higher:
+        // changing lower orders can corrupt mixed Hessian entries.
+        let mut inverse = 1. / result;
+        let mut seeded = false;
+        for i in 0..N {
+            seeded |= self.deriv[i] != 0.;
+            let c = result.deriv[i];
+            if !c.is_finite()
+                || !inverse.deriv[i].is_finite()
+                || (seeded && result.value.abs() < 0.5 && !c.is_normal())
+            {
+                let retry = power(1. / *self);
+                inverse.deriv[i..].copy_from_slice(&retry.deriv[i..]);
+                break;
+            }
+        }
+        inverse
     }
 
     /// Float power: exp(f * ln(self))

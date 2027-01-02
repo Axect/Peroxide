@@ -86,8 +86,7 @@
 //! }
 //! ```
 
-use crate::fuga::ConvToMat;
-use crate::traits::math::{InnerProduct, Norm, Normed, Vector};
+use crate::structure::matrix::{gemv, gevm, Matrix};
 use crate::util::non_macro::eye;
 use anyhow::{bail, Result};
 
@@ -118,7 +117,36 @@ pub trait ODEProblem {
 ///
 /// Implement this trait to define your own ODE integrator.
 pub trait ODEIntegrator {
+    /// Advance `y` by one step and return the step size for the next step.
+    ///
+    /// An adaptive integrator can advance `y` by less than `dt`. Use `step_with_size` to get the
+    /// step size that was used.
     fn step<P: ODEProblem>(&self, problem: &P, t: f64, y: &mut [f64], dt: f64) -> Result<f64>;
+
+    /// Same as `step`, but return the step size that was used and the step size for the next step.
+    ///
+    /// The default implementation assumes that `step` advances `y` by `dt`. Override it if your
+    /// integrator can use a different step size.
+    fn step_with_size<P: ODEProblem>(
+        &self,
+        problem: &P,
+        t: f64,
+        y: &mut [f64],
+        dt: f64,
+    ) -> Result<(f64, f64)> {
+        let dt_next = self.step(problem, t, y, dt)?;
+        Ok((dt, dt_next))
+    }
+
+    /// Create a reusable step function with the same contract as `step_with_size`.
+    /// The default implementation supports existing custom integrators. Built-in
+    /// Runge-Kutta methods keep scratch storage local to this function.
+    fn stepper<'a, P: ODEProblem + 'a>(
+        &'a self,
+        problem: &'a P,
+    ) -> impl FnMut(f64, &mut [f64], f64) -> Result<(f64, f64)> + 'a {
+        move |t, y, dt| self.step_with_size(problem, t, y, dt)
+    }
 }
 
 /// Enum for ODE errors.
@@ -184,6 +212,13 @@ pub trait ODESolver {
 
 /// A basic ODE solver using a specified integrator.
 ///
+/// Integrates forward over a finite, nondecreasing interval. For a nonempty
+/// interval the initial step must be positive and finite. The last trial is
+/// shortened if needed so the final sample is at the requested endpoint.
+/// A step that cannot advance the clock, or whose clock increment differs
+/// from the integration step by more than `sqrt(f64::EPSILON)` in relative
+/// terms, returns an error. Shift the time origin for very large timestamps.
+///
 /// # Example
 ///
 /// ```
@@ -223,6 +258,14 @@ impl<I: ODEIntegrator> BasicODESolver<I> {
     }
 }
 
+fn check_clock(t: f64, h: f64) -> Result<()> {
+    let elapsed = (t + h) - t;
+    if !elapsed.is_finite() || elapsed <= 0. || (elapsed - h).abs() > h * f64::EPSILON.sqrt() {
+        bail!("ODE clock cannot resolve step {} at t = {}", h, t);
+    }
+    Ok(())
+}
+
 impl<I: ODEIntegrator> ODESolver for BasicODESolver<I> {
     fn solve<P: ODEProblem>(
         &self,
@@ -231,21 +274,90 @@ impl<I: ODEIntegrator> ODESolver for BasicODESolver<I> {
         dt: f64,
         initial_conditions: &[f64],
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
-        let mut t = t_span.0;
-        let mut dt = dt;
-        let mut y = initial_conditions.to_vec();
-        let mut t_vec = vec![t];
-        let mut y_vec = vec![y.clone()];
+        solve_steps(
+            self.integrator.stepper(problem),
+            t_span,
+            dt,
+            initial_conditions,
+        )
+    }
+}
 
-        while t < t_span.1 {
-            let dt_step = self.integrator.step(problem, t, &mut y, dt)?;
-            t += dt;
-            t_vec.push(t);
-            y_vec.push(y.clone());
-            dt = dt_step;
+fn solve_steps(
+    mut step: impl FnMut(f64, &mut [f64], f64) -> Result<(f64, f64)>,
+    t_span: (f64, f64),
+    dt: f64,
+    initial_conditions: &[f64],
+) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
+    let (mut t, end) = t_span;
+    if !t.is_finite() || !end.is_finite() || end < t {
+        bail!("BasicODESolver requires a finite forward interval");
+    }
+    let mut dt = dt;
+    let mut y = initial_conditions.to_vec();
+    let mut t_vec = vec![t];
+    let mut y_vec = vec![y.clone()];
+
+    while t < end {
+        if !dt.is_finite() || dt <= 0. {
+            bail!("ODE step size must be positive and finite");
         }
+        let mut trial = dt.min(end - t);
+        // Subtraction across zero can round the remaining distance up.
+        // Reduce the positive trial by one ULP before evaluating the RHS.
+        if t + trial > end {
+            trial = f64::from_bits(trial.to_bits() - 1);
+        }
+        check_clock(t, trial)?;
+        let (dt_used, dt_next) = step(t, &mut y, trial)?;
+        if !(dt_used > 0. && dt_used <= trial) {
+            bail!("invalid accepted step {} at t = {}", dt_used, t);
+        }
+        if dt_used != trial {
+            check_clock(t, dt_used)?;
+        }
+        t += dt_used;
+        t_vec.push(t);
+        y_vec.push(y.clone());
+        dt = dt_next;
+    }
 
-        Ok((t_vec, y_vec))
+    Ok((t_vec, y_vec))
+}
+
+impl<B: ButcherTableau> BasicODESolver<B> {
+    /// Solve with first-same-as-last (FSAL) derivative reuse. Only use this
+    /// for a deterministic RHS without side effects: retries reuse the first
+    /// derivative and each accepted step seeds the next one. Regular `solve`
+    /// preserves the original number and order of calls.
+    ///
+    /// Returns an error for a non-FSAL tableau. Built-in RK5, BS23, DP45 and
+    /// TSIT45 support FSAL.
+    pub fn solve_with_fsal<P: ODEProblem>(
+        &self,
+        problem: &P,
+        t_span: (f64, f64),
+        dt: f64,
+        initial_conditions: &[f64],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
+        let n = B::C.len();
+        if n < 2
+            || B::C[0] != 0.
+            || B::C[n - 1] != 1.
+            || B::BU.len() != n
+            || B::BU[n - 1] != 0.
+            || B::A.len() != n
+            || B::A[n - 1] != &B::BU[..n - 1]
+        {
+            bail!("this Runge-Kutta tableau does not support FSAL");
+        }
+        let mut work = RkBuffer::default();
+        solve_steps(
+            |t, y, h| work.advance(&self.integrator, problem, t, y, h, true),
+            t_span,
+            dt,
+            initial_conditions,
+        )
     }
 }
 
@@ -300,70 +412,170 @@ pub trait ButcherTableau {
 
 impl<BU: ButcherTableau> ODEIntegrator for BU {
     fn step<P: ODEProblem>(&self, problem: &P, t: f64, y: &mut [f64], dt: f64) -> Result<f64> {
-        let n = y.len();
-        let mut iter_count = 0usize;
-        let mut dt = dt;
-        let n_k = Self::C.len();
+        let (_, dt_next) = self.step_with_size(problem, t, y, dt)?;
+        Ok(dt_next)
+    }
 
-        loop {
-            let mut k_vec = vec![vec![0.0; n]; n_k];
-            let mut y_temp = y.to_vec();
+    fn step_with_size<P: ODEProblem>(
+        &self,
+        problem: &P,
+        t: f64,
+        y: &mut [f64],
+        dt: f64,
+    ) -> Result<(f64, f64)> {
+        RkBuffer::default().advance(self, problem, t, y, dt, false)
+    }
 
-            for stage in 0..n_k {
-                for i in 0..n {
-                    let mut s = 0.0;
-                    for (j, kj) in k_vec.iter().enumerate().take(stage) {
-                        s += Self::A[stage][j] * kj[i];
-                    }
-                    y_temp[i] = y[i] + dt * s;
-                }
-                problem.rhs(t + dt * Self::C[stage], &y_temp, &mut k_vec[stage])?;
+    fn stepper<'a, P: ODEProblem + 'a>(
+        &'a self,
+        problem: &'a P,
+    ) -> impl FnMut(f64, &mut [f64], f64) -> Result<(f64, f64)> + 'a {
+        let mut work = RkBuffer::default();
+        move |t, y, dt| work.advance(self, problem, t, y, dt, false)
+    }
+}
+
+#[derive(Default)]
+struct RkBuffer {
+    data: Vec<f64>,
+    first_ready: bool,
+}
+
+// Accumulate contiguous stages in tableau order for each component.
+fn weighted_sum(out: &mut [f64], stages: &[f64], weights: &[f64]) {
+    // Tiny systems fit in registers. Avoid repeated passes over short slices.
+    if out.len() <= 4 {
+        let n = out.len();
+        for (i, sum) in out.iter_mut().enumerate() {
+            *sum = 0.;
+            for j in 0..stages.len() / n {
+                *sum += weights[j] * stages[j * n + i];
             }
+        }
+        return;
+    }
+    out.fill(0.);
+    for (j, stage) in stages.chunks_exact(out.len().max(1)).enumerate() {
+        let w = weights[j];
+        for (sum, &k) in out.iter_mut().zip(stage) {
+            *sum += w * k;
+        }
+    }
+}
 
-            if !Self::BE.is_empty() {
-                let mut error = 0f64;
-                // Iterating over `i` directly mirrors the Butcher-tableau
-                // structure; rewriting it as an iterator over `k_vec`
-                // would obscure the per-component error accumulation.
-                #[allow(clippy::needless_range_loop)]
-                for i in 0..n {
-                    let mut s = 0.0;
-                    for (j, kj) in k_vec.iter().enumerate().take(n_k) {
-                        s += (Self::BU[j] - Self::BE[j]) * kj[i];
-                    }
-                    error = error.max(dt * s.abs())
-                }
+impl RkBuffer {
+    fn advance<B: ButcherTableau, P: ODEProblem>(
+        &mut self,
+        method: &B,
+        problem: &P,
+        t: f64,
+        y: &mut [f64],
+        mut dt: f64,
+        fsal: bool,
+    ) -> Result<(f64, f64)> {
+        let n = y.len();
+        let count = B::C.len();
+        let adaptive = !B::BE.is_empty();
+        if adaptive {
+            if !(method.tol().is_finite()
+                && method.tol() > 0.
+                && method.safety_factor().is_finite()
+                && method.safety_factor() > 0.
+                && method.min_step_size() >= 0.
+                && method.max_step_size() > 0.
+                && method.min_step_size() <= method.max_step_size()
+                && method.max_step_size().is_finite()
+                && dt.is_finite()
+                && dt > 0.)
+            {
+                bail!("invalid adaptive step size or controller settings");
+            }
+            dt = dt.min(method.max_step_size());
+        }
 
-                let factor = (self.tol() / error).powf(1.0 / (self.order() as f64 + 1.0));
-                let new_dt = self.safety_factor() * dt * factor;
-                let new_dt = new_dt.clamp(self.min_step_size(), self.max_step_size());
-
-                if error < self.tol() {
-                    for i in 0..n {
-                        let mut s = 0.0;
-                        for (j, kj) in k_vec.iter().enumerate().take(n_k) {
-                            s += Self::BU[j] * kj[i];
-                        }
-                        y[i] += dt * s;
-                    }
-                    return Ok(new_dt);
+        self.data.resize(
+            (count + 1).checked_mul(n).expect("RK workspace too large"),
+            0.,
+        );
+        let (temp, stages) = self.data.split_at_mut(n);
+        let mut retries = 0;
+        loop {
+            let first = usize::from(fsal && self.first_ready);
+            for stage in first..count {
+                let (previous, rest) = stages.split_at_mut(stage * n);
+                // Single-stage tableaus can omit the empty first row of A.
+                let weights = if previous.is_empty() {
+                    &[][..]
                 } else {
-                    iter_count += 1;
-                    if iter_count >= self.max_step_iter() {
+                    B::A[stage]
+                };
+                let dest = &mut rest[..n];
+                if n == 1 {
+                    let mut sum = 0.;
+                    for (j, &k) in previous.iter().enumerate() {
+                        sum += weights[j] * k;
+                    }
+                    temp[0] = y[0] + dt * sum;
+                    dest[0] = 0.;
+                } else {
+                    weighted_sum(temp, previous, weights);
+                    for (v, &yi) in temp.iter_mut().zip(y.iter()) {
+                        *v = yi + dt * *v;
+                    }
+                    dest.fill(0.);
+                }
+                problem.rhs(t + dt * B::C[stage], temp, dest)?;
+            }
+            let mut next = dt;
+            if adaptive {
+                let mut error = 0f64;
+                for i in 0..n {
+                    let mut s = 0.;
+                    for j in 0..count {
+                        s += (B::BU[j] - B::BE[j]) * stages[j * n + i];
+                    }
+                    let estimate = dt * s.abs();
+                    if !estimate.is_finite() {
+                        bail!("non-finite Runge-Kutta error estimate at t = {}", t);
+                    }
+                    error = error.max(estimate);
+                }
+                next = if error == 0. {
+                    method.max_step_size()
+                } else {
+                    let factor = (method.tol() / error).powf(1. / (method.order() as f64 + 1.));
+                    (method.safety_factor() * dt * factor)
+                        .clamp(method.min_step_size(), method.max_step_size())
+                };
+                if !next.is_finite() || next <= 0. {
+                    bail!("adaptive controller produced an invalid next step");
+                }
+                if error >= method.tol() {
+                    retries += 1;
+                    if retries >= method.max_step_iter() {
                         bail!(ODEError::ReachedMaxStepIter);
                     }
-                    dt = new_dt;
-                }
-            } else {
-                for i in 0..n {
-                    let mut s = 0.0;
-                    for (j, kj) in k_vec.iter().enumerate().take(n_k) {
-                        s += Self::BU[j] * kj[i];
+                    if next >= dt {
+                        bail!("rejected ODE step cannot be reduced further");
                     }
-                    y[i] += dt * s;
+                    dt = next;
+                    self.first_ready = fsal;
+                    continue;
                 }
-                return Ok(dt);
             }
+            if fsal {
+                // The last stage already evaluated the accepted state. Store
+                // that exact point, not a second sum with an extra zero term.
+                y.copy_from_slice(temp);
+                stages.copy_within((count - 1) * n.., 0);
+                self.first_ready = true;
+            } else {
+                weighted_sum(temp, stages, B::BU);
+                for (yi, &s) in y.iter_mut().zip(temp.iter()) {
+                    *yi += dt * s;
+                }
+            }
+            return Ok((dt, next));
         }
     }
 }
@@ -473,13 +685,13 @@ impl ButcherTableau for RK5 {
         ],
     ];
     const BU: &'static [f64] = &[
-        5179.0 / 57600.0,
+        35.0 / 384.0,
         0.0,
-        7571.0 / 16695.0,
-        393.0 / 640.0,
-        -92097.0 / 339200.0,
-        187.0 / 2100.0,
-        1.0 / 40.0,
+        500.0 / 1113.0,
+        125.0 / 192.0,
+        -2187.0 / 6784.0,
+        11.0 / 84.0,
+        0.0,
     ];
     const BE: &'static [f64] = &[];
 }
@@ -906,14 +1118,15 @@ impl ButcherTableau for TSIT45 {
         2.324710524099774,
         0.0,
     ];
+    // Tsitouras gives the coefficients of the error estimate, BU - BE
     const BE: &'static [f64] = &[
-        0.001780011052226,
-        0.000816434459657,
-        -0.007880878010262,
-        0.144711007173263,
-        -0.582357165452555,
-        0.458082105929187,
-        1.0 / 66.0,
+        Self::BU[0] - 0.001780011052226,
+        Self::BU[1] - 0.000816434459657,
+        Self::BU[2] + 0.007880878010262,
+        Self::BU[3] - 0.144711007173263,
+        Self::BU[4] + 0.582357165452555,
+        Self::BU[5] - 0.458082105929187,
+        Self::BU[6] + 1.0 / 66.0,
     ];
 
     fn tol(&self) -> f64 {
@@ -1206,8 +1419,9 @@ pub enum ImplicitSolver {
 /// # Member variables
 ///
 /// - `solver`: The implicit solver to use.
-/// - `tol`: The tolerance for the implicit solver.
-/// - `max_step_iter`: The maximum number of iterations for the implicit solver per step.
+/// - `tol`: Positive absolute tolerance for the maximum stage residual.
+/// - `max_step_iter`: Maximum number of nonlinear iterations per step. Failure
+///   to converge returns an error without advancing the state.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
@@ -1241,181 +1455,181 @@ impl GL4 {
 }
 
 impl ODEIntegrator for GL4 {
-    #[allow(non_snake_case)]
-    #[inline]
     fn step<P: ODEProblem>(&self, problem: &P, t: f64, y: &mut [f64], dt: f64) -> Result<f64> {
-        let n = y.len();
-        //let sqrt3 = 3.0_f64.sqrt();
-        //let c = 0.5 * (3.0 - sqrt3) / 6.0;
-        //let d = 0.5 * (3.0 + sqrt3) / 6.0;
-        let mut k1 = vec![0.0; n];
-        let mut k2 = vec![0.0; n];
+        GlBuffer::default().advance(self, problem, t, y, dt)
+    }
 
-        // Initial guess for k1, k2.
-        problem.rhs(t, y, &mut k1)?;
-        k2.copy_from_slice(&k1);
-
-        match self.solver {
-            ImplicitSolver::FixedPoint => {
-                // Fixed-point iteration
-                let mut y1 = vec![0.0; n];
-                let mut y2 = vec![0.0; n];
-
-                for _ in 0..self.max_step_iter {
-                    let k1_old = k1.clone();
-                    let k2_old = k2.clone();
-
-                    for i in 0..n {
-                        y1[i] = y[i] + dt * (A11 * k1[i] + A12 * k2[i]);
-                        y2[i] = y[i] + dt * (A11 * k1[i] + A12 * k2[i]);
-                    }
-
-                    // Compute new k1 and k2
-                    problem.rhs(t + C1 * dt, &y1, &mut k1)?;
-                    problem.rhs(t + C2 * dt, &y2, &mut k2)?;
-
-                    // Check for convergence
-                    let mut max_diff = 0f64;
-                    for i in 0..n {
-                        max_diff = max_diff.max((k1[i] - k1_old[i]).abs());
-                        max_diff = max_diff.max((k2[i] - k2_old[i]).abs());
-                    }
-
-                    if max_diff < self.tol {
-                        break;
-                    }
-                }
-            }
-            ImplicitSolver::Broyden => {
-                let m = 2 * n;
-                let mut U = vec![0.0; m];
-                U[..n].copy_from_slice(&k1);
-                U[n..].copy_from_slice(&k2);
-
-                // F_vec = F(U)
-                let mut F_vec = vec![0.0; m];
-                compute_F(problem, t, y, dt, &U, &mut F_vec)?;
-
-                // Initialize inverse Jacobian matrix
-                let mut J_inv = eye(m);
-
-                // Repeat Broyden's method
-                for _ in 0..self.max_step_iter {
-                    // delta = - J_inv * F_vec
-                    let delta = (&J_inv * &F_vec).mul_scalar(-1.0);
-
-                    // U <- U + delta
-                    U.iter_mut().zip(delta.iter()).for_each(|(u, d)| *u += *d);
-
-                    let mut F_new = vec![0.0; m];
-                    compute_F(problem, t, y, dt, &U, &mut F_new)?;
-
-                    // If infinity norm of F_new is less than tol, break
-                    if F_new.norm(Norm::LInf) < self.tol {
-                        break;
-                    }
-
-                    // Residual: delta_F = F_new - F_vec
-                    let delta_F = F_new.sub_vec(&F_vec);
-
-                    // J_inv * delta_F
-                    let J_inv_delta_F = &J_inv * &delta_F;
-
-                    let denom = delta.dot(&J_inv_delta_F);
-                    if denom.abs() < 1e-12 {
-                        break;
-                    }
-
-                    // Broyden's "good" update for the inverse Jacobian
-                    // J_inv <- J_inv + ((delta - J_inv * delta_F) * delta^T * J_inv) / denom
-                    let delta_minus_J_inv_delta_F = delta.sub_vec(&J_inv_delta_F).to_col();
-                    let delta_T_J_inv = &delta.to_row() * &J_inv;
-                    let update = (delta_minus_J_inv_delta_F * delta_T_J_inv) / denom;
-                    J_inv = J_inv + update;
-                    F_vec = F_new;
-                }
-
-                k1.copy_from_slice(&U[..n]);
-                k2.copy_from_slice(&U[n..]);
-            }
+    fn stepper<'a, P: ODEProblem + 'a>(
+        &'a self,
+        problem: &'a P,
+    ) -> impl FnMut(f64, &mut [f64], f64) -> Result<(f64, f64)> + 'a {
+        let mut work = GlBuffer::default();
+        move |t, y, dt| {
+            work.advance(self, problem, t, y, dt)?;
+            Ok((dt, dt))
         }
-
-        for i in 0..n {
-            y[i] += dt * (B1 * k1[i] + B2 * k2[i]);
-        }
-
-        Ok(dt)
     }
 }
 
-/// Helper function to compute the function F(U) for the implicit solver.
-/// y1 = y + dt*(c*k1 + d*k2 - sqrt3/2*(k2-k1))
-/// y2 = y + dt*(c*k1 + d*k2 + sqrt3/2*(k2-k1))
-//#[allow(non_snake_case)]
-//fn compute_F<P: ODEProblem>(
-//    problem: &P,
-//    t: f64,
-//    y: &[f64],
-//    dt: f64,
-//    c: f64,
-//    d: f64,
-//    sqrt3: f64,
-//    U: &[f64],
-//    F: &mut [f64],
-//) -> Result<()> {
-//    let n = y.len();
-//    let mut y1 = vec![0.0; n];
-//    let mut y2 = vec![0.0; n];
-//
-//    for i in 0..n {
-//        let k1 = U[i];
-//        let k2 = U[n + i];
-//        y1[i] = y[i] + dt * (c * k1 + d * k2 - sqrt3 * (k2 - k1) / 2.0);
-//        y2[i] = y[i] + dt * (c * k1 + d * k2 + sqrt3 * (k2 - k1) / 2.0);
-//    }
-//
-//    let mut f1 = vec![0.0; n];
-//    let mut f2 = vec![0.0; n];
-//    problem.rhs(t + c * dt, &y1, &mut f1)?;
-//    problem.rhs(t + d * dt, &y2, &mut f2)?;
-//
-//    // F = [ k1 - f1, k2 - f2 ]
-//    for i in 0..n {
-//        F[i] = U[i] - f1[i];
-//        F[n + i] = U[n + i] - f2[i];
-//    }
-//    Ok(())
-//}
-/// Helper function to compute the residual F(U) = U - f(y + dt*A*U)
-#[allow(non_snake_case)]
-fn compute_F<P: ODEProblem>(
-    problem: &P,
-    t: f64,
-    y: &[f64],
-    dt: f64,
-    U: &[f64], // U is a concatenated vector [k1, k2]
-    F: &mut [f64],
-) -> Result<()> {
+#[derive(Default)]
+struct GlBuffer {
+    data: Vec<f64>,
+    inverse: Option<Matrix>,
+}
+
+impl GlBuffer {
+    fn advance<P: ODEProblem>(
+        &mut self,
+        method: &GL4,
+        problem: &P,
+        t: f64,
+        y: &mut [f64],
+        dt: f64,
+    ) -> Result<f64> {
+        if !(method.tol.is_finite() && method.tol > 0.) || method.max_step_iter == 0 {
+            bail!("GL4 requires a positive finite tolerance and iteration budget");
+        }
+        let n = y.len();
+        let m = 2 * n;
+        let blocks = match method.solver {
+            ImplicitSolver::FixedPoint => 3,
+            ImplicitSolver::Broyden => 7,
+        };
+        self.data
+            .resize(m.checked_mul(blocks).expect("GL4 workspace too large"), 0.);
+        let (stages, work) = self.data.split_at_mut(m);
+        let (points, work) = work.split_at_mut(m);
+        let (k1, k2) = stages.split_at_mut(n);
+        k1.fill(0.);
+        problem.rhs(t, y, k1)?;
+        k2.copy_from_slice(k1);
+
+        // Both solvers evaluate the same two stage points. Fixed point
+        // iterates from the previous slopes; Broyden requests fresh output.
+        let mut evaluate = |u: &[f64], out: &mut [f64]| -> Result<()> {
+            let (k1, k2) = u.split_at(n);
+            let (y1, y2) = points.split_at_mut(n);
+            stage_points(y, dt, k1, k2, y1, y2);
+            let (f1, f2) = out.split_at_mut(n);
+            problem.rhs(t + C1 * dt, y1, f1)?;
+            problem.rhs(t + C2 * dt, y2, f2)
+        };
+        match method.solver {
+            ImplicitSolver::FixedPoint => {
+                // Keep both RHS output slices in place. The copy preserves
+                // the candidate whose residual we are about to check.
+                for iteration in 0..=method.max_step_iter {
+                    work.copy_from_slice(stages);
+                    evaluate(work, stages)?;
+                    if iteration > 0 && residual_converged(work, stages, method.tol) {
+                        return Ok(finish_gl4(y, work, dt));
+                    }
+                }
+                bail!(ODEError::ReachedMaxStepIter)
+            }
+            ImplicitSolver::Broyden => {
+                let mut residual = |u: &[f64], f: &mut [f64]| -> Result<()> {
+                    f.fill(0.);
+                    evaluate(u, f)?;
+                    for (v, &k) in f.iter_mut().zip(u) {
+                        *v = k - *v;
+                    }
+                    Ok(())
+                };
+                let (mut f, work) = work.split_at_mut(m);
+                let (mut next, work) = work.split_at_mut(m);
+                let (delta, work) = work.split_at_mut(m);
+                let (product, row) = work.split_at_mut(m);
+                residual(stages, f)?;
+                // Reuse storage, never the numerical Jacobian across steps.
+                let inv = match &mut self.inverse {
+                    Some(inv) if inv.row == m => {
+                        inv.data.fill(0.);
+                        for i in 0..m {
+                            inv[(i, i)] = 1.;
+                        }
+                        inv
+                    }
+                    slot => slot.insert(eye(m)),
+                };
+                for iteration in 0..method.max_step_iter {
+                    if m != 0 {
+                        gemv(-1., inv, f, 0., delta);
+                    }
+                    for (k, &d) in stages.iter_mut().zip(delta.iter()) {
+                        *k += d;
+                    }
+                    residual(stages, next)?;
+                    if next.iter().all(|v| v.abs() < method.tol) {
+                        return Ok(finish_gl4(y, stages, dt));
+                    }
+                    if iteration + 1 == method.max_step_iter {
+                        break;
+                    }
+
+                    // Reuse the old residual for the secant difference.
+                    for (old, &new) in f.iter_mut().zip(next.iter()) {
+                        *old = new - *old;
+                    }
+                    gemv(1., inv, f, 0., product);
+                    let max_abs = |v: &[f64]| v.iter().fold(0f64, |a, x| a.max(x.abs()));
+                    let sx = max_abs(delta);
+                    let sy = max_abs(product);
+                    if sx == 0. || sy == 0. || !sx.is_finite() || !sy.is_finite() {
+                        bail!("GL4 Broyden update broke down before convergence");
+                    }
+                    // Scale both sides before taking the inner product.
+                    let mut denom = 0.;
+                    for i in 0..m {
+                        let correction = (delta[i] - product[i]) / sy;
+                        delta[i] /= sx;
+                        denom += delta[i] * (product[i] / sy);
+                        product[i] = correction;
+                    }
+                    if !denom.is_finite() || denom.abs() <= f64::EPSILON * m as f64 {
+                        bail!("GL4 Broyden update broke down before convergence");
+                    }
+                    gevm(1., delta, inv, 0., row);
+                    // eye creates row-major storage. Apply the rank-one
+                    // correction directly, without a second dense matrix.
+                    for (dst, &v) in inv.data.chunks_exact_mut(m).zip(product.iter()) {
+                        for (a, &b) in dst.iter_mut().zip(row.iter()) {
+                            *a += v * b / denom;
+                        }
+                    }
+                    std::mem::swap(&mut f, &mut next);
+                }
+                bail!(ODEError::ReachedMaxStepIter)
+            }
+        }
+    }
+}
+
+// Separate slice arguments expose the disjoint output ranges to the vectorizer.
+#[inline(never)]
+fn stage_points(y: &[f64], dt: f64, k1: &[f64], k2: &[f64], y1: &mut [f64], y2: &mut [f64]) {
     let n = y.len();
-    let (k1_slice, k2_slice) = U.split_at(n);
-
-    let mut y1 = vec![0.0; n];
-    let mut y2 = vec![0.0; n];
-
+    let (a, b) = (&k1[..n], &k2[..n]);
+    let (p, q) = (&mut y1[..n], &mut y2[..n]);
     for i in 0..n {
-        y1[i] = y[i] + dt * (A11 * k1_slice[i] + A12 * k2_slice[i]);
-        y2[i] = y[i] + dt * (A21 * k1_slice[i] + A22 * k2_slice[i]);
+        p[i] = y[i] + dt * (A11 * a[i] + A12 * b[i]);
+        q[i] = y[i] + dt * (A21 * a[i] + A22 * b[i]);
     }
+}
 
-    // F is an output parameter, its parts f1 and f2 are stored temporarily
-    let (f1, f2) = F.split_at_mut(n);
-    problem.rhs(t + C1 * dt, &y1, f1)?;
-    problem.rhs(t + C2 * dt, &y2, f2)?;
+fn residual_converged(current: &[f64], next: &[f64], tol: f64) -> bool {
+    // Reject early, but allow a branch-free reduction over the remaining
+    // components when the first slope is already within tolerance.
+    let mut pairs = current.iter().zip(next);
+    let first = pairs.next().map_or(true, |(a, b)| (a - b).abs() < tol);
+    first && pairs.fold(true, |ok, (a, b)| ok & ((a - b).abs() < tol))
+}
 
-    // Compute final residual F = [k1 - f1, k2 - f2]
-    for i in 0..n {
-        f1[i] = k1_slice[i] - f1[i];
-        f2[i] = k2_slice[i] - f2[i];
+fn finish_gl4(y: &mut [f64], stages: &[f64], dt: f64) -> f64 {
+    let (k1, k2) = stages.split_at(y.len());
+    let k2 = &k2[..y.len()];
+    for i in 0..y.len() {
+        y[i] += dt * (B1 * k1[i] + B2 * k2[i]);
     }
-    Ok(())
+    dt
 }

@@ -90,25 +90,34 @@ impl SPMatrix {
         let col_ptr = self.col_ptr();
         let row_ics = self.row_ics();
         let data = self.data();
-        let mut count = vec![0usize; row];
         let mut result = Self::new(col, row, nnz);
+        if col == 0 {
+            return result;
+        }
 
-        for i in 0..col {
-            for &k in &row_ics[col_ptr[i]..col_ptr[i + 1]] {
-                count[k] += 1;
+        let columns = col_ptr[..=col].windows(2);
+        let ends = &mut result.col_ptr[1..];
+
+        for bounds in columns.clone() {
+            for &k in &row_ics[bounds[0]..bounds[1]] {
+                ends[k] += 1;
             }
         }
-        for (j, c) in count.iter_mut().enumerate().take(row) {
-            result.col_ptr[j + 1] = result.col_ptr[j] + *c;
-            *c = 0;
+
+        // Turn counts into start cursors. Scattering advances each cursor
+        // to its final column end; the first column pointer stays zero.
+        let mut offset = 0;
+        for end in ends.iter_mut() {
+            let count = *end;
+            *end = offset;
+            offset += count;
         }
-        for i in 0..col {
-            for j in col_ptr[i]..col_ptr[i + 1] {
-                let k = row_ics[j];
-                let index = result.col_ptr[k] + count[k];
-                result.row_ics[index] = i;
-                result.data[index] = data[j];
-                count[k] += 1;
+        for (i, bounds) in columns.enumerate() {
+            for j in bounds[0]..bounds[1] {
+                let end = &mut ends[row_ics[j]];
+                result.row_ics[*end] = i;
+                result.data[*end] = data[j];
+                *end += 1;
             }
         }
         result
