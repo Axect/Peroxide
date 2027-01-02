@@ -1044,6 +1044,18 @@ impl LinearOp<Vec<C64>, Vec<C64>> for ComplexMatrix {
 
 /// R like cbind - concatenate two comlex matrix by column direction
 pub fn complex_cbind(m1: ComplexMatrix, m2: ComplexMatrix) -> Result<ComplexMatrix> {
+    if m1.shape != Shape::Col && m1.row.min(m1.col) > 1 {
+        if m1.row != m2.row {
+            bail!(ConcatenateError::DifferentLength);
+        }
+        return Ok(ComplexMatrix {
+            data: bind_reordered_lhs(m1.data, m2.data, m1.row, m2.shape != Shape::Col),
+            row: m1.row,
+            col: m1.col + m2.col,
+            shape: Shape::Col,
+        });
+    }
+
     let mut temp = m1;
     if temp.shape != Shape::Col {
         temp = temp.change_shape();
@@ -1068,6 +1080,18 @@ pub fn complex_cbind(m1: ComplexMatrix, m2: ComplexMatrix) -> Result<ComplexMatr
 
 /// R like rbind - concatenate two complex matrix by row direction
 pub fn complex_rbind(m1: ComplexMatrix, m2: ComplexMatrix) -> Result<ComplexMatrix> {
+    if m1.shape != Shape::Row && m1.row.min(m1.col) > 1 {
+        if m1.col != m2.col {
+            bail!(ConcatenateError::DifferentLength);
+        }
+        return Ok(ComplexMatrix {
+            data: bind_reordered_lhs(m1.data, m2.data, m1.col, m2.shape != Shape::Row),
+            row: m1.row + m2.row,
+            col: m1.col,
+            shape: Shape::Row,
+        });
+    }
+
     let mut temp = m1;
     if temp.shape != Shape::Row {
         temp = temp.change_shape();
@@ -1088,6 +1112,42 @@ pub fn complex_rbind(m1: ComplexMatrix, m2: ComplexMatrix) -> Result<ComplexMatr
     v.extend_from_slice(&temp2.data[..]);
     r += temp2.row;
     Ok(cmatrix(v, r, c, Shape::Row))
+}
+
+// The output consists of consecutive runs of `shared` elements.
+fn bind_reordered_lhs(lhs: Vec<C64>, rhs: Vec<C64>, shared: usize, rhs_reorder: bool) -> Vec<C64> {
+    let mut out = Vec::with_capacity(lhs.len() + rhs.len());
+    append_reordered(&mut out, &lhs, shared);
+    drop(lhs);
+    // Empty and one-column/one-row inputs need no permutation.
+    if rhs_reorder && rhs.len() > shared {
+        append_reordered(&mut out, &rhs, shared);
+    } else {
+        out.extend_from_slice(&rhs);
+    }
+    out
+}
+
+fn append_reordered(out: &mut Vec<C64>, src: &[C64], outer: usize) {
+    let inner = src.len() / outer;
+    if outer.min(inner) < 16 || src.len() < 4096 {
+        for j in 0..inner {
+            out.extend(src[j..].iter().step_by(inner).copied());
+        }
+    } else {
+        let start = out.len();
+        out.resize(start + src.len(), C64::default());
+        // Use narrower row tiles when the source stride is wide.
+        let tile = if inner >= 128 { 8 } else { 32 };
+        for (block, rows) in src.chunks(tile * inner).enumerate() {
+            let first = tile * block;
+            for (j, dst) in out[start..].chunks_exact_mut(outer).enumerate() {
+                for (slot, &value) in dst[first..].iter_mut().zip(rows[j..].iter().step_by(inner)) {
+                    *slot = value;
+                }
+            }
+        }
+    }
 }
 
 impl MatrixProduct for ComplexMatrix {
