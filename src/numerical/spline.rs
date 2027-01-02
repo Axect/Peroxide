@@ -782,14 +782,7 @@ impl Calculus for CubicSpline {
     }
 
     fn integral(&self) -> Self {
-        let mut polynomials: Vec<(Range<f64>, Polynomial)> = self.clone().into();
-
-        polynomials = polynomials
-            .into_iter()
-            .map(|(r, poly)| (r, poly.integral()))
-            .collect();
-
-        Self::from(polynomials)
+        Self::from(integral_pieces(&self.polynomials))
     }
 
     fn integrate<T: Into<f64> + Copy>(&self, interval: (T, T)) -> f64 {
@@ -934,14 +927,7 @@ impl Calculus for CubicHermiteSpline {
     }
 
     fn integral(&self) -> Self {
-        let mut polynomials: Vec<(Range<f64>, Polynomial)> = self.clone().into();
-
-        polynomials = polynomials
-            .into_iter()
-            .map(|(r, poly)| (r, poly.integral()))
-            .collect();
-
-        Self::from(polynomials)
+        Self::from(integral_pieces(&self.polynomials))
     }
 
     fn integrate<T: Into<f64> + Copy>(&self, interval: (T, T)) -> f64 {
@@ -1508,6 +1494,24 @@ impl Spline<(f64, f64)> for BSpline {
         let mut buf = vec![0f64; self.degree + 1];
         v.iter().map(|&t| self.eval_local(t, &mut buf)).collect()
     }
+}
+
+/// Antiderivatives of the pieces, with constants that make them continuous at the nodes.
+/// The first piece has constant zero.
+fn integral_pieces(polynomials: &[(Range<f64>, Polynomial)]) -> Vec<(Range<f64>, Polynomial)> {
+    let mut end = None;
+    polynomials
+        .iter()
+        .map(|(r, poly)| {
+            let mut integral = poly.integral();
+            if let Some(value) = end {
+                let jump: f64 = value - integral.eval(r.start);
+                integral = integral + jump;
+            }
+            end = Some(integral.eval(r.end));
+            (r.clone(), integral)
+        })
+        .collect()
 }
 
 /// Integrate piecewise polynomials over `interval`, with `integrate((b, a)) = -integrate((a, b))`.
