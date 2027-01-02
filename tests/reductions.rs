@@ -22,8 +22,35 @@ fn both_layouts(r: usize, c: usize) -> [Matrix; 2] {
 }
 
 #[test]
+fn moments_preserve_small_spreads_and_cancellation() {
+    assert_eq!(vec![1e16, 1., -1e16].mean(), 1. / 3.);
+    assert_eq!(vec![1e16, 1e16 + 2.].var(), 2.);
+    assert_eq!(vec![16777216f32, 16777218.].var(), 2.);
+    assert_eq!(vec![f64::MAX; 7].mean(), f64::MAX);
+    assert_eq!(vec![f64::MAX; 7].var(), 0.);
+    let (h, s) = (f64::MAX, f64::from_bits(4));
+    let v = vec![h, h, -h, -h, s, s, s, s];
+    assert_eq!(v.mean().to_bits(), 2);
+    let m = matrix(v, 8, 1, Col);
+    for a in [&m, &m.change_shape()] {
+        assert_eq!(a.mean()[0].to_bits(), 2);
+    }
+    for x in [1e-200f64, 1e200, 1e308] {
+        let v = vec![x, -x];
+        assert_eq!(v.mean(), 0.);
+        assert!((v.sd() / x - std::f64::consts::SQRT_2).abs() < 1e-15);
+        let m = matrix(vec![x, 1e16, -x, 1e16 + 2.], 2, 2, Row);
+        for a in [&m, &m.change_shape()] {
+            assert_eq!(a.mean(), [0., 1e16]);
+            assert_eq!(a.var(), [v.var(), 2.]);
+            assert_eq!(a.sd(), [v.sd(), std::f64::consts::SQRT_2]);
+        }
+    }
+}
+
+#[test]
 fn matrix_stats_match_column_vectors_bitwise() {
-    for &(r, c) in &[(2, 3), (5, 1), (9, 4), (17, 3)] {
+    for &(r, c) in &[(2, 3), (5, 1), (9, 4), (17, 3), (32, 4), (101, 17)] {
         for m in both_layouts(r, c) {
             let cols: Vec<Vec<f64>> = (0..c).map(|j| m.col(j)).collect();
             let mean: Vec<f64> = cols.iter().map(|v| v.mean()).collect();
@@ -34,6 +61,27 @@ fn matrix_stats_match_column_vectors_bitwise() {
             assert_eq!(bits(&m.sd()), bits(&sd));
         }
     }
+}
+
+#[test]
+fn rowwise_extreme_columns_are_independent() {
+    let mut data = Vec::new();
+    for i in 0..64 {
+        let sign = if i % 2 == 0 { 1. } else { -1. };
+        data.extend([
+            f64::MAX,
+            sign * 1e-200,
+            sign * 1e308,
+            i as f64,
+            1.,
+            f64::NAN,
+        ]);
+    }
+    let a = matrix(data, 64, 6, Row);
+    let b = a.change_shape();
+    assert_eq!(bits(&a.mean()), bits(&b.mean()));
+    assert_eq!(bits(&a.var()), bits(&b.var()));
+    assert_eq!(bits(&a.sd()), bits(&b.sd()));
 }
 
 #[test]

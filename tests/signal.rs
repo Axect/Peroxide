@@ -14,6 +14,63 @@ fn cropped_convolution() {
 }
 
 #[test]
+fn short_kernel_preserves_cancellation_order() {
+    let a = [1e16, -1e16, 1., 2., f64::INFINITY];
+    let b = [1., 1., 1.];
+    assert_eq!(conv(&a, &b, Full)[2], 1.);
+    assert_eq!(conv(&a, &b, Same)[1], 1.);
+    assert_eq!(conv(&a, &b, Valid)[0], 1.);
+    assert!(conv(&a, &[0., 1.], Valid)[3].is_nan());
+}
+
+#[test]
+fn packed_padding_is_reset_between_products() {
+    // Shrink both channels at fixed padding, then exceed the cache limit.
+    for (m, n) in [(2048, 2048), (1701, 1500), (1500, 1701), (8193, 8193)] {
+        let out = conv(&vec![2.; m], &vec![-3.; n], Full);
+        for (i, &v) in out.iter().enumerate() {
+            let count = (i + 1).min(m).min(n).min(m + n - 1 - i);
+            assert!((v + 6. * count as f64).abs() < 1e-8);
+        }
+    }
+}
+
+#[cfg(feature = "num-complex")]
+#[test]
+fn bluestein_across_cache_limit() {
+    for n in [16383, 16385] {
+        let mut input = vec![0.; n];
+        input[n - 1] = 1.;
+        let first = fft(&input);
+        // A cache hit can switch to a precomputed permutation. For a
+        // requested length above the cache limit the plan is rebuilt.
+        assert_eq!(fft(&input), first);
+        for (k, z) in first.iter().enumerate() {
+            let angle = std::f64::consts::TAU * k as f64 / n as f64;
+            assert!((z.re - angle.cos()).abs() < 1e-10);
+            assert!((z.im - angle.sin()).abs() < 1e-10);
+        }
+    }
+}
+
+#[cfg(feature = "complex")]
+#[test]
+fn singleton_axis_matches_vector_transform() {
+    let input: Vec<_> = (0..97).map(|i| (i % 7) as f64).collect();
+    let expected = fft(&input);
+    for (rows, cols) in [(1, 97), (97, 1)] {
+        for layout in [Row, Col] {
+            let m = cmatrix(input.clone(), rows, cols, layout);
+            let out = fft2(&m);
+            assert_eq!(out.layout(), layout);
+            for (i, &z) in expected.iter().enumerate() {
+                assert_eq!(out[(i / cols, i % cols)], z);
+            }
+        }
+    }
+}
+
+#[test]
 #[should_panic(expected = "nonempty")]
 fn empty_input() {
     conv(&[1.], &[], Full);

@@ -44,6 +44,8 @@ fn binary_ops_match_indexing_for_all_layouts() {
         (4, 4),
         (1, 5),
         (5, 1),
+        (7, 11),
+        (0, 0),
         (0, 3),
         (3, 0),
     ] {
@@ -63,6 +65,66 @@ fn binary_ops_match_indexing_for_all_layouts() {
                 assert_same(&a.sub_vec(&b), &sub);
                 assert_same(&a.hadamard(&b), &mul);
                 assert_same(&a.zip_with(|x, y| x.atan2(y), &b), &zip);
+            }
+        }
+    }
+}
+
+#[test]
+fn hadamard_mixed_layout_preserves_ieee_values() {
+    let values = [
+        0.0,
+        -0.0,
+        1.5,
+        -2.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(1),
+    ];
+    for (r, c) in [
+        (7, 11),
+        (96, 128),
+        (35, 37),
+        (3, 513),
+        (513, 3),
+        (1, 513),
+        (513, 1),
+    ] {
+        let a = matrix(
+            (0..r * c).map(|i| values[i % values.len()]).collect(),
+            r,
+            c,
+            Row,
+        );
+        let b = matrix(
+            (0..r * c).map(|i| values[(i / 7) % values.len()]).collect(),
+            r,
+            c,
+            Col,
+        );
+
+        for (lhs, rhs) in [(&a, &b), (&b, &a)] {
+            let got = lhs.hadamard(rhs);
+            assert_eq!((got.nrow(), got.ncol(), got.layout()), (r, c, lhs.layout()));
+            for i in 0..r {
+                for j in 0..c {
+                    let expected = lhs[(i, j)] * rhs[(i, j)];
+                    let actual = got[(i, j)];
+                    if expected.is_nan() {
+                        assert!(actual.is_nan(), "{}x{} ({}, {})", r, c, i, j);
+                    } else {
+                        assert_eq!(
+                            actual.to_bits(),
+                            expected.to_bits(),
+                            "{}x{} ({}, {})",
+                            r,
+                            c,
+                            i,
+                            j
+                        );
+                    }
+                }
             }
         }
     }

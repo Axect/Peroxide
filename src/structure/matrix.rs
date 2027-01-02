@@ -154,11 +154,24 @@
 //!     fn main() {
 //!     # #[cfg(feature="csv")]
 //!     # {
+//!     #     struct ScratchDir(std::path::PathBuf);
+//!     #     impl Drop for ScratchDir {
+//!     #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+//!     #     }
+//!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-csv-{}", std::process::id()));
+//!     #     std::fs::create_dir(&dir).expect("create doctest directory");
+//!     #     let dir = ScratchDir(dir);
+//!         let matrix_path = "matrix.csv";
+//!         let header_path = "header.csv";
+//!     #     let matrix_path = dir.0.join(matrix_path);
+//!     #     let header_path = dir.0.join(header_path);
+//!     #     let matrix_path = matrix_path.to_str().expect("UTF-8 temp path");
+//!     #     let header_path = header_path.to_str().expect("UTF-8 temp path");
 //!         let a = ml_matrix("1 2;3 4");
-//!         a.write("example_data/matrix.csv").expect("Can't write file");
+//!         a.write(matrix_path).expect("Can't write file");
 //!
 //!         let b = ml_matrix("1 2; 3 4; 5 6");
-//!         b.write_with_header("example_data/header.csv", vec!["odd", "even"])
+//!         b.write_with_header(header_path, vec!["odd", "even"])
 //!             .expect("Can't write header file");
 //!     # }
 //!         println!("Complete!")
@@ -1557,8 +1570,18 @@ impl Matrix {
     /// use peroxide::fuga::*;
     ///
     /// fn main() -> Result<(), Box<dyn Error>> {
+    /// #     struct ScratchDir(std::path::PathBuf);
+    /// #     impl Drop for ScratchDir {
+    /// #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    /// #     }
+    /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-write-{}", std::process::id()));
+    /// #     std::fs::create_dir(&dir)?;
+    /// #     let dir = ScratchDir(dir);
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
+    /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     a.write("example_data/test.csv")?;
+    ///     a.write(path)?;
     ///
     ///     Ok(())
     /// }
@@ -1588,8 +1611,18 @@ impl Matrix {
     /// use peroxide::fuga::*;
     ///
     /// fn main() -> Result<(), Box<dyn Error>> {
+    /// #     struct ScratchDir(std::path::PathBuf);
+    /// #     impl Drop for ScratchDir {
+    /// #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    /// #     }
+    /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-write-round-{}", std::process::id()));
+    /// #     std::fs::create_dir(&dir)?;
+    /// #     let dir = ScratchDir(dir);
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
+    /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     a.write_round("example_data/test.csv", 0)?;
+    ///     a.write_round(path, 0)?;
     ///
     ///     Ok(())
     /// }
@@ -1662,20 +1695,23 @@ impl Matrix {
     /// #[macro_use]
     /// extern crate peroxide;
     /// use peroxide::fuga::*;
-    /// use std::process;
     ///
     /// fn main() -> Result<(), Box<dyn Error>> {
+    /// #     struct ScratchDir(std::path::PathBuf);
+    /// #     impl Drop for ScratchDir {
+    /// #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    /// #     }
+    /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-read-{}", std::process::id()));
+    /// #     std::fs::create_dir(&dir)?;
+    /// #     let dir = ScratchDir(dir);
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
+    /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     a.write_round("example_data/test.csv", 0)?;
+    ///     a.write_round(path, 0)?;
     ///
-    ///     let b = Matrix::read("example_data/test.csv", false, ','); // header = false, delimiter = ','
-    ///     match b {
-    ///         Ok(mat) => println!("{}", mat),
-    ///         Err(err) => {
-    ///             println!("{}", err);
-    ///             process::exit(1);
-    ///         }
-    ///     }
+    ///     let b = Matrix::read(path, false, ',')?; // header = false, delimiter = ','
+    ///     println!("{}", b);
     ///
     ///     Ok(())
     /// }
@@ -1959,26 +1995,30 @@ impl ParallelNormed for Matrix {
         match kind {
             Norm::F => crate::structure::vector::euclidean_norm(&self.data),
             Norm::Lpq(p, q) => {
-                let s = (0..self.col)
-                    .into_par_iter()
-                    .map(|j| {
-                        // Same per-column summation order as indexing `self[(i, j)]`.
-                        let s_row = match self.shape {
-                            Col => self.data[j * self.row..(j + 1) * self.row]
-                                .iter()
-                                .map(|x| x.abs().powf(p))
-                                .sum::<f64>(),
-                            Row => self
-                                .data
-                                .iter()
-                                .skip(j)
-                                .step_by(self.col)
-                                .map(|x| x.abs().powf(p))
-                                .sum::<f64>(),
-                        };
-                        s_row.powf(q / p)
-                    })
-                    .sum::<f64>();
+                let column_term = |j| {
+                    // Same per-column summation order as indexing `self[(i, j)]`.
+                    let s_row = match self.shape {
+                        Col => self.data[j * self.row..(j + 1) * self.row]
+                            .iter()
+                            .map(|x| x.abs().powf(p))
+                            .sum::<f64>(),
+                        Row => self
+                            .data
+                            .iter()
+                            .skip(j)
+                            .step_by(self.col)
+                            .map(|x| x.abs().powf(p))
+                            .sum::<f64>(),
+                    };
+                    s_row.powf(q / p)
+                };
+                // Zero or one column cannot split. Multiple columns keep Rayon's
+                // reduction tree even in a one-worker pool.
+                let s = if self.col <= 1 {
+                    (0..self.col).map(column_term).sum::<f64>()
+                } else {
+                    (0..self.col).into_par_iter().map(column_term).sum::<f64>()
+                };
                 s.powf(1f64 / q)
             }
             Norm::L1 | Norm::LInf | Norm::L2 => self.norm(kind),
@@ -2098,6 +2138,70 @@ where
     (data, rows, cols, shape)
 }
 
+// Keep mixed-layout traversal out of the same-layout hot path.
+#[inline(never)]
+fn hadamard_mixed(lhs: &Matrix, rhs: &Matrix) -> Matrix {
+    let data = if lhs.row <= 1 || lhs.col <= 1 {
+        zip_new(&lhs.data, rhs, true, |x, y| x * y)
+    } else {
+        hadamard_mixed_data(lhs, rhs)
+    };
+    Matrix {
+        data,
+        row: lhs.row,
+        col: lhs.col,
+        shape: lhs.shape,
+    }
+}
+
+fn hadamard_mixed_data(lhs: &Matrix, rhs: &Matrix) -> Vec<f64> {
+    let (outer, inner) = storage_dims(rhs);
+    // Small operands or a short output stride favor reading RHS sequentially.
+    if lhs.data.len() < 256 || outer < 4 {
+        let mut out = vec![0.0; lhs.data.len()];
+        for (i, src) in rhs.data.chunks_exact(inner).enumerate() {
+            for (j, &y) in src.iter().enumerate() {
+                let k = j * outer + i;
+                out[k] = lhs.data[k] * y;
+            }
+        }
+        return out;
+    }
+
+    // For inputs larger than L1, strides of four 64-byte cache lines or
+    // multiples of that stride can concentrate reads in fewer sets. Reuse
+    // adjacent RHS values on the same visit in that case.
+    const WIDTH: usize = 4;
+    if lhs.data.len() >= 8192 && inner % (WIDTH * 8) == 0 {
+        return hadamard_grouped::<WIDTH>(&lhs.data, &rhs.data, outer, inner);
+    }
+    zip_new(&lhs.data, rhs, false, |x, y| x * y)
+}
+
+fn hadamard_grouped<const WIDTH: usize>(
+    lhs: &[f64],
+    rhs: &[f64],
+    outer: usize,
+    inner: usize,
+) -> Vec<f64> {
+    let mut out = vec![0.0; lhs.len()];
+    let group = WIDTH * outer;
+    for (block, (dst, lhs)) in out
+        .chunks_exact_mut(group)
+        .zip(lhs.chunks_exact(group))
+        .enumerate()
+    {
+        let first = block * WIDTH;
+        for (i, src) in rhs.chunks_exact(inner).enumerate() {
+            for (j, &y) in src[first..][..WIDTH].iter().enumerate() {
+                let k = j * outer + i;
+                dst[k] = lhs[k] * y;
+            }
+        }
+    }
+    out
+}
+
 impl MatrixProduct for Matrix {
     fn kronecker(&self, other: &Self) -> Self {
         let (data, row, col, shape) = kron_data(self, other, other.shape);
@@ -2110,7 +2214,13 @@ impl MatrixProduct for Matrix {
     }
 
     fn hadamard(&self, other: &Self) -> Matrix {
-        zip_ref(self, other, |x, y| x * y)
+        assert_eq!(self.row, other.row);
+        assert_eq!(self.col, other.col);
+        if self.shape != other.shape {
+            return hadamard_mixed(self, other);
+        }
+        let data = zip_new(&self.data, other, true, |x, y| x * y);
+        matrix(data, self.row, self.col, self.shape)
     }
 }
 
@@ -3244,9 +3354,10 @@ impl LinearAlgebra<Matrix> for Matrix {
                     if pq == 0f64 {
                         return None;
                     }
+                    let row = if i + 1 < n { self.row(i) } else { Vec::new() };
                     for j in i + 1..n {
                         q[j] = w.col(j).dot(&m_i) / pq;
-                        p[j] = z.col(j).dot(&self.row(i)) / pq;
+                        p[j] = z.col(j).dot(&row) / pq;
                     }
                     for j in i + 1..n {
                         for k in 0..i + 1 {
@@ -3271,17 +3382,17 @@ impl LinearAlgebra<Matrix> for Matrix {
                     if p_ii == 0f64 {
                         return None;
                     }
+                    let row = if i + 1 < n { self.row(i) } else { Vec::new() };
                     for j in i + 1..n {
                         q[(i, j)] = w.col(j).dot(&m_i) / p_ii;
-                        p[(i, j)] = z.col(j).dot(&self.row(i)) / p_ii;
+                        p[(i, j)] = z.col(j).dot(&row) / p_ii;
                         for k in 0..j {
                             w[(k, j)] -= q[(i, j)] * w[(k, i)];
                             z[(k, j)] -= p[(i, j)] * z[(k, i)];
                         }
                     }
-                    unsafe {
-                        let col_ptr = z.col_mut(i);
-                        col_ptr.into_iter().for_each(|x| *x /= p_ii);
+                    for k in 0..n {
+                        z[(k, i)] /= p_ii;
                     }
                 }
                 Some(WAZD { w, z, d: eye(n) })
@@ -3459,6 +3570,10 @@ impl LinearAlgebra<Matrix> for Matrix {
     fn rref(&self) -> Matrix {
         let max_abs = self.data.iter().fold(0f64, |acc, &x| acc.max(x.abs()));
         let epsilon = (max_abs * 1e-12).max(1e-15);
+        let (sr, sc) = match self.shape {
+            Row => (self.col, 1),
+            Col => (1, self.row),
+        };
 
         let mut lead = 0usize;
         let mut result = self.clone();
@@ -3477,20 +3592,31 @@ impl LinearAlgebra<Matrix> for Matrix {
                     }
                 }
             }
-            unsafe {
-                result.swap(i, r, Row);
+            let pivot = r * sr;
+            if i != r {
+                let other = i * sr;
+                for c in 0..result.col {
+                    let offset = c * sc;
+                    result.data.swap(other + offset, pivot + offset);
+                }
             }
             let tmp = result[(r, lead)];
             if tmp.abs() > epsilon {
-                unsafe {
-                    result.row_mut(r).iter_mut().for_each(|t| *(*t) /= tmp);
+                for c in 0..result.col {
+                    result.data[pivot + c * sc] /= tmp;
                 }
             }
             for j in 0..result.row {
                 if j != r {
-                    let tmp1 = result.row(r).mul_scalar(result[(j, lead)]);
-                    let tmp2 = result.row(j).sub_vec(&tmp1);
-                    result.subs_row(j, &tmp2);
+                    // Read the multiplier before overwriting its lead entry.
+                    // Even a zero multiplier must propagate nonfinite products.
+                    let scale = result[(j, lead)];
+                    let row = j * sr;
+                    for c in 0..result.col {
+                        let offset = c * sc;
+                        let product = result.data[pivot + offset] * scale;
+                        result.data[row + offset] -= product;
+                    }
                 }
             }
             lead += 1;
@@ -5465,10 +5591,8 @@ fn swap_row_tail(data: &mut [f64], n: usize, a: usize, b: usize, from: usize) {
 ///
 /// Works in place on the native storage order of `m`, so every inner loop is contiguous.
 /// On return the strict lower part holds the negated multipliers and the upper part holds `U`.
-fn gecp(m: &mut Matrix) -> (Vec<usize>, Vec<usize>) {
+fn gecp(m: &mut Matrix, r: &mut [usize], s: &mut [usize]) {
     let n = m.col;
-    let mut r = vec![0usize; n - 1];
-    let mut s = vec![0usize; n - 1];
     let shape = m.shape;
     let a = &mut m.data[..n * n];
     for k in 0..n - 1 {
@@ -5554,7 +5678,6 @@ fn gecp(m: &mut Matrix) -> (Vec<usize>, Vec<usize>) {
             }
         }
     }
-    (r, s)
 }
 
 /// Packed complete-pivoting LU of a square matrix, in the storage order of `m`.
@@ -5565,7 +5688,9 @@ fn lu_packed(m: &Matrix) -> (Vec<usize>, Vec<usize>, Matrix) {
     assert_eq!(m.col, m.row);
     let n = m.row;
     let mut a = m.clone();
-    let (p, q) = gecp(&mut a);
+    let mut p = vec![0; n - 1];
+    let mut q = vec![0; n - 1];
+    gecp(&mut a, &mut p, &mut q);
     let (sr, sc) = match a.shape {
         Row => (n, 1),
         Col => (1, n),
@@ -5609,6 +5734,32 @@ fn full_l(packed: &Matrix, p: &[usize]) -> Vec<f64> {
     l
 }
 
+/// Reuse the damped normal matrix and both pivot buffers across LM trials.
+/// `a` is row-major and is overwritten with the packed factors.
+pub(crate) fn solve_normal_step(
+    a: &mut Matrix,
+    p: &mut [usize],
+    q: &mut [usize],
+    step: &mut [f64],
+) -> bool {
+    let n = step.len();
+    assert_eq!((a.row, a.col, a.shape), (n, n, Row));
+    gecp(a, p, q);
+    if (0..n).any(|i| a.data[i * n + i] == 0. || !a.data[i * n + i].is_finite())
+        || p.iter().enumerate().any(|(i, &r)| r < i)
+    {
+        return false;
+    }
+    for (i, row) in a.data.chunks_exact_mut(n).enumerate() {
+        for v in &mut row[..i] {
+            *v = -*v;
+        }
+    }
+    pivot_l(&mut a.data, n, n, 1, p);
+    lu_solve_rows(&a.data, None, n, p, q, step, 1);
+    true
+}
+
 /// Complete-pivoting solve of `self * X = W` in place, `W` being `n x k` row-major.
 #[cfg(not(feature = "O3"))]
 fn lu_solve_in_place(m: &Matrix, w: &mut [f64], k: usize) {
@@ -5633,7 +5784,6 @@ fn lu_solve_in_place(m: &Matrix, w: &mut [f64], k: usize) {
 ///
 /// Each column of `X` is bitwise identical to permuting the column, applying
 /// `forward_subs` on `L`, `back_subs` on `U` and the reverse column permutation.
-#[cfg(not(feature = "O3"))]
 fn lu_solve_rows(
     lu: &[f64],
     full_l: Option<&[f64]>,
@@ -5650,7 +5800,14 @@ fn lu_solve_rows(
             top[a * k..(a + 1) * k].swap_with_slice(&mut bottom[..k]);
         }
     }
-    let mut acc = vec![0f64; k];
+    let mut scalar = [0.];
+    let mut scratch;
+    let acc: &mut [f64] = if k == 1 {
+        &mut scalar
+    } else {
+        scratch = vec![0.; k];
+        &mut scratch
+    };
     // Forward substitution with L (a unit diagonal gives `1 / 1 * x == x` exactly)
     let l_mat = full_l.unwrap_or(lu);
     if let Some(l) = full_l {
@@ -5669,13 +5826,13 @@ fn lu_solve_rows(
         }
         match full_l {
             None => {
-                for (x, &s) in rest[..k].iter_mut().zip(&acc) {
+                for (x, &s) in rest[..k].iter_mut().zip(acc.iter()) {
                     *x -= s;
                 }
             }
             Some(l) => {
                 let inv = 1f64 / l[i * n + i];
-                for (x, &s) in rest[..k].iter_mut().zip(&acc) {
+                for (x, &s) in rest[..k].iter_mut().zip(acc.iter()) {
                     *x = inv * (*x - s);
                 }
             }
@@ -5700,7 +5857,7 @@ fn lu_solve_rows(
             }
         }
         let inv = 1f64 / lu[i * n + i];
-        for (x, &s) in head[i * k..].iter_mut().zip(&acc) {
+        for (x, &s) in head[i * k..].iter_mut().zip(acc.iter()) {
             *x = inv * (*x - s);
         }
     }

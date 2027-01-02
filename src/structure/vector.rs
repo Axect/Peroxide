@@ -383,9 +383,7 @@ impl FPVector for Vec<f64> {
     /// }
     /// ```
     fn take(&self, n: usize) -> Vec<f64> {
-        let mut v = vec![0f64; n];
-        v[..n].copy_from_slice(&self[..n]);
-        v
+        self[..n].to_vec()
     }
 
     /// Skip for `Vec<f64>`
@@ -403,12 +401,7 @@ impl FPVector for Vec<f64> {
     /// }
     /// ```
     fn skip(&self, n: usize) -> Vec<f64> {
-        let l = self.len();
-        let mut v = vec![0f64; l - n];
-        for (i, j) in (n..l).enumerate() {
-            v[i] = self[j];
-        }
-        v
+        self[n..].to_vec()
     }
 
     fn sum(&self) -> f64 {
@@ -616,7 +609,13 @@ impl ParallelMutFP for Vec<f64> {
 impl Algorithm for Vec<f64> {
     type Scalar = f64;
 
-    /// Assign rank
+    /// Assign zero-based descending ranks, with ties in input order.
+    ///
+    /// An empty vector has no ranks. A singleton has rank zero, even for NaN.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a vector with two or more elements contains a NaN.
     ///
     /// # Examples
     /// ```
@@ -630,22 +629,32 @@ impl Algorithm for Vec<f64> {
     /// }
     /// ```
     fn rank(&self) -> Vec<usize> {
-        let l = self.len();
-        let idx = (1..(l + 1)).collect::<Vec<usize>>();
+        let len = self.len();
+        if len < 2 {
+            return vec![0; len];
+        }
+        assert!(
+            self.iter().all(|x| !x.is_nan()),
+            "cannot rank a vector containing NaN"
+        );
 
-        let mut vec_tup = self
-            .clone()
-            .into_iter()
-            .zip(idx.clone())
-            .collect::<Vec<(f64, usize)>>();
-        vec_tup.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap().reverse());
-        let indices = vec_tup.into_iter().map(|(_, y)| y).collect::<Vec<usize>>();
-        idx.into_iter()
-            .map(|x| indices.clone().into_iter().position(|t| t == x).unwrap())
-            .collect::<Vec<usize>>()
+        let mut ranks = vec![0; len];
+        let mut indices: Vec<_> = (0..len).collect();
+        indices.sort_unstable_by(|&a, &b| {
+            self[b]
+                .partial_cmp(&self[a])
+                .unwrap()
+                .then_with(|| a.cmp(&b))
+        });
+        for (rank, index) in indices.into_iter().enumerate() {
+            ranks[index] = rank;
+        }
+        ranks
     }
 
-    /// Sign of Permutation
+    /// Sign of the stable ascending permutation within each NaN-separated run.
+    ///
+    /// The empty vector has sign `+1`.
     ///
     /// # Examples
     /// ```
@@ -662,21 +671,43 @@ impl Algorithm for Vec<f64> {
     /// }
     /// ```
     fn sign(&self) -> f64 {
-        let l = self.len();
-        let mut v = self.clone();
-        let mut sgn = 1f64;
+        let mut indices = Vec::new();
+        let mut odd = false;
+        for run in self.split(|x| x.is_nan()) {
+            if run.is_sorted() {
+                continue;
+            }
+            // Count directly for short runs rather than allocating and sorting.
+            if run.len() <= 32 {
+                for (i, &right) in run.iter().enumerate() {
+                    for &left in &run[..i] {
+                        odd ^= left > right;
+                    }
+                }
+                continue;
+            }
 
-        for i in 0..(l - 1) {
-            for j in 0..(l - 1 - i) {
-                if v[j] > v[j + 1] {
-                    sgn *= -1f64;
-                    let (a, b) = (v[j], v[j + 1]);
-                    v[j] = b;
-                    v[j + 1] = a;
+            indices.clear();
+            indices.extend(0..run.len());
+            indices.sort_unstable_by(|&a, &b| {
+                run[a].partial_cmp(&run[b]).unwrap().then_with(|| a.cmp(&b))
+            });
+
+            // Restore the identity, fixing one index with each swap. The
+            // input-order tie-break keeps equal values out of the parity.
+            for i in 0..indices.len() {
+                while indices[i] != i {
+                    let j = indices[i];
+                    indices.swap(i, j);
+                    odd = !odd;
                 }
             }
         }
-        sgn
+        if odd {
+            -1f64
+        } else {
+            1f64
+        }
     }
 
     /// arg max
@@ -789,8 +820,7 @@ impl Vector for Vec<f64> {
     }
 
     fn mul_scalar(&self, rhs: Self::Scalar) -> Self {
-        let alpha: f64 = rhs;
-        self.fmap(|x| x * alpha)
+        self.iter().map(|&x| x * rhs).collect()
     }
 }
 
@@ -926,17 +956,17 @@ impl Normed for Vec<f64> {
         Self: Sized,
     {
         let denom = self.norm(kind);
-        self.fmap(|x| x / denom)
+        self.iter().map(|&x| x / denom).collect()
     }
 }
 
-/// Elements per task in parallel reductions over `f64` slices. Inputs no longer
-/// than this stay on the calling thread and match the sequential kernels exactly.
+/// Fixed arithmetic chunk size, independent of the number of workers.
 #[cfg(feature = "parallel")]
 const PAR_REDUCE_CHUNK: usize = 8192;
 
-/// Applies `f` to consecutive chunks in parallel and adds the partial results in
-/// chunk order, so the value does not depend on how rayon schedules the chunks.
+/// Applies `f` to consecutive chunks and adds the partial results in chunk
+/// order. A one-worker Rayon pool can do this without scheduling or allocating
+/// partial results, while retaining the same arithmetic as a larger pool.
 #[cfg(feature = "parallel")]
 fn par_chunked_sum<F>(xs: &[f64], f: F) -> f64
 where
@@ -945,6 +975,9 @@ where
     use rayon::slice::ParallelSlice;
     if xs.len() <= PAR_REDUCE_CHUNK {
         return f(xs);
+    }
+    if rayon::current_num_threads() == 1 {
+        return xs.chunks(PAR_REDUCE_CHUNK).map(f).sum();
     }
     let partials: Vec<f64> = xs.par_chunks(PAR_REDUCE_CHUNK).map(&f).collect();
     partials.iter().sum()
@@ -959,6 +992,11 @@ fn par_dot_f64(xs: &[f64], ys: &[f64]) -> f64 {
     let (xs, ys) = (&xs[..n], &ys[..n]);
     let sum = if n <= PAR_REDUCE_CHUNK {
         dot_f64_unrolled(xs, ys)
+    } else if rayon::current_num_threads() == 1 {
+        xs.chunks(PAR_REDUCE_CHUNK)
+            .zip(ys.chunks(PAR_REDUCE_CHUNK))
+            .map(|(a, b)| dot_f64_unrolled(a, b))
+            .sum()
     } else {
         let partials: Vec<f64> = xs
             .par_chunks(PAR_REDUCE_CHUNK)
@@ -1004,7 +1042,7 @@ impl ParallelNormed for Vec<f64> {
             Norm::LInf => {
                 use rayon::slice::ParallelSlice;
                 let max_abs = |c: &[f64]| c.iter().fold(0f64, |m, y| m.max(y.abs()));
-                if self.len() <= PAR_REDUCE_CHUNK {
+                if self.len() <= PAR_REDUCE_CHUNK || rayon::current_num_threads() == 1 {
                     max_abs(self)
                 } else {
                     self.par_chunks(PAR_REDUCE_CHUNK)
@@ -1094,25 +1132,7 @@ impl VectorProduct for Vec<f64> {
 #[cfg(feature = "parallel")]
 impl ParallelVectorProduct for Vec<f64> {
     fn par_cross(&self, other: &Self) -> Self {
-        assert_eq!(self.len(), other.len());
-        // 2D cross product is ill-defined
-        match self.len() {
-            2 => {
-                let mut v = vec![0f64; 1];
-                v[0] = self[0] * other[1] - self[1] * other[0];
-                v
-            }
-            3 => (0..3)
-                .into_par_iter()
-                .map(|index| {
-                    self[(index + 1) % 3] * other[(index + 2) % 3]
-                        - self[(index + 2) % 3] * other[(index + 1) % 3]
-                })
-                .collect::<Vec<f64>>(),
-            _ => {
-                panic!("Cross product can be defined only in 2 or 3 dimension")
-            }
-        }
+        self.cross(other)
     }
 }
 

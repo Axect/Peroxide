@@ -1,15 +1,16 @@
 use crate::structure::ad::*;
 use crate::structure::matrix::*;
-use crate::traits::matrix::MatrixTrait;
-use crate::util::non_macro::{cat, zeros};
+use crate::util::non_macro::zeros;
 
 /// Jacobian Matrix
 ///
 /// # Description
-/// : Exact jacobian matrix using Automatic Differenitation
+/// Forward-mode automatic differentiation. For nonempty input, `f` is
+/// evaluated once per input coordinate. Its output length must be fixed.
+/// For an empty input, one evaluation determines the number of rows.
 ///
 /// # Type
-/// `(F, &Vec<f64>) -> Matrix where F: Fn(&Vec<AD>) -> Vec<AD>`
+/// `(F, &[f64]) -> Matrix where F: Fn(&Vec<AD>) -> Vec<AD>`
 ///
 /// # Examples
 /// ```
@@ -37,21 +38,30 @@ use crate::util::non_macro::{cat, zeros};
 ///    ]
 /// }
 /// ```
-#[allow(non_snake_case)]
 pub fn jacobian<F: Fn(&Vec<AD>) -> Vec<AD>>(f: F, x: &[f64]) -> Matrix {
-    let l = x.len();
-    let mut x_ad: Vec<AD> = x.iter().map(|&x| AD1(x, 0f64)).collect();
-    let l2 = f(&x_ad).len();
-
-    let mut J = zeros(l2, l);
-
-    for i in 0..l {
-        x_ad[i][1] = 1f64;
-        let slopes: Vec<f64> = f(&x_ad).iter().map(|ad| ad.dx()).collect();
-        J.subs_col(i, &slopes);
-        x_ad[i][1] = 0f64;
+    let n = x.len();
+    let mut vars: Vec<_> = x.iter().copied().map(AD0).collect();
+    if n == 0 {
+        return zeros(f(&vars).len(), 0);
     }
-    J
+    // The first seeded evaluation also supplies the output dimension.
+    vars[0][1] = 1.;
+    let first = f(&vars);
+    let mut jac = zeros(first.len(), n);
+    for (row, value) in jac.data.chunks_exact_mut(n).zip(&first) {
+        row[0] = value.dx();
+    }
+    drop(first);
+    for j in 1..n {
+        vars[j - 1][1] = 0.;
+        vars[j][1] = 1.;
+        let values = f(&vars);
+        assert_eq!(values.len(), jac.row, "Jacobian output length changed");
+        for (row, value) in jac.data.chunks_exact_mut(n).zip(&values) {
+            row[j] = value.dx();
+        }
+    }
+    jac
 }
 
 /// Hessian Matrix
@@ -107,39 +117,29 @@ pub fn hessian<F: Fn(&Vec<AD>) -> AD>(f: F, x: &[f64]) -> Matrix {
 
     for i in 0..l {
         x_ad[i][1] = 1f64;
-        H[(i, i)] = f(&x_ad).ddx();
+        // Keep the Taylor coefficients until all mixed entries have
+        // been formed. Doubling a finite diagonal can overflow.
+        H[(i, i)] = f(&x_ad)[2];
         for j in 0..i {
             x_ad[j][1] = 1f64;
-            // The Taylor coefficient is half of the second derivative, which can overflow
-            let h = f(&x_ad)[2] - H[(i, i)] / 2f64 - H[(j, j)] / 2f64;
+            let mixed = f(&x_ad)[2];
+            let (a, b) = (H[(i, i)], H[(j, j)]);
+            let mut h = mixed - a - b;
+            if !h.is_finite() && mixed.is_finite() && a.is_finite() && b.is_finite() {
+                // Three finite terms can overflow before they cancel.
+                h = (mixed * 0.25 - a * 0.25 - b * 0.25) * 4.;
+            }
             H[(i, j)] = h;
             H[(j, i)] = h;
             x_ad[j][1] = 0f64;
         }
         x_ad[i][1] = 0f64;
     }
+    for i in 0..l {
+        H[(i, i)] *= 2.;
+    }
     H
 }
-
-//#[allow(non_snake_case)]
-//pub fn jacobian_ad<F: Fn(&Vec<AD>) -> Vec<AD>>(f: F, x: &Vec<AD>) -> Vec<Vec<AD>> {
-//    let l = x.len();
-//    let mut x_ad: Vec<AD> = x.clone().into_iter().map(|mut t| {
-//        t.iter_mut().skip(1).for_each(|k| *k = 0f64);
-//        t
-//    }).collect();
-//    let l2 = f(&x_ad).len();
-//
-//    let mut JT: Vec<Vec<AD>> = vec![vec![AD0(0f64); l2]; l];
-//
-//    for i in 0 .. l {
-//        x_ad[i][1] = 1f64;
-//        let ads = f(&x_ad);
-//        JT[i] = ads;
-//        x_ad[i][1] = 0f64;
-//    }
-//    JT
-//}
 
 /// TriDiagonal Matrix Algorithm (TDMA)
 ///
@@ -157,34 +157,32 @@ pub fn hessian<F: Fn(&Vec<AD>) -> AD>(f: F, x: &[f64]) -> Matrix {
 /// # Caution
 ///
 /// You should apply boundary condition yourself
-pub fn tdma(a_input: Vec<f64>, b_input: Vec<f64>, c_input: Vec<f64>, y_input: Vec<f64>) -> Matrix {
-    let n = b_input.len();
-    assert_eq!(a_input.len(), n - 1);
-    assert_eq!(c_input.len(), n - 1);
-    assert_eq!(y_input.len(), n);
+pub fn tdma(lower: Vec<f64>, mut diagonal: Vec<f64>, upper: Vec<f64>, mut rhs: Vec<f64>) -> Matrix {
+    solve_tridiagonal(&lower, &mut diagonal, &upper, &mut rhs);
+    rhs.into()
+}
 
-    let a = cat(0f64, &a_input);
-    let mut b = b_input.clone();
-    let c = {
-        let mut c_temp = c_input.clone();
-        c_temp.push(0f64);
-        c_temp.clone()
-    };
-    let mut y = y_input.clone();
+/// Thomas elimination without pivoting. The diagonal is scratch and the
+/// right-hand side becomes the solution. Both off-diagonals may alias.
+pub(crate) fn solve_tridiagonal(
+    lower: &[f64],
+    diagonal: &mut [f64],
+    upper: &[f64],
+    rhs: &mut [f64],
+) {
+    let n = diagonal.len();
+    assert!(n > 0, "tdma requires a nonempty diagonal");
+    assert_eq!(lower.len(), n - 1);
+    assert_eq!(upper.len(), n - 1);
+    assert_eq!(rhs.len(), n);
 
-    // Forward substitution
-    let mut w = vec![0f64; n];
     for i in 1..n {
-        w[i] = a[i] / b[i - 1];
-        b[i] -= w[i] * c[i - 1];
-        y[i] -= w[i] * y[i - 1];
+        let w = lower[i - 1] / diagonal[i - 1];
+        diagonal[i] -= w * upper[i - 1];
+        rhs[i] -= w * rhs[i - 1];
     }
-
-    // Backward substitution
-    let mut x = vec![0f64; n];
-    x[n - 1] = y[n - 1] / b[n - 1];
+    rhs[n - 1] /= diagonal[n - 1];
     for i in (0..n - 1).rev() {
-        x[i] = (y[i] - c[i] * x[i + 1]) / b[i];
+        rhs[i] = (rhs[i] - upper[i] * rhs[i + 1]) / diagonal[i];
     }
-    x.into()
 }

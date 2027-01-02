@@ -1,3 +1,72 @@
+# Release 0.46.0 (2027-01-02)
+
+## Performance vs. 0.45.0
+
+| Operation | Input | 0.45.0 (µs) | 0.46.0 (µs) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| `quantiles` | 17 Type 2 quantiles, 262,144 values | 16,086.60 | 1,228.40 | **13.09×** |
+| Mean and sample variance | 262,144 values | 2,115.04 | 668.79 | **3.17×** |
+| `rank` | 512 distinct values | 62.35 | 4.10 | **15.24×** |
+| Permutation `sign` | 512 distinct values | 98.00 | 4.94 | **19.98×** |
+| Matrix-vector product | 128 × 96, row-major | 5.54 | 1.80 | **3.10×** |
+| Element-wise matrix product | 384 × 512, mixed layouts | 123.87 | 89.60 | 1.39× |
+| LU factorization and solve | 64 × 64, one right-hand side | 194.34 | 126.06 | 1.55× |
+| Reduced row echelon form | 64 × 64, full rank | 317.25 | 130.24 | **2.44×** |
+| Levenberg-Marquardt fit | 256 points, two parameters | 92.18 | 12.13 | **7.57×** |
+| Polynomial evaluation | Degree 32, 2,048 points | 30.87 | 8.86 | **3.51×** |
+| RK4 trajectory | 48 variables, 256 steps | 134.75 | 88.38 | 1.53× |
+| Forward FFT | 1,024 samples | 6.06 | 5.11 | 1.18× |
+| Full convolution | 4,096 samples, 513-tap filter | 153.19 | 155.42 | 0.99× |
+| Bisection | 256 square roots | 12.96 | 14.72 | 0.88× |
+
+Medians of 12 paired runs with warm inputs on a Ryzen 9 8940HX, Rust 1.91, generic x86-64, without BLAS or RustFFT. Speedup is the median of the time ratios.
+
+**Why was bisection slower?** Each step now guards against midpoint overflow and checks whether rounding prevents the interval from shrinking. This extra work can be noticeable for cheap functions. The square-root benchmark took 14% longer with identical roots and the same number of function evaluations.
+
+- **Vectors:** `rank` and `sign` now take O(n log n) time instead of O(n²).
+- **Splines:** Repeated integration over a narrow interval skips earlier segments of an ordered cubic spline.
+- **Memory:** Sparse transpose no longer needs a separate counter per row. Rolling statistics use less temporary storage for wide windows.
+
+## New features
+
+| Task | What’s new |
+| --- | --- |
+| Handle missing data | Create nullable columns with `Series::from_options`. Fill, drop or interpolate missing values independently of `NaN`. |
+| Combine and reshape tables | Group and aggregate, join on multiple keys, align timestamps with `asof_join`, or reshape with `pivot_table` and `melt`. |
+| Analyze time series | Compute rolling means, standard deviations and extrema, or use `shift`, `diff` and `ewm_mean`. |
+| Match R results | `quantile` and `quantiles` support all nine R methods. Use `Type7` for R’s default. |
+| Reduce ODE evaluations | `solve_with_fsal` reuses derivatives in RK5, BS23, DP45 and TSIT45. Use it only with deterministic, side-effect-free derivatives. |
+
+## File formats
+
+The default build still needs no external C libraries. Enable only the formats you use.
+
+| Cargo feature | Support |
+| --- | --- |
+| `npy`, `npz` | NumPy arrays and archives |
+| `json`, `arrow-ipc` | JSON, JSON Lines, Arrow IPC files and streams |
+| `parquet-lite` | Uncompressed and Snappy Parquet. Use `parquet` for additional codecs. |
+| `fits`, `nc-native` | FITS images and binary tables, NetCDF Classic (CDF-1/2), all in pure Rust |
+| `nc`, `hdf5` | NetCDF-4 and Peroxide HDF5 tables and matrices. Require the respective system libraries. |
+
+## Upgrading from 0.45.0
+
+| If you use… | What to change |
+| --- | --- |
+| `Series` literals **(breaking)** | Use `Series::new` or `Series::from_options`. Add `..` to struct patterns. On columns with nulls, use `get` or `to_options` instead of `as_slice` or `to_vec`, which panic. |
+| CSV | Empty fields (even `""`) and missing trailing fields become nulls. Use Arrow IPC if empty strings must remain distinct from nulls. |
+| Parquet | Convert `usize` and `isize` columns to fixed-width integers before writing. |
+| NetCDF | Use `read_nc_by_header` to select one-dimensional root variables. Fill or drop nulls before writing. `write_nc` defaults to NetCDF-4 with `nc`, CDF-1 with `nc-native` alone. |
+| ODEs | Use finite forward time intervals. Advance time by `accepted_dt`, not `next_dt`. Override `step_with_size` in custom integrators that can shorten a step. |
+| Quantiles | Empty samples and samples containing `NaN` yield `NaN`. Probabilities outside `[0, 1]` by more than `100 * f64::EPSILON` panic. |
+
+## Results worth rechecking
+
+- `par_map` now applies your function to the input values instead of zeros.
+- `BasicODESolver` advances by the accepted step and clips the final step to the endpoint. Thanks to [@mislam09](https://github.com/mislam09) for correcting retried steps, TSIT45, GL4 and RK5 ([#185](https://github.com/Axect/Peroxide/pull/185)).
+- Matrix equality now checks dimensions and respects signs. `lm` handles rank-deficient designs, and `phi` preserves small lower-tail probabilities.
+- Seeded samples can change at exact probability boundaries. In particular, `Bernoulli(0)` never succeeds, even on a zero draw.
+
 # Release 0.45.0 (2026-12-31)
 
 This release adds signal processing and speeds up large dense polynomial products ([#164](https://github.com/Axect/Peroxide/pull/164)).

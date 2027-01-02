@@ -76,6 +76,156 @@ fn par_dot_is_deterministic() {
 }
 
 #[test]
+fn fixed_reductions_preserve_chunk_rounding_across_worker_counts() {
+    const CHUNK: usize = 8192;
+    let pools: Vec<_> = [1, 2, 4, 8]
+        .iter()
+        .map(|&workers| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+        })
+        .collect();
+    for n in [CHUNK, CHUNK + 1, 2 * CHUNK, 2 * CHUNK + 1, 5 * CHUNK + 3] {
+        let mut a = vec![1.; n];
+        a[0] = 1e16;
+        let l1 = a
+            .chunks(CHUNK)
+            .map(|c| c.iter().map(|x| f64::abs(*x)).sum::<f64>())
+            .sum::<f64>();
+        let lp = a
+            .chunks(CHUNK)
+            .map(|c| c.iter().map(|x| f64::abs(*x).powf(1.5)).sum::<f64>())
+            .sum::<f64>()
+            .powf(1. / 1.5);
+        let mut special = vec![-0.; n];
+        special[n - 1] = f64::NAN;
+
+        #[cfg(not(feature = "O3"))]
+        let (dot_input, dot_other, dot, l2) = {
+            let mut lhs = vec![1.; n + 3];
+            lhs[0] = 1e8;
+            lhs[n..].fill(f64::NAN);
+            let mut rhs = vec![1.; n];
+            rhs[0] = 1e8;
+            let dot = lhs[..n]
+                .chunks(CHUNK)
+                .zip(rhs.chunks(CHUNK))
+                .map(|(x, y)| x.to_vec().dot(&y.to_vec()))
+                .sum::<f64>();
+            (lhs, rhs, dot, dot.sqrt())
+        };
+        for pool in &pools {
+            pool.install(|| {
+                assert_eq!(a.par_norm(Norm::L1).to_bits(), l1.to_bits(), "n={n}");
+                assert_eq!(a.par_norm(Norm::Lp(1.5)).to_bits(), lp.to_bits(), "n={n}");
+                assert_eq!(special.par_norm(Norm::LInf).to_bits(), 0, "n={n}");
+                assert!(special.par_norm(Norm::L1).is_nan(), "n={}", n);
+                #[cfg(not(feature = "O3"))]
+                {
+                    assert_eq!(
+                        dot_input.par_dot(&dot_other).to_bits(),
+                        dot.to_bits(),
+                        "n={n}"
+                    );
+                    assert_eq!(
+                        dot_other.par_norm(Norm::L2).to_bits(),
+                        l2.to_bits(),
+                        "n={n}"
+                    );
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn extreme_vector_norms_in_one_and_four_worker_pools() {
+    let n = 2 * 8192 + 5;
+    let mut linf = vec![-0.; n];
+    linf[1] = f64::NAN;
+    linf[n - 1] = -1e300;
+    for workers in [1, 4] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap()
+            .install(|| {
+                for scale in [1e200f64, -1e200, 1e-200, -1e-170] {
+                    let v = vec![scale; n];
+                    let expected = scale.abs() * (n as f64).sqrt();
+                    assert_close(v.par_norm(Norm::L2), expected, 1e-12);
+                }
+
+                let mut nonfinite = vec![1.; n];
+                nonfinite[n - 1] = f64::INFINITY;
+                assert_eq!(nonfinite.par_norm(Norm::L2), f64::INFINITY);
+                nonfinite[n - 1] = f64::NAN;
+                assert!(nonfinite.par_norm(Norm::L2).is_nan());
+                assert!(nonfinite.par_norm(Norm::Lp(2.5)).is_nan());
+                assert_eq!(linf.par_norm(Norm::LInf), 1e300);
+            });
+    }
+}
+
+#[cfg(not(feature = "O3"))]
+#[test]
+fn dot_retries_lane_overflow_and_truncates_in_one_and_four_worker_pools() {
+    let mut a = [1e308, -1e308].repeat(8200);
+    let b = vec![1.; a.len()];
+    a.push(f64::NAN);
+    for workers in [1, 4] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap()
+            .install(|| {
+                assert_eq!(a.par_dot(&b).to_bits(), 0f64.to_bits());
+                assert_eq!(b.par_dot(&a).to_bits(), 0f64.to_bits());
+            });
+    }
+}
+
+#[test]
+#[should_panic(expected = "assertion `left == right` failed")]
+fn par_cross_rejects_mismatched_lengths() {
+    vec![1., 2.].par_cross(&vec![1., 2., 3.]);
+}
+
+#[test]
+#[should_panic(expected = "Cross product can be defined only in 2 or 3 dimension")]
+fn par_cross_rejects_four_dimensions() {
+    vec![0.; 4].par_cross(&vec![0.; 4]);
+}
+
+#[test]
+fn par_cross_preserves_component_order_and_signed_zero() {
+    for (a, b) in [
+        (vec![2., 3.], vec![7., 11.]),
+        (vec![2., 3., 5.], vec![7., 11., 13.]),
+        (vec![-0., 0., -0.], vec![1., 1., 1.]),
+    ] {
+        let expected = a.cross(&b);
+        let got = a.par_cross(&b);
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+    let nonfinite = vec![0., 1., f64::INFINITY].par_cross(&vec![0., 1., 1.]);
+    assert_eq!(nonfinite[0], f64::NEG_INFINITY);
+    assert!(nonfinite[1].is_nan());
+    assert_eq!(nonfinite[2].to_bits(), 0);
+}
+
+#[test]
+#[should_panic(expected = "Cross product can be defined only in 2 or 3 dimension")]
+fn par_cross_rejects_empty_inputs() {
+    Vec::new().par_cross(&Vec::new());
+}
+
+#[test]
 fn par_norm_l1_lp_linf_exact_across_chunks() {
     for &n in &LENS {
         let v = ints(n, 17, 8);

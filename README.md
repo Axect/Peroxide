@@ -72,9 +72,9 @@ Peroxide provides various features.
 - `complex` - Complex vectors, matrices, integration and 1D/2D Fourier transforms
 - `rustfft` - Use RustFFT instead of the built-in FFT (enables `complex`)
 - `parallel` - With some parallel functions
-- `nc` - To handle netcdf file format with DataFrame
-- `csv` - To handle csv file format with Matrix or DataFrame
-- `parquet` - To handle parquet file format with DataFrame
+- `nc-native` - Pure Rust NetCDF Classic (CDF-1/2); `nc` adds system NetCDF-C and NetCDF-4
+- `csv`, `json`, `arrow-ipc`, `parquet-lite`, `parquet` - Tabular file formats
+- `npy`, `npz`, `fits`, `hdf5` - Scientific arrays and tables
 - `serde` - serialization with [Serde](https://serde.rs/).
 - `rkyv` - serialization with [rkyv](https://rkyv.org).
 
@@ -124,8 +124,8 @@ fn main() {
     // Easy to pretty print
     c.print();
     //       c[0] c[1]
-    // r[0]     1    3
-    // r[1]     2    4
+    // r[0]    7   10
+    // r[1]   15   22
 
     // Easy to do linear algebra
     c.det().print();
@@ -182,23 +182,37 @@ Peroxide can do many things.
 - Linear Algebra: effective `Matrix` structure, LU / QR / SVD / Cholesky decompositions (`O3` feature for the last one), determinant, inverse, block partitioning, reduced row echelon form, eigenvalue & eigenvector, matrix exponential
 - Functional Programming: easier functional programming with `Vec<f64>`; matrix maps (`fmap`, `col_map`, `row_map`)
 - Automatic Differentiation: const-generic `Jet<N>` for arbitrary-order forward AD (`Dual`, `HyperDual` aliases), `#[ad_function]` proc macro, exact Jacobian via `jacobian()`, Hessian via `hessian()`, `Real` trait over `f64` and `Jet<N>`
+  - For nonempty inputs, `jacobian` evaluates the function once per input coordinate. An empty input needs one call to determine the output dimension. The output length must be fixed.
 - Numerical Analysis
   - Signal processing: `conv` and `conv2` compute real linear convolution. `ConvMode::Full` keeps all samples, `Same` centers the result on the first input (left center for even kernels), and `Valid` keeps only complete overlaps.
   - With `complex`, `fft` accepts real or complex samples and `fft2` accepts a `ComplexMatrix`. The forward transform uses a negative exponent; `ifft` and `ifft2` divide by the number of samples. The native backend supports arbitrary lengths via radix-2 FFT and Bluestein's algorithm.
   - Large dense 1D and 2D real convolutions and polynomial products can use FFTs even without optional features. The two real inputs share a forward transform. Expect floating-point roundoff, especially near cancellation. Small kernels, narrow output windows and numerically sensitive inputs may use direct summation.
   - Repeated transforms on the same thread reuse the two most recent eligible FFT plans (axis length up to 16,384). This retains plan and scratch memory, not transform results.
   - Interpolation & splines: Lagrange interpolation, Cubic / Cubic Hermite (Akima, quadratic slope estimation) / B-Spline
+    - Cubic and cubic Hermite splines require at least three finite, strictly increasing node coordinates with matching values. Reversing the integration limits reverses the sign. B-splines use the left limit at the final parameter.
   - Non-linear regression: Gradient Descent, Levenberg-Marquardt
+    - A trial is invalid if its parameters or residuals are nonfinite or the model returns `None`. Gradient descent stops at the last accepted parameters. Levenberg-Marquardt retains those parameters and increases damping for another trial when the iteration and damping limits permit.
+    - `get_error()` reports the root mean square residual at the returned parameters. It recomputes the RMSE with scaled residuals when the direct mean square overflows or falls below the normal floating-point range.
   - ODE (trait-based since `v0.36.0`): explicit (Ralston 3rd & 4th, Runge-Kutta 4th & 5th), embedded (Bogacki-Shampine 3(2), Runge-Kutta-Fehlberg 5(4) & 8(7), Dormand-Prince 5(4), Tsitouras 5(4)), implicit (Gauss-Legendre 4th)
     - `BasicODESolver::solve` advances by the accepted step and clips the final trial to the endpoint. For manual integration, `step_with_size` returns `(accepted_dt, next_dt)` and `stepper` reuses scratch space across calls.
     - With a deterministic, side-effect-free RHS, `solve_with_fsal` reuses derivatives in RK5, BS23, DP45 and TSIT45. Ordinary `solve` keeps every RHS call, including retries.
   - Numerical integration: Newton-Cotes, Gauss-Legendre (up to 30th order), adaptive Gauss-Kronrod (G7K15 through G30K61, absolute & relative tolerance variants, infinite intervals), QAGS for integrable singularities
+    - `integrate` skips the integrand on zero-width intervals. On finite, nonempty intervals, `NewtonCotes(1)` through `NewtonCotes(10)` use precomputed weights for `f64` and `C64`. `gauss_kronrod_quadrature` reuses each shared node evaluation between the Gauss and Kronrod estimates on a panel.
   - Root finding (trait-based since `v0.37.0`): Bisection, False Position, Secant, Newton, Broyden
+    - Newton and secant check the final iterate. Broyden's `tol` controls the residual. Its `rtol` is an absolute step threshold: a small step without convergence returns `NotConverge`, not a root.
 - Statistics: probability distributions (Bernoulli, Uniform, Binomial, Normal, Gamma, Beta, Student's-t, LogNormal, Weighted Uniform), RNG algorithms (Acceptance-Rejection, Marsaglia Polar, Ziggurat, Piecewise Rejection Sampling), ordered statistics (median, R-compatible quantile), confusion matrix & metrics
-- Special functions: wrapper of the pure-Rust `puruspe` crate
+  - Sample means for real vectors and matrix columns use compensated summation. Sample standard deviations can remain finite even when the variance overflows. With `parallel`, large covariance and correlation matrices can use multiple threads.
+  - `OrderedStat::quantile` and `quantiles` support all nine R quantile types. Use `Type7` for R's default. Empty samples or samples containing `NaN` produce `NaN` results. A `NaN` probability produces `NaN` at that position. Probabilities outside `[0, 1]` by more than `100 * f64::EPSILON` panic.
+  - `lm` fits an intercept and one or more targets. For rank-deficient designs it uses a numerical rank cutoff and includes the intercept in the minimum-norm calculation.
+  - Bernoulli sampling never succeeds at probability zero. Piecewise rejection sampling rejects points with zero target density even on a zero draw. Seeded results can differ at exact ties and shared interval boundaries.
+- Special functions: native Gamma, log-Gamma and Beta functions, plus functions from the pure-Rust `puruspe` crate. `ln_gamma(x)` returns the logarithm of the absolute value of Gamma. `phi(x)` uses the complementary error function to preserve small lower-tail probabilities.
 - Utils: R / MATLAB / NumPy / Julia style macros & functions
 - Plotting: matplotlib-based `Plot2D` via `pyo3` (`plot` feature)
-- DataFrame: mixed-type columns; CSV / NetCDF / Parquet I/O (`csv` / `nc` / `parquet` features); shape & info, row / column operations, series & frame statistics (`describe`, `mean`, ...)
+- DataFrame: nullable typed columns, sorting, grouping, joins, reshaping, rolling statistics, matrix conversion and [scientific file formats](#dataframe-io).
+  - Build a column with `Series::new` or `Series::from_options`, not a struct literal. The private bitmap is allocated only when a value is missing. `NaN` is a present value. Use `get` and `to_options` on nullable columns. Raw typed slices and `to_vec` require a dense column. Do not resize `Series::values` directly.
+  - `validate()` checks names, dtypes, bitmap lengths and equal row counts. Use `pad_nulls()` or `truncate_to_shortest()` to align ragged columns explicitly before relational operations.
+  - `sort_by("x", false)` is stable and ascending. Nulls sort last in both directions. Grouping treats null keys as equal; equality joins never match null keys. Both treat signed zeros as equal and group NaNs together.
+  - `group_by(&["model"])?.agg(&[Agg::Mean("loss"), Agg::Std("loss")])?` returns groups in first-seen order. `describe_with`, `pivot_table`, `melt`, `asof_join`, `rolling_mean` and `to_matrix` cover common analysis steps. `sample`, `shuffle` and `train_test_split` require `rand`.
 
 ### 6. Compatible with Mathematics
 
@@ -212,6 +226,8 @@ For future, peroxide will include more & more mathematical concepts. (But still 
 Rust provides a strong type system, ownership concepts, borrowing rules, and other features that enable developers to write safe and efficient code. It also offers modern programming techniques like trait-based abstraction and convenient error handling. Peroxide is developed to take full advantage of these strengths of Rust.
 
 The example code demonstrates how Peroxide can be used to simulate the Lorenz attractor and visualize the results. It showcases some of the powerful features provided by Rust, such as the `?` operator for streamlined error handling and the `ODEProblem` trait for abstracting ODE problems.
+
+Enable the [`plot` feature](#plot--pyo3-python-3--matplotlib) with `cargo add peroxide --features plot`. This example's `PlotStyle::Nature` requires SciencePlots (`pip install scienceplots`) and a working LaTeX installation with `dvipng` for the PNG output.
 
 ```rust
 use peroxide::fuga::*;
@@ -240,7 +256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .set_style(PlotStyle::Nature)
         .tight_layout()
         .set_dpi(600)
-        .set_path("example_data/lorenz_rkf45.png")
+        .set_path("lorenz_rkf45.png")
         .savefig()?;
 
     Ok(())
@@ -249,7 +265,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 struct Lorenz;
 
 impl ODEProblem for Lorenz {
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> anyhow::Result<()> {
+    fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> anyhow::Result<()> {
         dy[0] = 10f64 * (y[1] - y[0]);
         dy[1] = 28f64 * y[0] - y[1] - y[0] * y[2];
         dy[2] = -8f64 / 3f64 * y[2] + y[0] * y[1];
@@ -258,9 +274,9 @@ impl ODEProblem for Lorenz {
 }
 ```
 
-Running the code produces the following visualization of the Lorenz attractor:
+Running the code writes `lorenz_rkf45.png` to the current directory:
 
-![lorenz_rkf45.png](example_data/lorenz_rkf45.png)
+![Lorenz attractor](https://raw.githubusercontent.com/Axect/Peroxide/3638ecf3ae2c853992e88001d56d4e64deaddc8d/example_data/lorenz_rkf45.png)
 
 Peroxide strives to leverage the benefits of the Rust language while providing a user-friendly interface for numerical computing and scientific simulations.
 
@@ -315,26 +331,28 @@ Python 3 with development headers is required at build time, and matplotlib is r
 | Install Python 3 + dev headers (Debian)    | `sudo apt install python3 python3-dev`             |
 | Install Python 3 + dev headers (Fedora)    | `sudo dnf install python3 python3-devel`           |
 | Install matplotlib                         | `pip install matplotlib`                           |
-| (Optional) Publication-quality styles      | `pip install scienceplots`                         |
+| Science, Nature and IEEE styles            | `pip install scienceplots` and a working LaTeX installation |
 
 If you use a virtual environment, activate it before building so that `pyo3` resolves to the intended interpreter (e.g. `source .venv/bin/activate`).
 The plain `pyo3` flag enables the Python interop layer without pulling in the `Plot2D` API.
 
-### `nc` / `netcdf`: HDF5 + netCDF-C
+### DataFrame I/O
 
-`nc` (alias `netcdf`) enables NetCDF I/O for `DataFrame` via the [`netcdf`](https://crates.io/crates/netcdf) crate, which links against the system HDF5 and netCDF-C libraries.
+The default build needs no external C libraries. Each format is opt-in. The following limits matter when exchanging data with other programs.
 
-| Platform              | Install                                              |
-| --------------------- | ---------------------------------------------------- |
-| Debian / Ubuntu       | `sudo apt install libnetcdf-dev libhdf5-dev`         |
-| Fedora / RHEL         | `sudo dnf install netcdf-devel hdf5-devel`           |
-| Arch Linux            | `sudo pacman -S netcdf hdf5`                         |
-| macOS (Homebrew)      | `brew install netcdf hdf5`                           |
+| Feature | API and representation |
+| --- | --- |
+| `csv` | `read_csv` returns string columns. Empty fields (even quoted) and absent trailing fields now become null instead of shifting later rows. Extra fields are errors. |
+| `json` | `read_json` accepts records or columns. `write_json_as` supports `JsonLayout::Rows` and `Columns`. `read_jsonl` and `write_jsonl` use one object per line. Use `read_json_with_schema` or `read_jsonl_with_schema` to override inference. Nested cells and nonfinite numbers are unsupported. |
+| `arrow-ipc` | Uncompressed Feather V2 files and IPC streams. `read_ipc`, `write_ipc`, `read_ipc_stream`, `write_ipc_stream`. |
+| `parquet-lite`, `parquet` | Flat tables. Lite supports uncompressed and Snappy, full adds the other codecs. Arrow and Parquet preserve null positions and pad short columns with nulls. Use fixed-width integers; characters become UTF-8 strings. |
+| `npy`, `npz` | Rank-one `Series`, rank-two `Matrix` (f64), and `ComplexMatrix` (complex128 with `complex`). No pickle. NPY rejects nulls. `write_npz` stores named columns and a `__peroxide_frame_v1__` sidecar for labels, types and masks. NumPy sees the physical arrays, not the masks. |
+| `fits` | Pure Rust. A 2D primary image or a scalar binary table after an empty primary HDU. Strings are printable ASCII without trailing spaces. Other readers must apply the `PER_VALID` column when `PERMASK` is true. |
+| `nc-native` | Pure Rust CDF-1 and CDF-2. `write_nc_classic`, `write_nc_classic_64` and `read_nc` support one-dimensional classic numeric and byte-character variables. |
+| `nc` / `netcdf` | Links system `libnetcdf` directly. `write_nc` defaults to NetCDF-4 with `nc`, CDF-1 with `nc-native` alone. With both, classic input uses the native reader. NetCDF reads raw values, not scale or fill attributes. Fill or drop nulls before writing. |
+| `hdf5` | System HDF5 1.10 or later. `write_hdf5` and `read_hdf5` use a versioned Peroxide frame schema with validity datasets or `/matrix` for a 2D f64 matrix. Not a generic HDF5 table reader. |
 
-> **Note:** Peroxide currently pins `netcdf = "0.7"`, which transitively uses `hdf5-sys 0.8.x`.
-> That `hdf5-sys` only recognizes the **HDF5 1.x** version string and rejects HDF5 2.x with `Invalid H5_VERSION`.
-> If your distribution ships HDF5 2.x (e.g. recent rolling-release Linux), install an HDF5 1.14.x package alongside (Debian/Ubuntu LTS releases still default to 1.10/1.14) or wait for the planned bump to `netcdf 0.12`.
-> The `nc` build will succeed against any HDF5 1.x.
+Only `nc` and `hdf5` in this table require system format libraries. For `nc` install the netCDF-C development library on the linker search path. For `hdf5` install a C compiler, `pkg-config` and HDF5 development headers (`hdf5.pc`). On Debian or Ubuntu, install `libnetcdf-dev libhdf5-dev pkg-config build-essential`. On Arch Linux, install `netcdf hdf5 pkgconf base-devel`. Both native backends serialize library access through one lock within Peroxide.
 
 ## Install
 
@@ -373,8 +391,14 @@ The remaining single-crate flags exist so advanced users can pull in just one op
 | `O3-mkl`         | Intel MKL               | Same, using Intel MKL                                         |
 | `O3-netlib`      | Netlib                  | Same, using the reference Netlib BLAS                         |
 | `plot`           | Python 3 + matplotlib   | High-level `Plot2D` API                                       |
-| `nc`             | HDF5 + netCDF-C         | NetCDF I/O for `DataFrame`                                    |
-| `parquet`        | (pure Rust)             | Parquet I/O for `DataFrame` (pulls in `arrow`, `indexmap`)    |
+| `nc`             | netCDF-C                | NetCDF-4 and classic files |
+| `nc-native`      | (pure Rust)             | Classic CDF-1 and CDF-2 |
+| `hdf5`           | HDF5, pkg-config, C compiler | Peroxide tables and matrices |
+| `fits`           | (pure Rust)             | FITS images and binary tables |
+| `npy` / `npz`    | (pure Rust)             | NumPy arrays and archives |
+| `arrow-ipc`      | (pure Rust)             | Arrow IPC files and streams |
+| `parquet-lite`   | (pure Rust)             | Parquet with Snappy |
+| `parquet`        | bundled codecs          | Parquet with all default codecs |
 | `complex`        | (pure Rust)             | Complex vectors / matrices + `cgemm` matmul                   |
 | `num-complex`    | (pure Rust)             | 1D `fft` and `ifft` without complex matrices. Core convolution already uses the underlying crate. |
 | `rustfft`        | (pure Rust)             | RustFFT for transforms and FFT convolution. Enables `complex`. |
@@ -397,16 +421,16 @@ Use them only if you want to depend on the underlying crate without the surround
 | `blas`        | `blas`           | Raw BLAS bindings only                                      |
 | `lapack`      | `lapack`         | Raw LAPACK bindings only                                    |
 | `pyo3`        | `pyo3`           | Python 3 interop without the `Plot2D` API                   |
-| `netcdf`      | `netcdf`         | Alias for `nc`                                              |
+| `netcdf`      | system libnetcdf | Alias for `nc`                                              |
 | `rayon`       | `rayon`          | Raw rayon dependency only                                   |
-| `arrow`       | `arrow`          | Raw arrow dependency only                                   |
-| `indexmap`    | `indexmap`       | Raw indexmap dependency only                                |
+| `arrow`       | `arrow-array`, `arrow-schema` | Shared Arrow types, without the umbrella crate |
+| `indexmap`    | `indexmap`       | Ordered JSON column storage, not required by Parquet |
 
 </details>
 
 ## Examples
 
-Runnable programs covering every component live in [`examples/`](./examples), with longer worked notebooks in the companion [Peroxide_Gallery](https://github.com/Axect/Peroxide_Gallery) repository.
+Runnable programs live in the [Peroxide repository's `examples/` directory](https://github.com/Axect/Peroxide/tree/master/examples), with longer worked notebooks in the companion [Peroxide_Gallery](https://github.com/Axect/Peroxide_Gallery) repository.
 API reference and feature-specific guidance are published on [docs.rs/peroxide](https://docs.rs/peroxide).
 
 ## Release notes

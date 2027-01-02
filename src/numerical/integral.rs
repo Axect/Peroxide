@@ -177,6 +177,12 @@ pub trait NCIntegrable: std::ops::Sub<Self, Output = Self> + Sized {
     /// [`integrate_polynomial`](NCIntegrable::integrate_polynomial) at `x`,
     /// then recombines the result into a `Self`.
     fn evaluate_polynomial(p: &Self::NCPolynomial, x: f64) -> Self;
+
+    /// Optional direct closed rule on a nonempty interval. Return `None`
+    /// without evaluating `f` to use the interpolating polynomial instead.
+    fn closed_rule<F: Fn(f64) -> Self>(_f: &F, _n: usize, _interval: (f64, f64)) -> Option<Self> {
+        None
+    }
 }
 
 impl NCIntegrable for f64 {
@@ -200,6 +206,10 @@ impl NCIntegrable for f64 {
 
     fn evaluate_polynomial(p: &Polynomial, x: f64) -> Self {
         p.eval(x)
+    }
+
+    fn closed_rule<F: Fn(f64) -> Self>(f: &F, n: usize, interval: (f64, f64)) -> Option<Self> {
+        closed_nc(|x| [f(x)], n, interval).map(|[value]| value)
     }
 }
 
@@ -331,6 +341,9 @@ where
     F: Fn(f64) -> Y + Copy,
     Y: GKIntegrable + NCIntegrable,
 {
+    if a == b {
+        return Y::ZERO;
+    }
     match method {
         Integral::GaussLegendre(n) => gauss_legendre_quadrature(f, n, (a, b)),
         Integral::NewtonCotes(n) => newton_cotes_quadrature(f, n, (a, b)),
@@ -380,17 +393,139 @@ where
     }
 }
 
+// Closed Newton-Cotes weights on [0,1]. Each entry is the integral of
+// the corresponding Lagrange basis at nodes i/n, with a common denominator.
+fn nc_weights(n: usize) -> Option<(&'static [f64], f64)> {
+    Some(match n {
+        1 => (&[1., 1.], 2.),
+        2 => (&[1., 4., 1.], 6.),
+        3 => (&[1., 3., 3., 1.], 8.),
+        4 => (&[7., 32., 12., 32., 7.], 90.),
+        5 => (&[19., 75., 50., 50., 75., 19.], 288.),
+        6 => (&[41., 216., 27., 272., 27., 216., 41.], 840.),
+        7 => (
+            &[751., 3577., 1323., 2989., 2989., 1323., 3577., 751.],
+            17280.,
+        ),
+        8 => (
+            &[
+                989., 5888., -928., 10496., -4540., 10496., -928., 5888., 989.,
+            ],
+            28350.,
+        ),
+        9 => (
+            &[
+                2857., 15741., 1080., 19344., 5778., 5778., 19344., 1080., 15741., 2857.,
+            ],
+            89600.,
+        ),
+        10 => (
+            &[
+                16067., 106300., -48525., 272400., -260550., 427368., -260550., 272400., -48525.,
+                106300., 16067.,
+            ],
+            598752.,
+        ),
+        _ => return None,
+    })
+}
+
+pub(crate) fn closed_nc<const D: usize>(
+    f: impl Fn(f64) -> [f64; D],
+    n: usize,
+    (a, b): (f64, f64),
+) -> Option<[f64; D]> {
+    let (weights, denom) = nc_weights(n)?;
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let (center, half) = center_and_half_width(a, b);
+    let mut samples = [[0.; D]; 11];
+    let mut peak = [0f64; D];
+    for (i, sample) in samples[..=n].iter_mut().enumerate() {
+        let x = if i == 0 {
+            a
+        } else if i == n {
+            b
+        } else {
+            (center + half * ((2. * i as f64 - n as f64) / n as f64)).clamp(a.min(b), a.max(b))
+        };
+        *sample = f(x);
+        for j in 0..D {
+            peak[j] = peak[j].max(sample[j].abs());
+        }
+    }
+    Some(std::array::from_fn(|j| {
+        // Scale each channel independently before the integer products.
+        // The largest sum of absolute weights is less than 2^21.
+        let mut scale = if peak[j] > 1e300 { 2f64.powi(-32) } else { 1. };
+        let mut sum = 0f64;
+        let mut err = 0f64;
+        for (sample, &w) in samples.iter().zip(weights) {
+            let term = (sample[j] * scale) * w;
+            let next = sum + term;
+            err += if sum.abs() >= term.abs() {
+                (sum - next) + term
+            } else {
+                (term - next) + sum
+            };
+            sum = next;
+        }
+        let mut total = sum + err;
+        if total.abs() < 1e-270 {
+            // Cancellation can leave a subnormal numerator. Recover bits
+            // lost by scaling down the observations, then divide in units
+            // large enough to retain them even on a very wide interval.
+            let up = 2f64.powi(128);
+            total *= up / scale;
+            if scale < 1. {
+                for (sample, &w) in samples.iter().zip(weights) {
+                    let lost = sample[j] - (sample[j] * scale) / scale;
+                    total += (lost * up) * w;
+                }
+            }
+            scale = up;
+        }
+        let mean = total / denom;
+        let width = b - a;
+        if !width.is_finite() {
+            mean * half / scale * 2.
+        } else if scale < 1. && width.abs() < 1. {
+            // Restore the power of two on the narrow interval before
+            // multiplying: the scaled product alone might underflow.
+            mean * (width / scale)
+        } else {
+            mean * width / scale
+        }
+    }))
+}
+
 /// Newton Cotes Quadrature
 ///
 /// Integrates the polynomial through `n + 1` equally spaced nodes.
+/// On finite, nonempty intervals, `f64` and `C64` use precomputed weights
+/// for orders 1 through 10 and evaluate `f` once per node in interval order.
 ///
 /// More nodes don't always help: the interpolation is unstable for large `n`. Prefer `n <= 10`, or
 /// one of the Gauss methods.
+///
+/// For `a == b`, `f(a)` is still evaluated, since `Y` has no zero: the result is 0, or NaN if `f(a)`
+/// isn't finite. [`integrate`] returns 0 there without evaluating `f`.
 pub fn newton_cotes_quadrature<F, Y>(f: F, n: usize, (a, b): (f64, f64)) -> Y
 where
     F: Fn(f64) -> Y,
     Y: NCIntegrable,
 {
+    if a == b {
+        // Lagrange interpolation needs distinct nodes
+        let node_x = [-1f64, 1f64];
+        let node_y = Y::compute_node_y(|_| f(a), &node_x);
+        let q = Y::integrate_polynomial(&Y::compute_polynomial(&node_x, &node_y));
+        return Y::evaluate_polynomial(&q, 0f64) - Y::evaluate_polynomial(&q, 0f64);
+    }
+    if let Some(value) = Y::closed_rule(&f, n, (a, b)) {
+        return value;
+    }
     // The coefficients of the polynomial cancel badly far from 0, so center the interval there
     let half = (b - a) / 2f64;
     let center = a + half;
@@ -423,7 +558,7 @@ where
 ///     * `Y` implements [`GLKIntegrable`], like `f64` or `C64` (`complex` feature
 ///       only)
 ///     * `f`: Numerical function (`Fn(f64) -> Y`)
-///     * `n`: Order of Legendre polynomial (up to 16)
+///     * `n`: Order of Legendre polynomial (2 to 30)
 ///     * `(a,b)`: Interval of integration
 ///
 /// # Reference
@@ -433,11 +568,17 @@ where
     F: Fn(f64) -> Y,
     Y: GLKIntegrable,
 {
-    unit_gauss_legendre_quadrature(|x| f(x * (b - a) / 2f64 + (a + b) / 2f64), n) * ((b - a) / 2f64)
+    if a == b {
+        return Y::ZERO;
+    }
+    let (center, half) = center_and_half_width(a, b);
+    unit_gauss_legendre_quadrature(|x| f(center + half * x), n) * half
 }
 
 /// Gauss Kronrod Quadrature
 ///
+/// The Gauss estimate reuses values at the shared Kronrod nodes.
+/// The integrand should return the same value at a given point.
 /// # Type
 /// * `f, (a,b), method -> Y`
 ///     * `Y` implements [`GKIntegrable`], like `f64` or `C64` (`complex` feature
@@ -458,6 +599,9 @@ where
     Y: GKIntegrable,
 {
     let (a, b) = (a.into(), b.into());
+    if a == b {
+        return Y::ZERO;
+    }
     if a.is_infinite() || b.is_infinite() {
         return integrate_infinite(f, (a, b), |g| {
             gauss_kronrod_quadrature(g, (0f64, 1f64), method)
@@ -468,6 +612,7 @@ where
     }
 
     let (g, k) = method.get_gauss_kronrod_order();
+    let rule = GaussKronrodRule::new(g as usize, k as usize);
     let tol = method.get_tol();
     let max_iter = method.get_max_iter();
     let mut I = Y::ZERO;
@@ -475,9 +620,11 @@ where
     S.push((a, b, tol, max_iter));
 
     while let Some((a, b, tol, max_iter)) = S.pop() {
-        let G = gauss_legendre_quadrature(f, g as usize, (a, b));
-        let K = kronrod_quadrature(f, k as usize, (a, b));
-        let c = (a + b) / 2f64;
+        // The Gauss nodes are Kronrod nodes, so both sums share the evaluations
+        let (G, K, _) = rule.sums::<false, _, _>(&f, (a, b));
+        // The same midpoint as for the nodes, since a + b can overflow
+        let (c, half) = center_and_half_width(a, b);
+        let (G, K): (Y, Y) = (G * half, K * half);
         let tol_curr = if method.is_relative() {
             tol * G.gk_norm()
         } else {
@@ -485,7 +632,14 @@ where
         };
         let error = G.clone() - K;
         // The error and a relative tolerance are both 0 where f is 0
-        if error.is_within_tol(tol_curr) || error.gk_norm() == 0f64 || a == b || max_iter == 0 {
+        // Splitting at a rounded endpoint produces an empty child and
+        // another copy of this panel, so further subdivision cannot help.
+        if error.is_within_tol(tol_curr)
+            || error.gk_norm() == 0f64
+            || c == a
+            || c == b
+            || max_iter == 0
+        {
             if !G.is_finite() {
                 return G;
             }
@@ -503,7 +657,11 @@ where
     F: Fn(f64) -> Y,
     Y: GLKIntegrable,
 {
-    unit_kronrod_quadrature(|x| f(x * (b - a) / 2f64 + (a + b) / 2f64), n) * ((b - a) / 2f64)
+    if a == b {
+        return Y::ZERO;
+    }
+    let (center, half) = center_and_half_width(a, b);
+    unit_kronrod_quadrature(|x| f(center + half * x), n) * half
 }
 
 /// Globally adaptive Gauss Kronrod Quadrature
@@ -733,14 +891,14 @@ impl GaussKronrodRule {
         Y: GKIntegrable,
     {
         let (_, half) = center_and_half_width(a, b);
-        let (gauss, kronrod, norm) = self.sums(f, (a, b));
+        let (gauss, kronrod, norm) = self.sums::<true, _, _>(f, (a, b));
         let (mut gauss, mut kronrod) = (gauss * half, kronrod * half);
         let mut norm = norm * half.abs();
         let is_finite = gauss.is_finite() && kronrod.is_finite() && norm.is_finite();
         // A NaN stays a NaN
         if !is_finite && !norm.is_nan() {
             // The weights add up to 2, so the sums can overflow even if the integral doesn't
-            let sums = self.sums(&|x| f(x) * 0.0625, (a, b));
+            let sums = self.sums::<true, _, _>(&|x| f(x) * 0.0625, (a, b));
             gauss = sums.0 * half * 16f64;
             kronrod = sums.1 * half * 16f64;
             norm = sums.2 * half.abs() * 16f64;
@@ -767,7 +925,7 @@ impl GaussKronrodRule {
 
     /// Gauss sum, Kronrod sum, and Kronrod sum of the norms, for an interval of length 2
     #[inline]
-    fn sums<F, Y>(&self, f: &F, (a, b): (f64, f64)) -> (Y, Y, f64)
+    fn sums<const NEED_NORM: bool, F, Y>(&self, f: &F, (a, b): (f64, f64)) -> (Y, Y, f64)
     where
         F: Fn(f64) -> Y,
         Y: GKIntegrable,
@@ -778,7 +936,9 @@ impl GaussKronrodRule {
         let mut norm = 0f64;
         for (i, (node, weight)) in self.nodes.iter().zip(self.kronrod_weights).enumerate() {
             let y = f(center + half * node);
-            norm += y.gk_norm() * weight;
+            if NEED_NORM {
+                norm += y.gk_norm() * weight;
+            }
             // The Gauss nodes are every second Kronrod node
             if i % 2 == 1 {
                 gauss = gauss + y.clone() * self.gauss_weights[i / 2];
@@ -798,11 +958,7 @@ where
     Y: GLKIntegrable,
 {
     let (a, x) = gauss_legendre_table(n);
-    let mut s = Y::ZERO;
-    for i in 0..a.len() {
-        s = s + f(x[i]) * a[i];
-    }
-    s
+    x.iter().zip(a).fold(Y::ZERO, |s, (&x, &a)| s + f(x) * a)
 }
 
 pub(crate) fn gauss_legendre_table(n: usize) -> (&'static [f64], &'static [f64]) {
@@ -836,7 +992,7 @@ pub(crate) fn gauss_legendre_table(n: usize) -> (&'static [f64], &'static [f64])
         28 => &LEGENDRE_ROOT_28[..],
         29 => &LEGENDRE_ROOT_29[..],
         30 => &LEGENDRE_ROOT_30[..],
-        _ => panic!("Legendre quadrature is limited up to n = 16"),
+        _ => panic!("Legendre quadrature is limited to 2 <= n <= 30"),
     };
 
     let weight: &'static [f64] = match n {
@@ -869,7 +1025,7 @@ pub(crate) fn gauss_legendre_table(n: usize) -> (&'static [f64], &'static [f64])
         28 => &LEGENDRE_WEIGHT_28[..],
         29 => &LEGENDRE_WEIGHT_29[..],
         30 => &LEGENDRE_WEIGHT_30[..],
-        _ => panic!("Legendre quadrature is limited up to n = 16"),
+        _ => panic!("Legendre quadrature is limited to 2 <= n <= 30"),
     };
 
     (weight, root)
@@ -885,11 +1041,7 @@ where
     Y: GLKIntegrable,
 {
     let (a, x) = kronrod_table(n);
-    let mut s = Y::ZERO;
-    for i in 0..a.len() {
-        s = s + f(x[i]) * a[i];
-    }
-    s
+    x.iter().zip(a).fold(Y::ZERO, |s, (&x, &a)| s + f(x) * a)
 }
 
 pub(crate) fn kronrod_table(n: usize) -> (&'static [f64], &'static [f64]) {
@@ -918,164 +1070,164 @@ pub(crate) fn kronrod_table(n: usize) -> (&'static [f64], &'static [f64]) {
 // =============================================================================
 // Table for Gauss-Legendre Quadrature (ref. A. N. Lowan et al. (1942))
 // =============================================================================
-const LEGENDRE_ROOT_2: [f64; 2] = [-0.577350269189626, 0.577350269189626];
-const LEGENDRE_ROOT_3: [f64; 3] = [-0.774596669241483, 0.0, 0.774596669241483];
+const LEGENDRE_ROOT_2: [f64; 2] = [-0.5773502691896257, 0.5773502691896257];
+const LEGENDRE_ROOT_3: [f64; 3] = [-0.7745966692414834, 0.0, 0.7745966692414834];
 const LEGENDRE_ROOT_4: [f64; 4] = [
-    -0.861136311594053,
-    -0.339981043584856,
-    0.339981043584856,
-    0.861136311594053,
+    -0.8611363115940526,
+    -0.33998104358485626,
+    0.33998104358485626,
+    0.8611363115940526,
 ];
 const LEGENDRE_ROOT_5: [f64; 5] = [
     -0.906179845938664,
-    -0.538469310105683,
+    -0.5384693101056831,
     0.0,
-    0.538469310105683,
+    0.5384693101056831,
     0.906179845938664,
 ];
 const LEGENDRE_ROOT_6: [f64; 6] = [
     -0.932469514203152,
-    -0.661209386466265,
-    -0.238619186083197,
-    0.238619186083197,
-    0.661209386466265,
+    -0.6612093864662645,
+    -0.2386191860831969,
+    0.2386191860831969,
+    0.6612093864662645,
     0.932469514203152,
 ];
 const LEGENDRE_ROOT_7: [f64; 7] = [
-    -0.949107912342759,
-    -0.741531185599394,
-    -0.405845151377397,
+    -0.9491079123427585,
+    -0.7415311855993945,
+    -0.4058451513773972,
     0.0,
-    0.405845151377397,
-    0.741531185599394,
-    0.949107912342759,
+    0.4058451513773972,
+    0.7415311855993945,
+    0.9491079123427585,
 ];
 
 const LEGENDRE_ROOT_8: [f64; 8] = [
-    -0.960289856497536,
-    -0.796666477413627,
+    -0.9602898564975363,
+    -0.7966664774136267,
     -0.525532409916329,
-    -0.18343464249565,
-    0.18343464249565,
+    -0.1834346424956498,
+    0.1834346424956498,
     0.525532409916329,
-    0.796666477413627,
-    0.960289856497536,
+    0.7966664774136267,
+    0.9602898564975363,
 ];
 const LEGENDRE_ROOT_9: [f64; 9] = [
-    -0.968160239507626,
-    -0.836031107326636,
-    -0.61337143270059,
-    -0.324253423403809,
+    -0.9681602395076261,
+    -0.8360311073266358,
+    -0.6133714327005904,
+    -0.3242534234038089,
     0.0,
-    0.324253423403809,
-    0.61337143270059,
-    0.836031107326636,
-    0.968160239507626,
+    0.3242534234038089,
+    0.6133714327005904,
+    0.8360311073266358,
+    0.9681602395076261,
 ];
 const LEGENDRE_ROOT_10: [f64; 10] = [
-    -0.973906528517172,
-    -0.865063366688985,
-    -0.679409568299024,
-    -0.433395394129247,
-    -0.148874338981631,
-    0.148874338981631,
-    0.433395394129247,
-    0.679409568299024,
-    0.865063366688985,
-    0.973906528517172,
+    -0.9739065285171717,
+    -0.8650633666889845,
+    -0.6794095682990244,
+    -0.4333953941292472,
+    -0.14887433898163122,
+    0.14887433898163122,
+    0.4333953941292472,
+    0.6794095682990244,
+    0.8650633666889845,
+    0.9739065285171717,
 ];
 const LEGENDRE_ROOT_11: [f64; 11] = [
     -0.978228658146057,
-    -0.887062599768095,
-    -0.730152005574049,
-    -0.519096129110681,
-    -0.269543155952345,
+    -0.8870625997680953,
+    -0.7301520055740494,
+    -0.5190961292068118,
+    -0.26954315595234496,
     0.0,
-    0.269543155952345,
-    0.519096129110681,
-    0.730152005574049,
-    0.887062599768095,
+    0.26954315595234496,
+    0.5190961292068118,
+    0.7301520055740494,
+    0.8870625997680953,
     0.978228658146057,
 ];
 const LEGENDRE_ROOT_12: [f64; 12] = [
-    -0.981560634246719,
-    -0.904117256370475,
-    -0.769902674194305,
-    -0.587317954286617,
-    -0.36783149891818,
-    -0.125333408511469,
-    0.125333408511469,
-    0.36783149891818,
-    0.587317954286617,
-    0.769902674194305,
-    0.904117256370475,
-    0.981560634246719,
+    -0.9815606342467192,
+    -0.9041172563704749,
+    -0.7699026741943047,
+    -0.5873179542866175,
+    -0.3678314989981802,
+    -0.1252334085114689,
+    0.1252334085114689,
+    0.3678314989981802,
+    0.5873179542866175,
+    0.7699026741943047,
+    0.9041172563704749,
+    0.9815606342467192,
 ];
 const LEGENDRE_ROOT_13: [f64; 13] = [
-    -0.984183054718588,
-    -0.917598399222978,
-    -0.80157809073331,
-    -0.64234933944034,
-    -0.448492751036447,
-    -0.230458315955135,
+    -0.9841830547185881,
+    -0.9175983992229779,
+    -0.8015780907333099,
+    -0.6423493394403402,
+    -0.44849275103644687,
+    -0.2304583159551348,
     0.0,
-    0.230458315955135,
-    0.448492751036447,
-    0.64234933944034,
-    0.80157809073331,
-    0.917598399222978,
-    0.984183054718588,
+    0.2304583159551348,
+    0.44849275103644687,
+    0.6423493394403402,
+    0.8015780907333099,
+    0.9175983992229779,
+    0.9841830547185881,
 ];
 const LEGENDRE_ROOT_14: [f64; 14] = [
-    -0.986283808696812,
-    -0.928434883663574,
+    -0.9862838086968123,
+    -0.9284348836635735,
     -0.827201315069765,
-    -0.687292904811685,
-    -0.515248636358154,
-    -0.31911236892789,
-    -0.108054948707344,
-    0.108054948707344,
-    0.31911236892789,
-    0.515248636358154,
-    0.687292904811685,
+    -0.6872929048116855,
+    -0.5152486363581541,
+    -0.31911236892788974,
+    -0.10805494870734367,
+    0.10805494870734367,
+    0.31911236892788974,
+    0.5152486363581541,
+    0.6872929048116855,
     0.827201315069765,
-    0.928434883663574,
-    0.986283808696812,
+    0.9284348836635735,
+    0.9862838086968123,
 ];
 const LEGENDRE_ROOT_15: [f64; 15] = [
-    -0.987992518020485,
+    -0.9879925180204854,
     -0.937273392400706,
-    -0.848206583410427,
-    -0.72441773136017,
-    -0.570972172608539,
-    -0.394151347077563,
-    -0.201194093997435,
+    -0.8482065834104272,
+    -0.7244177313601701,
+    -0.5709721726085388,
+    -0.3941513470775634,
+    -0.20119409399743451,
     0.0,
-    0.201194093997435,
-    0.394151347077563,
-    0.570972172608539,
-    0.72441773136017,
-    0.848206583410427,
+    0.20119409399743451,
+    0.3941513470775634,
+    0.5709721726085388,
+    0.7244177313601701,
+    0.8482065834104272,
     0.937273392400706,
-    0.987992518020485,
+    0.9879925180204854,
 ];
 const LEGENDRE_ROOT_16: [f64; 16] = [
-    -0.98940093499165,
-    -0.944575023073233,
-    -0.865631202387832,
+    -0.9894009349916499,
+    -0.9445750230732326,
+    -0.8656312023878318,
     -0.755404408355003,
-    -0.617876244402644,
-    -0.458016777657227,
-    -0.281603550779259,
-    -0.095012509837637,
-    0.095012509837637,
-    0.281603550779259,
-    0.458016777657227,
-    0.617876244402644,
+    -0.6178762444026438,
+    -0.45801677765722737,
+    -0.2816035507792589,
+    -0.09501250983763744,
+    0.09501250983763744,
+    0.2816035507792589,
+    0.45801677765722737,
+    0.6178762444026438,
     0.755404408355003,
-    0.865631202387832,
-    0.944575023073233,
-    0.98940093499165,
+    0.8656312023878318,
+    0.9445750230732326,
+    0.9894009349916499,
 ];
 const LEGENDRE_ROOT_17: [f64; 17] = [
     -0.9905754753144174,
@@ -1436,162 +1588,162 @@ const LEGENDRE_ROOT_30: [f64; 30] = [
 ];
 
 const LEGENDRE_WEIGHT_2: [f64; 2] = [1.0, 1.0];
-const LEGENDRE_WEIGHT_3: [f64; 3] = [0.555555555555556, 0.888888888888889, 0.555555555555556];
+const LEGENDRE_WEIGHT_3: [f64; 3] = [0.5555555555555556, 0.8888888888888888, 0.5555555555555556];
 const LEGENDRE_WEIGHT_4: [f64; 4] = [
-    0.347854845137454,
-    0.652145154862546,
-    0.652145154862546,
-    0.347854845137454,
+    0.34785484513745385,
+    0.6521451548625461,
+    0.6521451548625461,
+    0.34785484513745385,
 ];
 const LEGENDRE_WEIGHT_5: [f64; 5] = [
-    0.236926885056189,
-    0.478628670499366,
-    0.568888888888889,
-    0.478628670499366,
-    0.236926885056189,
+    0.23692688505618908,
+    0.47862867049936647,
+    0.5688888888888889,
+    0.47862867049936647,
+    0.23692688505618908,
 ];
 const LEGENDRE_WEIGHT_6: [f64; 6] = [
-    0.17132449237917,
-    0.360761573048139,
-    0.467913934572691,
-    0.467913934572691,
-    0.360761573048139,
-    0.17132449237917,
+    0.17132449237917036,
+    0.3607615730481386,
+    0.46791393457269104,
+    0.46791393457269104,
+    0.3607615730481386,
+    0.17132449237917036,
 ];
 const LEGENDRE_WEIGHT_7: [f64; 7] = [
-    0.12948496616887,
-    0.279705391489277,
-    0.381830050505119,
-    0.417959183673469,
-    0.381830050505119,
-    0.279705391489277,
-    0.12948496616887,
+    0.1294849661688697,
+    0.27970539148927664,
+    0.3818300505051189,
+    0.4179591836734694,
+    0.3818300505051189,
+    0.27970539148927664,
+    0.1294849661688697,
 ];
 const LEGENDRE_WEIGHT_8: [f64; 8] = [
-    0.101228536290376,
-    0.222381034453374,
-    0.313706645877887,
+    0.10122853629037626,
+    0.22238103445337448,
+    0.31370664587788727,
     0.362683783378362,
     0.362683783378362,
-    0.313706645877887,
-    0.222381034453374,
-    0.101228536290376,
+    0.31370664587788727,
+    0.22238103445337448,
+    0.10122853629037626,
 ];
 const LEGENDRE_WEIGHT_9: [f64; 9] = [
-    0.081274388361574,
-    0.180648160694857,
-    0.260610696402935,
-    0.312347077040003,
-    0.33023935500126,
-    0.312347077040003,
-    0.260610696402935,
-    0.180648160694857,
-    0.081274388361574,
+    0.08127438836157441,
+    0.1806481606948574,
+    0.26061069640293544,
+    0.31234707704000286,
+    0.3302393550012598,
+    0.31234707704000286,
+    0.26061069640293544,
+    0.1806481606948574,
+    0.08127438836157441,
 ];
 const LEGENDRE_WEIGHT_10: [f64; 10] = [
-    0.066671344308688,
-    0.149451349150581,
-    0.219086362515982,
-    0.269266719309996,
-    0.295524224714753,
-    0.295524224714753,
-    0.269266719309996,
-    0.219086362515982,
-    0.149451349150581,
-    0.066671344308688,
+    0.06667134430868814,
+    0.1494513491505806,
+    0.21908636251598204,
+    0.26926671930999635,
+    0.29552422471475287,
+    0.29552422471475287,
+    0.26926671930999635,
+    0.21908636251598204,
+    0.1494513491505806,
+    0.06667134430868814,
 ];
 const LEGENDRE_WEIGHT_11: [f64; 11] = [
-    0.055668567116174,
-    0.125580369464905,
-    0.186290210927734,
-    0.23319376459199,
-    0.262804544510247,
-    0.272925086777901,
-    0.262804544510247,
-    0.23319376459199,
-    0.186290210927734,
-    0.125580369464905,
-    0.055668567116174,
+    0.05566856711617366,
+    0.1255803694649046,
+    0.18629021092773426,
+    0.23319376459199048,
+    0.26280454451024665,
+    0.2729250867779006,
+    0.26280454451024665,
+    0.23319376459199048,
+    0.18629021092773426,
+    0.1255803694649046,
+    0.05566856711617366,
 ];
 const LEGENDRE_WEIGHT_12: [f64; 12] = [
-    0.047175336386512,
-    0.106939325995318,
-    0.160078328543346,
-    0.203167426723066,
-    0.233492536538355,
-    0.249147045813403,
-    0.249147045813403,
-    0.233492536538355,
-    0.203167426723066,
-    0.160078328543346,
-    0.106939325995318,
-    0.047175336386512,
+    0.04717533638651183,
+    0.10693932599531843,
+    0.16007832854334622,
+    0.20316742672306592,
+    0.2334925365383548,
+    0.24914704581340277,
+    0.24914704581340277,
+    0.2334925365383548,
+    0.20316742672306592,
+    0.16007832854334622,
+    0.10693932599531843,
+    0.04717533638651183,
 ];
 const LEGENDRE_WEIGHT_13: [f64; 13] = [
-    0.040484004765316,
-    0.092121499837728,
-    0.138873510219787,
-    0.178145980761946,
-    0.207816047536889,
-    0.226283180262897,
-    0.232551553230874,
-    0.226283180262897,
-    0.207816047536889,
-    0.178145980761946,
-    0.138873510219787,
-    0.092121499837728,
-    0.040484004765316,
+    0.04048400476531588,
+    0.09212149983772845,
+    0.13887351021978725,
+    0.17814598076194574,
+    0.2078160475368885,
+    0.22628318026289723,
+    0.2325515532308739,
+    0.22628318026289723,
+    0.2078160475368885,
+    0.17814598076194574,
+    0.13887351021978725,
+    0.09212149983772845,
+    0.04048400476531588,
 ];
 const LEGENDRE_WEIGHT_14: [f64; 14] = [
-    0.035119460331752,
-    0.08015808715976,
-    0.121518570687903,
-    0.157203167158194,
-    0.185538397477938,
-    0.20519846372129,
-    0.215263853463158,
-    0.215263853463158,
-    0.20519846372129,
-    0.185538397477938,
-    0.157203167158194,
-    0.121518570687903,
-    0.08015808715976,
-    0.035119460331752,
+    0.03511946033175186,
+    0.08015808715976021,
+    0.12151857068790319,
+    0.15720316715819355,
+    0.18553839747793782,
+    0.2051984637212956,
+    0.2152638534631578,
+    0.2152638534631578,
+    0.2051984637212956,
+    0.18553839747793782,
+    0.15720316715819355,
+    0.12151857068790319,
+    0.08015808715976021,
+    0.03511946033175186,
 ];
 const LEGENDRE_WEIGHT_15: [f64; 15] = [
-    0.030753241996117,
-    0.070366047488108,
-    0.107159220467172,
-    0.139570677926154,
-    0.166269205816994,
-    0.186161000015562,
-    0.198431485327111,
-    0.202578241925561,
-    0.198431485327111,
-    0.186161000015562,
-    0.166269205816994,
-    0.139570677926154,
-    0.107159220467172,
-    0.070366047488108,
-    0.030753241996117,
+    0.03075324199611727,
+    0.07036604748810812,
+    0.10715922046717194,
+    0.13957067792615432,
+    0.16626920581699392,
+    0.1861610000155622,
+    0.19843148532711158,
+    0.2025782419255613,
+    0.19843148532711158,
+    0.1861610000155622,
+    0.16626920581699392,
+    0.13957067792615432,
+    0.10715922046717194,
+    0.07036604748810812,
+    0.03075324199611727,
 ];
 const LEGENDRE_WEIGHT_16: [f64; 16] = [
-    0.027152459411754,
-    0.062253523938648,
-    0.095158511682493,
-    0.124628971255534,
-    0.149595988816577,
-    0.169156519395003,
-    0.182603415044924,
-    0.189450610455069,
-    0.189450610455069,
-    0.182603415044924,
-    0.169156519395003,
-    0.149595988816577,
-    0.124628971255534,
-    0.095158511682493,
-    0.062253523938648,
-    0.027152459411754,
+    0.027152459411754096,
+    0.062253523938647894,
+    0.09515851168249279,
+    0.12462897125553388,
+    0.14959598881657674,
+    0.16915651939500254,
+    0.18260341504492358,
+    0.1894506104550685,
+    0.1894506104550685,
+    0.18260341504492358,
+    0.16915651939500254,
+    0.14959598881657674,
+    0.12462897125553388,
+    0.09515851168249279,
+    0.062253523938647894,
+    0.027152459411754096,
 ];
 const LEGENDRE_WEIGHT_17: [f64; 17] = [
     0.02414830286854793,

@@ -6,16 +6,16 @@ use crate::numerical::{
     spline,
     spline::{CubicHermiteSpline, SlopeMethod::Quadratic},
 };
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 use crate::structure::dataframe::{DataFrame, WithParquet};
 use crate::structure::matrix::Matrix;
 use crate::structure::polynomial;
 use crate::traits::math::{Norm, Normed};
 #[allow(unused_imports)]
 use crate::traits::matrix::{Form, LinearAlgebra, MatrixTrait, SolveKind, PQLU, QR, UPLO, WAZD};
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 use parquet::basic::Compression;
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 use std::error::Error;
 
 /// Simple Norm
@@ -189,13 +189,13 @@ pub fn lambert_wm1(z: f64) -> f64 {
 }
 
 /// Simple handle parquet
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 pub trait SimpleParquet: Sized {
     fn write_parquet(&self, path: &str) -> Result<(), Box<dyn Error>>;
     fn read_parquet(path: &str) -> Result<Self, Box<dyn Error>>;
 }
 
-#[cfg(feature = "parquet")]
+#[cfg(feature = "parquet-lite")]
 impl SimpleParquet for DataFrame {
     fn write_parquet(&self, path: &str) -> Result<(), Box<dyn Error>> {
         WithParquet::write_parquet(self, path, Compression::SNAPPY)

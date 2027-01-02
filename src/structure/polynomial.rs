@@ -6,7 +6,6 @@ use crate::util::useful::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::traits::fp::FPVector;
 use peroxide_num::PowOps;
 use std::cmp::{max, min};
 use std::fmt;
@@ -194,8 +193,39 @@ impl Polynomial {
         s
     }
 
-    pub fn eval_vec(&self, v: Vec<f64>) -> Vec<f64> {
-        v.fmap(|t| self.eval(t))
+    /// Evaluate the polynomial at every element of `v`, reusing its buffer.
+    ///
+    /// Several points advance together in the same Horner arithmetic
+    /// order as [`Polynomial::eval`].
+    pub fn eval_vec(&self, mut v: Vec<f64>) -> Vec<f64> {
+        fn evaluate_chunk<const N: usize>(xs: &mut [f64; N], lead: f64, rest: &[f64]) {
+            let mut s = [lead; N];
+            for &c in rest {
+                for (s, &x) in s.iter_mut().zip(xs.iter()) {
+                    *s = c + x * *s;
+                }
+            }
+            *xs = s;
+        }
+        if v.is_empty() {
+            return v;
+        }
+        let (&lead, rest) = self
+            .coef
+            .split_first()
+            .expect("cannot evaluate a polynomial without coefficients");
+        let (chunks, tail) = v.as_chunks_mut::<8>();
+        for xs in chunks {
+            evaluate_chunk(xs, lead, rest);
+        }
+        let (chunks, tail) = tail.as_chunks_mut::<4>();
+        for xs in chunks {
+            evaluate_chunk(xs, lead, rest);
+        }
+        for x in tail {
+            *x = self.eval(*x);
+        }
+        v
     }
 
     /// Linear transformation of a polynomial by a given x according to Horner's method
@@ -217,24 +247,33 @@ impl Polynomial {
     where
         X: Into<f64> + Copy,
     {
-        let d = Self::new(vec![1f64, x.into()]);
-
-        let mut coef = vec![0f64; self.coef.len()];
-
-        let (mut p, ri) = self.horner_division(&d);
-        coef[self.coef.len() - 1] = ri;
-
-        for i in (0..(self.coef.len() - 1)).rev() {
-            if p.coef.len() == 1 {
-                coef[i] = p.coef[0];
-                break;
+        // Repeated synthetic division by (x + d), done in place: each pass
+        // leaves its remainder in the last active slot and the quotient before
+        // it, with the same arithmetic as `horner_division`. Two consecutive
+        // passes run fused, the second one slot behind, so their dependency
+        // chains overlap.
+        assert!(
+            !self.coef.is_empty(),
+            "cannot translate a polynomial without coefficients"
+        );
+        let d = x.into();
+        let mut coef = self.coef.clone();
+        let mut len = coef.len();
+        while len >= 3 {
+            let mut b_prev = coef[0];
+            let mut a_prev = coef[1] - d * b_prev;
+            for i in 2..len {
+                let a = coef[i] - d * a_prev;
+                b_prev = a_prev - d * b_prev;
+                coef[i - 1] = b_prev;
+                a_prev = a;
             }
-
-            let t = p.horner_division(&d);
-            coef[i] = t.1;
-            p = t.0;
+            coef[len - 1] = a_prev;
+            len -= 2;
         }
-
+        if len == 2 {
+            coef[1] -= d * coef[0];
+        }
         Self::new(coef)
     }
 
@@ -272,14 +311,9 @@ pub fn poly(coef: Vec<f64>) -> Polynomial {
 impl Neg for Polynomial {
     type Output = Self;
 
-    fn neg(self) -> Self::Output {
-        Self::new(
-            self.coef
-                .clone()
-                .into_iter()
-                .map(|x| -x)
-                .collect::<Vec<f64>>(),
-        )
+    fn neg(mut self) -> Self::Output {
+        self.coef.iter_mut().for_each(|x| *x = -*x);
+        self
     }
 }
 
@@ -310,10 +344,10 @@ where
     T: Into<f64> + Copy,
 {
     type Output = Self;
-    fn add(self, other: T) -> Self {
-        let mut new_coef = self.coef.clone();
-        new_coef[self.coef.len() - 1] += other.into();
-        Self::new(new_coef)
+    fn add(mut self, other: T) -> Self {
+        let last = self.coef.len() - 1;
+        self.coef[last] += other.into();
+        self
     }
 }
 
@@ -329,10 +363,10 @@ where
     T: Into<f64> + Copy,
 {
     type Output = Self;
-    fn sub(self, other: T) -> Self {
-        let mut new_coef = self.coef.clone();
-        new_coef[self.coef.len() - 1] -= other.into();
-        Self::new(new_coef)
+    fn sub(mut self, other: T) -> Self {
+        let last = self.coef.len() - 1;
+        self.coef[last] -= other.into();
+        self
     }
 }
 
@@ -341,13 +375,10 @@ where
     T: Into<f64> + Copy,
 {
     type Output = Self;
-    fn mul(self, other: T) -> Self {
-        Self::new(
-            self.coef
-                .into_iter()
-                .map(|x| x * other.into())
-                .collect::<Vec<f64>>(),
-        )
+    fn mul(mut self, other: T) -> Self {
+        let other = other.into();
+        self.coef.iter_mut().for_each(|x| *x *= other);
+        self
     }
 }
 
@@ -365,11 +396,12 @@ where
     T: Into<f64> + Copy,
 {
     type Output = Self;
-    fn div(self, other: T) -> Self {
+    fn div(mut self, other: T) -> Self {
         let val = other.into();
         assert_ne!(val, 0f64);
 
-        Self::new(self.coef.fmap(|x| x / val))
+        self.coef.iter_mut().for_each(|x| *x /= val);
+        self
     }
 }
 
@@ -384,36 +416,29 @@ impl Div<Polynomial> for Polynomial {
             return (poly(vec![0f64]), self);
         }
 
-        let mut temp = self.clone();
-        let mut quot_vec: Vec<f64> = Vec::new();
-        let denom = other.coef[0];
-
-        while temp.coef.len() >= l2 {
-            let l = temp.coef.len();
-            let target = temp.coef[0];
-            let nom = target / denom;
-            quot_vec.push(nom);
-            let mut temp_vec = vec![0f64; l - 1];
-
-            for i in 1..l {
-                if i < l2 {
-                    temp_vec[i - 1] = temp.coef[i] - nom * other.coef[i];
-                } else {
-                    temp_vec[i - 1] = temp.coef[i];
-                }
+        let mut work = self.coef;
+        let mut divisor = other.coef;
+        let denom = divisor[0];
+        let q_len = l1 - l2 + 1;
+        // Each eliminated leading slot becomes a quotient coefficient.
+        // Leave the untouched suffix in place until its turn.
+        for i in 0..q_len {
+            let q = work[i] / denom;
+            work[i] = q;
+            for (a, &b) in work[i + 1..i + l2].iter_mut().zip(&divisor[1..]) {
+                *a -= q * b;
             }
-
-            temp = poly(temp_vec);
         }
 
-        // The remainder of a division by a constant is the zero polynomial
-        let rem = if temp.coef.is_empty() {
-            poly(vec![0f64])
+        // Reuse the divisor buffer for the remainder, including constant zero.
+        if l2 == 1 {
+            divisor[0] = 0.0;
         } else {
-            temp
-        };
-
-        (poly(quot_vec), rem)
+            divisor.truncate(l2 - 1);
+            divisor.copy_from_slice(&work[q_len..]);
+        }
+        work.truncate(q_len);
+        (poly(work), poly(divisor))
     }
 }
 
@@ -464,11 +489,35 @@ impl PowOps for Polynomial {
     type Float = f64;
     fn powi(&self, n: i32) -> Self {
         assert!(n >= 0, "A polynomial has no negative powers");
-        let mut result = Self::new(vec![1f64]);
-        for _i in 0..n {
-            result = result * self.clone();
+        let m = self.coef.len();
+        // `conv` sums directly whenever an operand is shorter than its FFT
+        // cutoff, so short bases can reuse two buffers with the same
+        // summation order. Longer or empty bases go through `conv`.
+        if m == 0 || m >= 128 {
+            let mut result = Self::new(vec![1f64]);
+            for _i in 0..n {
+                result = result * self.clone();
+            }
+            return result;
         }
-        result
+        let total = (n as usize)
+            .checked_mul(m - 1)
+            .and_then(|d| d.checked_add(1))
+            .expect("polynomial degree overflow");
+        let mut cur = Vec::with_capacity(total);
+        cur.push(1f64);
+        let mut next = Vec::with_capacity(total);
+        for _i in 0..n {
+            next.clear();
+            next.resize(cur.len() + m - 1, 0f64);
+            for (i, &x) in cur.iter().enumerate() {
+                for (out, &y) in next[i..].iter_mut().zip(&self.coef) {
+                    *out += x * y;
+                }
+            }
+            std::mem::swap(&mut cur, &mut next);
+        }
+        Self::new(cur)
     }
 
     fn powf(&self, _f: f64) -> Self {
@@ -520,8 +569,19 @@ impl Calculus for Polynomial {
 
     fn integrate<T: Into<f64> + Copy>(&self, interval: (T, T)) -> f64 {
         let (a, b) = (interval.0.into(), interval.1.into());
-        let integral = self.integral();
-        integral.eval(b) - integral.eval(a)
+        // Evaluate both endpoints together without constructing the
+        // antiderivative. Its constant coefficient is zero.
+        let Some((&leading, rest)) = self.coef.split_first() else {
+            return 0.;
+        };
+        let mut left = leading / self.coef.len() as f64;
+        let mut right = left;
+        for (i, &c) in rest.iter().enumerate() {
+            let term = c / (rest.len() - i) as f64;
+            left = term + a * left;
+            right = term + b * right;
+        }
+        (0. + b * right) - (0. + a * left)
     }
 }
 
@@ -529,6 +589,14 @@ impl Calculus for Polynomial {
 // Useful Polynomial
 // =============================================================================
 /// Lagrange Polynomial
+///
+/// Returns the interpolating polynomial through `(node_x[i], node_y[i])` in
+/// the monomial basis, which becomes ill-conditioned as the node count grows.
+///
+/// # Panics
+/// Panics if the lengths differ or fewer than 2 nodes are given. With 4 or
+/// more nodes, repeated `node_x` values panic; with 2 or 3 nodes they give
+/// non-finite coefficients instead.
 pub fn lagrange_polynomial(node_x: Vec<f64>, node_y: Vec<f64>) -> Polynomial {
     assert_eq!(node_x.len(), node_y.len());
     let l = node_x.len();
@@ -554,24 +622,73 @@ pub fn lagrange_polynomial(node_x: Vec<f64>, node_y: Vec<f64>) -> Polynomial {
 
         p0 * a + p1 * b + p2 * c
     } else {
-        let mut result = Polynomial::new(vec![0f64; l]);
+        let mut result = vec![0f64; l];
+        let mut id = Vec::with_capacity(l);
 
         for i in 0..l {
             let fixed_val = node_x[i];
             let prod = node_y[i];
-            let mut id = poly(vec![1f64]);
+            id.clear();
+            id.push(1f64);
 
-            for (j, &target_val) in node_x.iter().enumerate().take(l) {
+            for (j, &target_val) in node_x.iter().enumerate() {
                 if j == i {
                     continue;
                 }
                 let denom = fixed_val - target_val;
-                id = id * (poly(vec![1f64, -target_val]) / denom);
+                assert_ne!(denom, 0f64, "Lagrange nodes must be distinct");
+                let (b0, b1) = (1f64 / denom, -target_val / denom);
+                // id *= (b0 x + b1), in place and in the summation order of
+                // the direct convolution.
+                let top = id.len() - 1;
+                id.push(0f64 + id[top] * b1);
+                for k in (1..=top).rev() {
+                    id[k] = (0f64 + id[k - 1] * b1) + id[k] * b0;
+                }
+                id[0] = 0f64 + id[0] * b0;
             }
-            result = result + (id * prod);
+            for (r, &c) in result.iter_mut().zip(&id) {
+                *r += c * prod;
+            }
         }
-        result
+        poly(result)
     }
+}
+
+/// Run a three-term recurrence `P_{k+1} = F(c_k x P_k, P_{k-1})` from
+/// `P_start = curr` up to `P_n`.
+///
+/// `scale(k)` gives `c_k`, and `combine(k, a, b)` forms each coefficient from
+/// `a = [c_k x P_k]_i` and `b = [P_{k-1}]_{i-2}` (`None` in the two leading
+/// slots). `c_k x P_k` is formed with the same operations as the direct
+/// convolution by `[c_k, 0]`, so the result matches building the recurrence
+/// from `Polynomial` products.
+fn three_term_recurrence(
+    mut prev: Vec<f64>,
+    mut curr: Vec<f64>,
+    start: usize,
+    n: usize,
+    scale: impl Fn(usize) -> f64,
+    combine: impl Fn(usize, f64, Option<f64>) -> f64,
+) -> Polynomial {
+    let mut next = Vec::with_capacity(curr.len() + n - start);
+    for k in start..n {
+        let c = scale(k);
+        next.clear();
+        next.extend((0..=curr.len()).map(|i| {
+            let mut a = 0f64;
+            if let Some(&p) = curr.get(i) {
+                a += c * p;
+            }
+            if i > 0 {
+                a += 0f64 * curr[i - 1];
+            }
+            combine(k, a, i.checked_sub(2).map(|j| prev[j]))
+        }));
+        std::mem::swap(&mut prev, &mut curr);
+        std::mem::swap(&mut curr, &mut next);
+    }
+    Polynomial::new(curr)
 }
 
 /// Legendre Polynomial
@@ -584,13 +701,22 @@ pub fn legendre_polynomial(n: usize) -> Polynomial {
         1 => poly(vec![1f64, 0f64]), // x
         2 => poly(vec![1.5, 0f64, -0.5]),
         3 => poly(vec![2.5, 0f64, -1.5, 0f64]),
-        _ => {
-            let k = n - 1;
-            let k_f64 = k as f64;
-            ((2f64 * k_f64 + 1f64) * poly(vec![1f64, 0f64]) * legendre_polynomial(k)
-                - k_f64 * legendre_polynomial(k - 1))
-                / (k_f64 + 1f64)
-        }
+        // (k + 1) P_{k+1} = (2k + 1) x P_k - k P_{k-1}
+        _ => three_term_recurrence(
+            vec![1.5, 0f64, -0.5],
+            vec![2.5, 0f64, -1.5, 0f64],
+            3,
+            n,
+            |k| 2f64 * k as f64 + 1f64,
+            |k, a, b| {
+                let k = k as f64;
+                let a = match b {
+                    Some(b) => a + -(b * k),
+                    None => a,
+                };
+                a / (k + 1f64)
+            },
+        ),
     }
 }
 
@@ -602,22 +728,24 @@ pub enum SpecialKind {
 
 /// Chebyshev Polynomial
 pub fn chebyshev_polynomial(n: usize, kind: SpecialKind) -> Polynomial {
-    let mut prev = Polynomial::new(vec![1f64]);
-    let mut curr = match kind {
-        SpecialKind::First => Polynomial::new(vec![1f64, 0f64]),
-        SpecialKind::Second => Polynomial::new(vec![2f64, 0f64]),
+    let prev = vec![1f64];
+    let curr = match kind {
+        SpecialKind::First => vec![1f64, 0f64],
+        SpecialKind::Second => vec![2f64, 0f64],
     };
 
     match n {
-        0 => prev,
-        1 => curr,
-        _ => {
-            for _i in 1..n {
-                std::mem::swap(&mut prev, &mut curr);
-                curr = poly(vec![2f64, 0f64]) * prev.clone() - curr;
-            }
-            curr
-        }
+        0 => poly(prev),
+        1 => poly(curr),
+        // P_{k+1} = 2x P_k - P_{k-1}
+        _ => three_term_recurrence(
+            prev,
+            curr,
+            1,
+            n,
+            |_| 2f64,
+            |_, a, b| b.map_or(a, |b| a + -b),
+        ),
     }
 }
 
@@ -627,20 +755,21 @@ pub fn chebyshev_polynomial(n: usize, kind: SpecialKind) -> Polynomial {
 /// Generate `n`-th order Hermite polynomial. The physics convention
 /// H_n(x) = (-1)^n e^{x^2}\frac{d^n}{dx^n}e^{-x^2} is used.
 pub fn hermite_polynomial(n: usize) -> Polynomial {
-    let mut prev = Polynomial::new(vec![1f64]); // 1
-    let mut curr = Polynomial::new(vec![2f64, 0f64]); // 2x
+    let prev = vec![1f64]; // 1
+    let curr = vec![2f64, 0f64]; // 2x
 
     match n {
-        0 => prev,
-        1 => curr,
-        _ => {
-            for idx in 1..n {
-                let k = idx as f64;
-                std::mem::swap(&mut prev, &mut curr);
-                curr = poly(vec![2f64, 0f64]) * prev.clone() - 2.0 * k * curr;
-            }
-            curr
-        }
+        0 => poly(prev),
+        1 => poly(curr),
+        // H_{k+1} = 2x H_k - 2k H_{k-1}
+        _ => three_term_recurrence(
+            prev,
+            curr,
+            1,
+            n,
+            |_| 2f64,
+            |k, a, b| b.map_or(a, |b| a + -(b * (2.0 * k as f64))),
+        ),
     }
 }
 
@@ -650,19 +779,20 @@ pub fn hermite_polynomial(n: usize) -> Polynomial {
 /// Generate `n`-th order Bessel polynomial. Definition according to
 /// Krall and Fink (1949).
 pub fn bessel_polynomial(n: usize) -> Polynomial {
-    let mut prev = Polynomial::new(vec![1f64]); // 1
-    let mut curr = Polynomial::new(vec![1f64, 1f64]); // x + 1
+    let prev = vec![1f64]; // 1
+    let curr = vec![1f64, 1f64]; // x + 1
 
     match n {
-        0 => prev,
-        1 => curr,
-        _ => {
-            for idx in 1..n {
-                let k = idx as f64;
-                std::mem::swap(&mut prev, &mut curr);
-                curr = (2.0 * k + 1.0) * poly(vec![1f64, 0f64]) * prev.clone() + curr;
-            }
-            curr
-        }
+        0 => poly(prev),
+        1 => poly(curr),
+        // y_{k+1} = (2k + 1) x y_k + y_{k-1}
+        _ => three_term_recurrence(
+            prev,
+            curr,
+            1,
+            n,
+            |k| 2.0 * k as f64 + 1.0,
+            |_, a, b| b.map_or(a, |b| a + b),
+        ),
     }
 }
