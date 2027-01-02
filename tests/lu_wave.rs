@@ -115,6 +115,7 @@ fn ref_back(a: &Matrix, b: &[f64]) -> Vec<f64> {
     y
 }
 
+#[cfg(not(feature = "O3"))]
 fn ref_solve(a: &Matrix, b: &[f64]) -> Vec<f64> {
     let (p, q, l, u) = ref_lu(a);
     let mut v = b.to_vec();

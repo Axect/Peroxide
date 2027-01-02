@@ -490,7 +490,7 @@ fn student_t_pdf_large_nu() {
         (1e8, 1.0, 0.24197072330928973),
     ] {
         let p = StudentT(nu).pdf(x);
-        assert!(rel(p, pdf) < 1e-12, "nu={nu}, x={x}: {p}");
+        assert!(rel(p, pdf) < 1e-12, "nu={}, x={}: {}", nu, x, p);
     }
 }
 
@@ -535,7 +535,7 @@ fn student_t_cdf_large_nu() {
         (1e12, -5.0, 2.866515719275123e-7),
     ] {
         let p = StudentT(nu).cdf(x);
-        assert!(rel(p, cdf) < 1e-11, "nu={nu}, x={x}: {p}");
+        assert!(rel(p, cdf) < 1e-11, "nu={}, x={}: {}", nu, x, p);
     }
     // Around the switch to the normal limit the cdf stays within 2e-9 of the
     // reference (3e6 is next to the switch for x = -30, 3e4 for |x| = 1)
@@ -546,7 +546,7 @@ fn student_t_cdf_large_nu() {
         (3e4, 1.0, 0.84134071325674153),
     ] {
         let p = StudentT(nu).cdf(x);
-        assert!(rel(p, cdf) < 3e-9, "nu={nu}, x={x}: {p}");
+        assert!(rel(p, cdf) < 3e-9, "nu={}, x={}: {}", nu, x, p);
     }
 }
 
@@ -589,8 +589,8 @@ fn pdf_vec_cdf_vec_match_scalar() {
     ] {
         let pdf: Vec<f64> = xs.iter().map(|&x| d.pdf(x)).collect();
         let cdf: Vec<f64> = xs.iter().map(|&x| d.cdf(x)).collect();
-        assert!(same(&d.pdf_vec(&xs), &pdf), "{d:?}");
-        assert!(same(&d.cdf_vec(&xs), &cdf), "{d:?}");
+        assert!(same(&d.pdf_vec(&xs), &pdf), "{:?}", d);
+        assert!(same(&d.cdf_vec(&xs), &cdf), "{:?}", d);
     }
     for d in [
         Bernoulli(0.3),
@@ -602,8 +602,8 @@ fn pdf_vec_cdf_vec_match_scalar() {
     ] {
         let pdf: Vec<f64> = xs.iter().map(|&x| d.pdf(x)).collect();
         let cdf: Vec<f64> = xs.iter().map(|&x| d.cdf(x)).collect();
-        assert!(same(&d.pdf_vec(&xs), &pdf), "{d:?}");
-        assert!(same(&d.cdf_vec(&xs), &cdf), "{d:?}");
+        assert!(same(&d.pdf_vec(&xs), &pdf), "{:?}", d);
+        assert!(same(&d.cdf_vec(&xs), &cdf), "{:?}", d);
     }
     assert!(Normal(0.0, 1.0).pdf_vec(&[]).is_empty());
 }
@@ -626,7 +626,11 @@ fn lognormal_gamma_pdf_extreme_arguments() {
     let x = f64::from_bits(1);
     let p = LogNormal(x.ln(), 1e30).pdf(x);
     let expected = (-x.ln() - 1e30f64.ln() - 0.5 * (2f64 * std::f64::consts::PI).ln()).exp();
-    assert!(p.is_finite() && (p / expected - 1f64).abs() < 1e-12, "{p}");
+    assert!(
+        p.is_finite() && (p / expected - 1f64).abs() < 1e-12,
+        "{}",
+        p
+    );
     assert!(nearly_eq(LogNormal(0.0, 1.0).pdf(1.0), 0.3989422804014327));
     // x = inf gave inf - inf
     assert_eq!(Gamma(3.0, 2.0).pdf(f64::INFINITY), 0f64);
@@ -649,12 +653,12 @@ fn one_dim_dist_nan_propagates() {
         Gamma(1.0, 2.0),
         LogNormal(0.0, 1.0),
     ] {
-        assert!(d.pdf(f64::NAN).is_nan(), "{d:?}");
-        assert!(d.cdf(f64::NAN).is_nan(), "{d:?}");
+        assert!(d.pdf(f64::NAN).is_nan(), "{:?}", d);
+        assert!(d.cdf(f64::NAN).is_nan(), "{:?}", d);
     }
     for d in [Bernoulli(0.3), StudentT(3.0)] {
-        assert!(d.pdf(f64::NAN).is_nan(), "{d:?}");
-        assert!(d.cdf(f64::NAN).is_nan(), "{d:?}");
+        assert!(d.pdf(f64::NAN).is_nan(), "{:?}", d);
+        assert!(d.cdf(f64::NAN).is_nan(), "{:?}", d);
     }
 }
 
