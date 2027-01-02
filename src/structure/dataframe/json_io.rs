@@ -1,5 +1,5 @@
 //! Flat JSON tables. Missing fields are null; a JSON string is never parsed as a number.
-use super::{DType, DTypeValue, DataFrame, Scalar, Series, TypedScalar};
+use super::{DType, DTypeArray, DataFrame, Series, TypedVector, Validity};
 use anyhow::{bail, ensure, Context, Result};
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -18,25 +18,25 @@ pub enum JsonLayout {
     Columns,
 }
 
-fn encode(x: Scalar) -> Value {
-    use DTypeValue::*;
-    match x.value {
-        USIZE(x) => x.into(),
-        U8(x) => x.into(),
-        U16(x) => x.into(),
-        U32(x) => x.into(),
-        U64(x) => x.into(),
-        ISIZE(x) => x.into(),
-        I8(x) => x.into(),
-        I16(x) => x.into(),
-        I32(x) => x.into(),
-        I64(x) => x.into(),
-        F32(x) => x.into(),
-        F64(x) => x.into(),
-        Bool(x) => x.into(),
-        Str(x) => x.into(),
-        Char(x) => x.to_string().into(),
+fn write_cell(out: &mut impl Write, s: &Series, i: usize) -> Result<()> {
+    if i >= s.len() || s.is_null(i) {
+        out.write_all(b"null")?;
+        return Ok(());
     }
+
+    macro_rules! emit {
+        ($($kind:ident),+) => {
+            match &s.values {
+                $(DTypeArray::$kind(v) => serde_json::to_writer(out, &v[i])?,)+
+                // The old JSON Value conversion widened f32 before formatting.
+                DTypeArray::F32(v) => serde_json::to_writer(out, &f64::from(v[i]))?,
+            }
+        };
+    }
+    emit!(
+        USIZE, U8, U16, U32, U64, ISIZE, I8, I16, I32, I64, F64, Bool, Str, Char
+    );
+    Ok(())
 }
 
 fn infer(values: &[Value]) -> Result<DType> {
@@ -78,104 +78,223 @@ fn float(v: &Value) -> Result<f64> {
     Ok(x)
 }
 
-fn decode(v: Value, dtype: DType) -> Result<Option<Scalar>> {
-    use DType::*;
-    if v.is_null() {
-        return Ok(None);
-    }
-    macro_rules! int {
-        ($kind:ty,$get:ident) => {
-            Scalar::new(<$kind>::try_from(
-                v.$get().context("expected an in-range integer")?,
-            )?)
-        };
-    }
-    Ok(Some(match dtype {
-        USIZE => int!(usize, as_u64),
-        U8 => int!(u8, as_u64),
-        U16 => int!(u16, as_u64),
-        U32 => int!(u32, as_u64),
-        U64 => int!(u64, as_u64),
-        ISIZE => int!(isize, as_i64),
-        I8 => int!(i8, as_i64),
-        I16 => int!(i16, as_i64),
-        I32 => int!(i32, as_i64),
-        I64 => int!(i64, as_i64),
-        F64 => Scalar::new(float(&v)?),
-        F32 => {
-            let x = float(&v)? as f32;
-            ensure!(x.is_finite(), "f32 overflow");
-            Scalar::new(x)
-        }
-        Bool => Scalar::new(v.as_bool().context("expected a boolean")?),
-        Str => {
-            let Value::String(s) = v else {
-                bail!("expected a string")
-            };
-            Scalar::new(s)
-        }
-        Char => {
-            let mut chars = v.as_str().context("expected a character")?.chars();
-            let c = chars.next().context("empty character")?;
-            ensure!(chars.next().is_none(), "expected a single character");
-            Scalar::new(c)
-        }
-    }))
+fn float32(v: Value) -> Result<f32> {
+    let x = float(&v)? as f32;
+    ensure!(x.is_finite(), "f32 overflow");
+    Ok(x)
 }
 
-#[derive(Default)]
-struct Table {
-    columns: IndexMap<String, Vec<Value>>,
+fn character(v: Value) -> Result<char> {
+    let mut chars = v.as_str().context("expected a character")?.chars();
+    let c = chars.next().context("empty character")?;
+    ensure!(chars.next().is_none(), "expected a single character");
+    Ok(c)
+}
+
+// Use the same conversions for inferred and explicitly typed columns.
+macro_rules! decode_cells {
+    ($dtype:expr, $apply:ident) => {{
+        use DType::*;
+        macro_rules! int {
+            ($kind:ty, $get:ident) => {
+                $apply!($kind, |v: Value| {
+                    Ok(<$kind>::try_from(
+                        v.$get().context("expected an in-range integer")?,
+                    )?)
+                })
+            };
+        }
+        match $dtype {
+            USIZE => int!(usize, as_u64),
+            U8 => int!(u8, as_u64),
+            U16 => int!(u16, as_u64),
+            U32 => int!(u32, as_u64),
+            U64 => int!(u64, as_u64),
+            ISIZE => int!(isize, as_i64),
+            I8 => int!(i8, as_i64),
+            I16 => int!(i16, as_i64),
+            I32 => int!(i32, as_i64),
+            I64 => int!(i64, as_i64),
+            F64 => $apply!(f64, |v| float(&v)),
+            F32 => $apply!(f32, float32),
+            Bool => $apply!(bool, |v: Value| v.as_bool().context("expected a boolean")),
+            Str => $apply!(String, |v| match v {
+                Value::String(s) => Ok(s),
+                _ => bail!("expected a string"),
+            }),
+            Char => $apply!(char, character),
+        }
+    }};
+}
+
+fn build_column(values: Vec<Value>, len: usize, dtype: DType, name: &str) -> Result<Series> {
+    fn build<T: Default>(
+        values: Vec<Value>,
+        len: usize,
+        name: &str,
+        decode: impl Fn(Value) -> Result<T>,
+    ) -> Result<Series>
+    where
+        Series: TypedVector<T>,
+    {
+        let mut data = Vec::with_capacity(len);
+        let mut validity = None;
+        for (i, v) in values.into_iter().enumerate() {
+            if v.is_null() {
+                Validity::mark(&mut validity, len, i);
+                data.push(T::default());
+            } else {
+                data.push(decode(v).with_context(|| format!("column {name}, row {i}"))?);
+            }
+        }
+        for i in data.len()..len {
+            Validity::mark(&mut validity, len, i);
+        }
+        data.resize_with(len, T::default);
+        let mut series = Series::new(data);
+        series.validity = validity;
+        Ok(series)
+    }
+
+    macro_rules! apply {
+        ($t:ty, $decode:expr) => {
+            build::<$t>(values, len, name, $decode)
+        };
+    }
+    decode_cells!(dtype, apply)
+}
+
+fn pad_missing(s: &mut Series, len: usize) {
+    let start = s.len();
+    if start < len {
+        s.values.resize(len);
+        if let Some(bits) = &mut s.validity {
+            bits.extend(len);
+        }
+        for i in start..len {
+            Validity::mark(&mut s.validity, len, i);
+        }
+    }
+}
+
+fn append_typed(s: &mut Series, v: Value, i: usize) -> Result<()> {
+    if v.is_null() {
+        pad_missing(s, i + 1);
+    } else {
+        pad_missing(s, i);
+        macro_rules! apply {
+            ($t:ty, $decode:expr) => {{
+                let decode: fn(Value) -> Result<$t> = $decode;
+                s.push(decode(v)?);
+            }};
+        }
+        decode_cells!(s.dtype, apply);
+    }
+    Ok(())
+}
+
+enum Column {
+    Values(Vec<Value>),
+    // Keep decode errors in their column so finish still reports them in column order.
+    Typed(Result<Series, (usize, anyhow::Error)>),
+}
+
+struct Table<'a> {
+    columns: IndexMap<String, Column>,
+    schema: &'a [(&'a str, DType)],
+    types: HashMap<&'a str, DType>,
+    duplicate: Option<&'a str>,
     rows: usize,
 }
-impl Table {
+
+impl<'a> Table<'a> {
+    fn new(schema: &'a [(&'a str, DType)]) -> Self {
+        let mut types = HashMap::new();
+        let mut duplicate = None;
+        for &(name, kind) in schema {
+            if types.insert(name, kind).is_some() && duplicate.is_none() {
+                duplicate = Some(name);
+            }
+        }
+        Self {
+            columns: IndexMap::new(),
+            schema,
+            types,
+            duplicate,
+            rows: 0,
+        }
+    }
+
     fn push(&mut self, row: Value) -> Result<()> {
         let Value::Object(object) = row else {
             bail!("expected an object per row")
         };
-        let rows = self.rows;
+        let i = self.rows;
         for (key, value) in object {
-            self.columns
-                .entry(key)
-                .or_insert_with(|| vec![Value::Null; rows])
-                .push(value);
-        }
-        self.rows += 1;
-        for column in self.columns.values_mut() {
-            column.resize(self.rows, Value::Null);
-        }
-        Ok(())
-    }
-    fn finish(mut self, schema: &[(&str, DType)]) -> Result<DataFrame> {
-        let mut types = HashMap::new();
-        for &(name, kind) in schema {
-            ensure!(
-                types.insert(name, kind).is_none(),
-                "duplicate schema field {name}"
-            );
-            if !self.columns.contains_key(name) {
-                self.columns
-                    .insert(name.to_owned(), vec![Value::Null; self.rows]);
+            let column = match self.columns.entry(key) {
+                indexmap::map::Entry::Occupied(e) => e.into_mut(),
+                indexmap::map::Entry::Vacant(e) => {
+                    let column = match self.types.get(e.key().as_str()) {
+                        Some(&dtype) => Column::Typed(Ok(build_column(Vec::new(), 0, dtype, "")?)),
+                        None => Column::Values(Vec::new()),
+                    };
+                    e.insert(column)
+                }
+            };
+            match column {
+                Column::Values(values) => {
+                    values.resize(i, Value::Null);
+                    values.push(value);
+                }
+                Column::Typed(result) => {
+                    if let Ok(s) = result {
+                        if let Err(error) = append_typed(s, value, i) {
+                            *result = Err((i, error));
+                        }
+                    }
+                }
             }
         }
+        self.rows += 1;
+        Ok(())
+    }
+
+    fn finish(mut self, row_layout: bool) -> Result<DataFrame> {
+        if let Some(name) = self.duplicate {
+            bail!("duplicate schema field {name}");
+        }
         ensure!(
-            self.rows == 0 || !self.columns.is_empty(),
+            self.rows == 0 || !self.columns.is_empty() || !self.schema.is_empty(),
             "cannot store rows without columns"
         );
         let mut data = Vec::with_capacity(self.columns.len());
         let mut ics = Vec::with_capacity(self.columns.len());
         for (name, column) in self.columns {
-            let kind = match types.get(name.as_str()) {
-                Some(&t) => t,
-                None => infer(&column).with_context(|| format!("column {name}"))?,
+            let series = match column {
+                Column::Values(values) => {
+                    let kind = match self.types.get(name.as_str()) {
+                        Some(&t) => t,
+                        None => infer(&values).with_context(|| format!("column {name}"))?,
+                    };
+                    let len = if row_layout { self.rows } else { values.len() };
+                    build_column(values, len, kind, &name)?
+                }
+                Column::Typed(result) => {
+                    let mut s =
+                        result.map_err(|(i, e)| e.context(format!("column {name}, row {i}")))?;
+                    pad_missing(&mut s, self.rows);
+                    s
+                }
             };
-            let values = column
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| decode(v, kind).with_context(|| format!("column {name}, row {i}")))
-                .collect::<Result<Vec<_>>>()?;
-            data.push(Series::from_scalars(kind, values)?);
+            self.types.remove(name.as_str());
+            data.push(series);
             ics.push(name);
+        }
+        for &(name, dtype) in self.schema {
+            if self.types.contains_key(name) {
+                data.push(build_column(Vec::new(), self.rows, dtype, name)?);
+                ics.push(name.to_owned());
+            }
         }
         Ok(DataFrame { data, ics })
     }
@@ -190,25 +309,27 @@ impl DataFrame {
 
     /// As `read_json`, overriding inference by field name. Unknown fields are inferred.
     pub fn read_json_with_schema(path: impl AsRef<Path>, schema: &[(&str, DType)]) -> Result<Self> {
-        let mut table = Table::default();
+        let mut table = Table::new(schema);
         match serde_json::from_reader(BufReader::new(File::open(path)?))? {
             Value::Array(rows) => {
                 for row in rows {
                     table.push(row)?;
                 }
+                table.finish(true)
             }
             Value::Object(columns) => {
+                table.columns.reserve(columns.len());
                 for (name, values) in columns {
                     let Value::Array(data) = values else {
                         bail!("expected array for column {name}")
                     };
                     table.rows = table.rows.max(data.len());
-                    table.columns.insert(name, data);
+                    table.columns.insert(name, Column::Values(data));
                 }
+                table.finish(false)
             }
             _ => bail!("expected a JSON table"),
         }
-        table.finish(schema)
     }
     /// Read one JSON object per line. Blank lines are ignored.
     pub fn read_jsonl(path: impl AsRef<Path>) -> Result<Self> {
@@ -219,16 +340,26 @@ impl DataFrame {
         path: impl AsRef<Path>,
         schema: &[(&str, DType)],
     ) -> Result<Self> {
-        let mut table = Table::default();
-        for (i, line) in BufReader::new(File::open(path)?).lines().enumerate() {
-            let line = line?;
-            if line.trim().is_empty() {
+        let mut table = Table::new(schema);
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut line = String::new();
+        let mut i = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            i += 1;
+            let text = line
+                .strip_suffix('\n')
+                .map_or(line.as_str(), |s| s.strip_suffix('\r').unwrap_or(s));
+            if text.trim().is_empty() {
                 continue;
             }
-            let row = serde_json::from_str(&line).with_context(|| format!("line {}", i + 1))?;
-            table.push(row).with_context(|| format!("line {}", i + 1))?;
+            let row = serde_json::from_str(text).with_context(|| format!("line {i}"))?;
+            table.push(row).with_context(|| format!("line {i}"))?;
         }
-        table.finish(schema)
+        table.finish(true)
     }
     /// Write an array of flat records. Reject NaN and infinity instead of turning them into null.
     pub fn write_json(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -243,7 +374,6 @@ impl DataFrame {
         self.emit_json(path.as_ref(), None)
     }
     fn emit_json(&self, path: &Path, layout: Option<JsonLayout>) -> Result<()> {
-        use super::DTypeArray;
         self.validate_metadata()?;
         for (name, s) in self.ics.iter().zip(&self.data) {
             let finite = match &s.values {
@@ -272,7 +402,7 @@ impl DataFrame {
                     if i != 0 {
                         out.write_all(b",")?;
                     }
-                    serde_json::to_writer(&mut out, &s.get(i).map(encode))?;
+                    write_cell(&mut out, s, i)?;
                 }
                 out.write_all(b"]")?;
             }
@@ -292,7 +422,7 @@ impl DataFrame {
                     }
                     serde_json::to_writer(&mut out, key)?;
                     out.write_all(b":")?;
-                    serde_json::to_writer(&mut out, &s.get(i).map(encode))?;
+                    write_cell(&mut out, s, i)?;
                 }
                 out.write_all(b"}")?;
                 if layout.is_none() {
