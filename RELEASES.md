@@ -19,9 +19,9 @@
 | Full convolution | 4,096 samples, 513-tap filter | 153.19 | 155.42 | 0.99× |
 | Bisection | 256 square roots | 12.96 | 14.72 | 0.88× |
 
-Median times and paired speedups over 12 paired runs on a Ryzen 9 8940HX, Rust 1.91, generic x86-64, without BLAS or RustFFT.
+Medians of 12 paired runs with warm inputs on a Ryzen 9 8940HX, Rust 1.91, generic x86-64, without BLAS or RustFFT. Speedup is the median of the time ratios.
 
-**Why was bisection slower?** Each step now guards against midpoint overflow and checks whether rounding prevents the interval from shrinking. These checks add overhead when the function is cheap to evaluate. The square-root benchmark took 14% longer despite the same number of function evaluations and identical roots.
+**Why was bisection slower?** Each step now guards against midpoint overflow and checks whether rounding prevents the interval from shrinking. This extra work can be noticeable for cheap functions. The square-root benchmark took 14% longer with identical roots and the same number of function evaluations.
 
 - **Vectors:** `rank` and `sign` now take O(n log n) time instead of O(n²).
 - **Splines:** Repeated integration over a narrow interval skips earlier segments of an ordered cubic spline.
@@ -51,10 +51,21 @@ The default build still needs no external C libraries. Enable only the formats y
 
 ## Upgrading from 0.45.0
 
-- **Breaking:** Replace `Series` struct literals with `Series::new` or `Series::from_options`. For nullable columns, use `to_options()` instead of `as_slice()` or `to_vec()`.
-- **CSV:** Empty fields, including quoted empty strings, now become nulls without shifting later values. Extra fields return an error.
-- **Parallel mapping:** `par_map` now uses the input values instead of zeros. Recheck results computed with 0.45.0.
-- **Adaptive ODEs:** `solve` advances by the accepted step and stops at the requested endpoint. For manual stepping, `step_with_size` returns `(accepted_dt, next_dt)`. Thanks to [@mislam09](https://github.com/mislam09) for correcting retried steps, TSIT45, GL4 and RK5 ([#185](https://github.com/Axect/Peroxide/pull/185)).
+| If you use… | What to change |
+| --- | --- |
+| `Series` literals **(breaking)** | Use `Series::new` or `Series::from_options`. Add `..` to struct patterns. On columns with nulls, use `get` or `to_options` instead of `as_slice` or `to_vec`, which panic. |
+| CSV | Empty fields (even `""`) and missing trailing fields become nulls. Use Arrow IPC if empty strings must remain distinct from nulls. |
+| Parquet | Convert `usize` and `isize` columns to fixed-width integers before writing. |
+| NetCDF | Use `read_nc_by_header` to select one-dimensional root variables. Fill or drop nulls before writing. `write_nc` defaults to NetCDF-4 with `nc`, CDF-1 with `nc-native` alone. |
+| ODEs | Use finite forward time intervals. Advance time by `accepted_dt`, not `next_dt`. Override `step_with_size` in custom integrators that can shorten a step. |
+| Quantiles | Empty samples and samples containing `NaN` yield `NaN`. Probabilities outside `[0, 1]` by more than `100 * f64::EPSILON` panic. |
+
+## Results worth rechecking
+
+- `par_map` now applies your function to the input values instead of zeros.
+- `BasicODESolver` advances by the accepted step and clips the final step to the endpoint. Thanks to [@mislam09](https://github.com/mislam09) for correcting retried steps, TSIT45, GL4 and RK5 ([#185](https://github.com/Axect/Peroxide/pull/185)).
+- Matrix equality now checks dimensions and respects signs. `lm` handles rank-deficient designs, and `phi` preserves small lower-tail probabilities.
+- Seeded samples can change at exact probability boundaries. In particular, `Bernoulli(0)` never succeeds, even on a zero draw.
 
 # Release 0.45.0 (2026-12-31)
 
