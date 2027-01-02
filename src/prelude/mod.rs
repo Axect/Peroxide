@@ -117,7 +117,16 @@
 //!     df.print();
 //!
 //!     # #[cfg(feature="parquet")] {
-//!     df.write_parquet("example_data/test.parquet", SNAPPY).unwrap();
+//!     #     struct ScratchDir(std::path::PathBuf);
+//!     #     impl Drop for ScratchDir {
+//!     #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+//!     #     }
+//!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-prelude-fuga-parquet-{}", std::process::id()));
+//!     #     std::fs::create_dir(&dir).expect("create doctest directory");
+//!     #     let dir = ScratchDir(dir);
+//!     #     let path = dir.0.join("data.parquet");
+//!     #     let path = path.to_str().expect("UTF-8 temp path");
+//!     df.write_parquet(path, SNAPPY).unwrap();
 //!     # }
 //! }
 //! ```
@@ -137,7 +146,16 @@
 //!     df.print();
 //!
 //!     # #[cfg(feature="parquet")] {
-//!     df.write_parquet("example_data/test.parquet").unwrap();
+//!     #     struct ScratchDir(std::path::PathBuf);
+//!     #     impl Drop for ScratchDir {
+//!     #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+//!     #     }
+//!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-prelude-parquet-{}", std::process::id()));
+//!     #     std::fs::create_dir(&dir).expect("create doctest directory");
+//!     #     let dir = ScratchDir(dir);
+//!     #     let path = dir.0.join("data.parquet");
+//!     #     let path = path.to_str().expect("UTF-8 temp path");
+//!     df.write_parquet(path).unwrap();
 //!     # }
 //! }
 //! ```
