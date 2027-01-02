@@ -33,9 +33,7 @@ fn write_cell(out: &mut impl Write, s: &Series, i: usize) -> Result<()> {
             }
         };
     }
-    emit!(
-        USIZE, U8, U16, U32, U64, ISIZE, I8, I16, I32, I64, F64, Bool, Str, Char
-    );
+    emit!(USIZE, U8, U16, U32, U64, ISIZE, I8, I16, I32, I64, F64, Bool, Str, Char);
     Ok(())
 }
 

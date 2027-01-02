@@ -132,7 +132,18 @@ fn rolling_suffixes_at_partial_block_and_null_boundaries() -> anyhow::Result<()>
     assert_eq!(
         mean,
         [
-            None, None, None, None, None, Some(4.), None, None, None, None, None, Some(10.),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(4.),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(10.),
             Some(11.),
         ]
     );
@@ -150,10 +161,7 @@ fn rolling_suffixes_at_partial_block_and_null_boundaries() -> anyhow::Result<()>
 
     // A one-row tail still needs the entire previous suffix aggregate.
     let dense = Series::new(vec![5., 1e20, 1., -1e20]);
-    assert_eq!(
-        dense.rolling_mean(3)?.to_options::<f64>()[3],
-        Some(1. / 3.)
-    );
+    assert_eq!(dense.rolling_mean(3)?.to_options::<f64>()[3], Some(1. / 3.));
 
     let overflow = Series::new(vec![f64::MAX, f64::MAX, 1., 2.]);
     let mean = overflow.rolling_mean(2)?.to_options::<f64>();

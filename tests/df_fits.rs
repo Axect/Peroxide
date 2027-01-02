@@ -100,14 +100,20 @@ fn table_chunks_preserve_values_and_reject_late_corruption() {
                 .map(|i| (i % 7 != 0).then(|| if i % 2 == 0 { "ab" } else { "a" }.to_owned()))
                 .collect(),
         ),
-        Series::new((0..ROWS).map(|i| if i % 3 == 0 { -0.0 } else { i as f64 }).collect()),
+        Series::new(
+            (0..ROWS)
+                .map(|i| if i % 3 == 0 { -0.0 } else { i as f64 })
+                .collect(),
+        ),
     ]);
     df.write_fits(&p).unwrap();
     let mut raw = fs::read(&p).unwrap();
     let end = raw[2880..DATA]
         .chunks_exact(80)
         .position(|card| card.starts_with(b"END"))
-        .unwrap() * 80 + 2880;
+        .unwrap()
+        * 80
+        + 2880;
     let card = format!("{:<8}= {:>20}", "TNULL1", -123);
     raw[end..end + 3].fill(b' ');
     raw[end..end + card.len()].copy_from_slice(card.as_bytes());

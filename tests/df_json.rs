@@ -50,7 +50,12 @@ fn layouts_and_schema() -> anyhow::Result<()> {
 #[test]
 fn sparse_schema_order_and_errors() -> anyhow::Result<()> {
     let file = std::env::temp_dir().join(format!("peroxide-json-sparse-{}", std::process::id()));
-    let schema = [("absent", U8), ("typed", I8), ("later", Char), ("empty", Bool)];
+    let schema = [
+        ("absent", U8),
+        ("typed", I8),
+        ("later", Char),
+        ("empty", Bool),
+    ];
     let rows = [
         r#"{"z":1,"typed":null,"typed":-7}"#,
         "{}",
@@ -60,7 +65,10 @@ fn sparse_schema_order_and_errors() -> anyhow::Result<()> {
     ];
     fs::write(&file, format!("[{}]", rows.join(",")))?;
     let df = DataFrame::read_json_with_schema(&file, &schema)?;
-    assert_eq!(df.column_names(), ["z", "typed", "later", "absent", "empty"]);
+    assert_eq!(
+        df.column_names(),
+        ["z", "typed", "later", "absent", "empty"]
+    );
     assert_eq!(
         df["z"].to_options::<i64>(),
         [Some(1), None, None, None, None]
@@ -85,10 +93,12 @@ fn sparse_schema_order_and_errors() -> anyhow::Result<()> {
     assert_eq!(df["x"].to_options::<u16>(), [Some(3)]);
     assert!(df["y"].is_empty());
 
-    assert!(DataFrame::read_json_with_schema(&file, &[("x", U16), ("x", U8)])
-        .unwrap_err()
-        .to_string()
-        .contains("duplicate schema field x"));
+    assert!(
+        DataFrame::read_json_with_schema(&file, &[("x", U16), ("x", U8)])
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate schema field x")
+    );
     for (input, message) in [
         ("{\"typed\":128}\n{}", "column typed, row 0"),
         ("{\"later\":\"xy\"}\n{}", "column later, row 0"),
@@ -114,7 +124,10 @@ fn json_writer_preserves_wire_values() -> anyhow::Result<()> {
     let file = std::env::temp_dir().join(format!("peroxide-json-wire-{}", std::process::id()));
     let mut df = DataFrame::new(vec![]);
     df.push("float", Series::new(vec![0.1f32, -0.0, f32::MIN_POSITIVE]));
-    df.push("double", Series::new(vec![f64::MIN_POSITIVE, f64::MAX, -0.0]));
+    df.push(
+        "double",
+        Series::new(vec![f64::MIN_POSITIVE, f64::MAX, -0.0]),
+    );
     df.push("string", Series::new(vec!["\0λ\"\\\r\n".to_owned()]));
     df.push("char", Series::new(vec!['\\', '\u{1}', '🦀']));
     df.push("uint", Series::from_options(vec![Some(u64::MAX), None]));
