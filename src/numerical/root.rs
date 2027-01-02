@@ -592,6 +592,18 @@ fn false_position_point(a: f64, b: f64, fa: f64, fb: f64) -> f64 {
 // ┌─────────────────────────────────────────────────────────┐
 //  Bisection method
 // └─────────────────────────────────────────────────────────┘
+// Cache only the ordered sign of each endpoint. Multiplying a trial
+// residual by ±1 is exact, even for subnormals; zero and NaN must never
+// be treated as having an opposite sign.
+#[inline]
+fn bisection_sign(value: f64) -> f64 {
+    if value.abs() > 0.0 {
+        1.0f64.copysign(value)
+    } else {
+        0.0
+    }
+}
+
 /// Bisection method
 ///
 /// # Type for `RootFinder`
@@ -624,16 +636,19 @@ impl RootFinder<1, 1, (f64, f64)> for BisectionMethod {
     }
 
     fn find<P: RootFindingProblem<1, 1, (f64, f64)>>(&self, problem: &P) -> Result<[f64; 1]> {
-        let state = problem.initial_guess();
-        let (mut a, mut b) = state;
-        let mut fa = single_function!(problem, a);
-        let mut fb = single_function!(problem, b);
+        let (mut a, mut b) = problem.initial_guess();
+        let fa = single_function!(problem, a);
+        let fb = single_function!(problem, b);
 
         if is_scalar_root(a, fa, self.tol) {
             return Ok([a]);
         } else if is_scalar_root(b, fb, self.tol) {
             return Ok([b]);
-        } else if same_signs(fa, fb) {
+        }
+
+        let mut sa = bisection_sign(fa);
+        let mut sb = bisection_sign(fb);
+        if sa == sb && sa != 0.0 {
             bail!(RootError::<1>::NoRoot);
         }
 
@@ -644,15 +659,16 @@ impl RootFinder<1, 1, (f64, f64)> for BisectionMethod {
                 break;
             }
             let fc = single_function!(problem, c);
-
             if is_scalar_root(c, fc, self.tol) {
                 return Ok([c]);
-            } else if opposite_signs(fa, fc) {
+            }
+
+            if sa * fc < 0.0 {
                 b = c;
-                fb = fc;
-            } else if opposite_signs(fb, fc) {
+                sb = -sa;
+            } else if sb * fc < 0.0 {
                 a = c;
-                fa = fc;
+                sa = -sb;
             } else {
                 bail!(RootError::<1>::NoRoot);
             }
