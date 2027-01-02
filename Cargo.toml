@@ -15,10 +15,17 @@ exclude = [
   "src/bin/",
   "benches/",
   "examples/",
-  "test_data/",
+  # Ship only the fixtures used by the NetCDF and linalg integration tests.
+  "/test_data/*",
+  "!/test_data/rand_mat/",
+  "/test_data/rand_mat/*",
+  "!/test_data/rand_mat/randmat_[5-9].nc",
+  "!/test_data/rand_mat/randmat_1[0-9].nc",
+  "!/test_data/rand_mat/randmat_20.nc",
   "peroxide-ad2",
   "outputs/",
   "paper/",
+  "/list.md",
 ]
 
 [badges]
@@ -72,19 +79,18 @@ rayon = { version = "1.10", optional = true }
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "katex-header.html"]
 features = [
+  "O3",
   "arrow-ipc",
-  "blas",
   "complex",
   "csv",
   "json",
   "nc-native",
   "npz",
   "fits",
-  "lapack",
   "num-complex",
   "parallel",
   "parquet",
-  "pyo3",
+  "plot",
   "rayon",
   "rkyv",
   "serde",

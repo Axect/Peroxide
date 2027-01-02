@@ -124,8 +124,8 @@ fn main() {
     // Easy to pretty print
     c.print();
     //       c[0] c[1]
-    // r[0]     1    3
-    // r[1]     2    4
+    // r[0]    7   10
+    // r[1]   15   22
 
     // Easy to do linear algebra
     c.det().print();
@@ -227,6 +227,8 @@ Rust provides a strong type system, ownership concepts, borrowing rules, and oth
 
 The example code demonstrates how Peroxide can be used to simulate the Lorenz attractor and visualize the results. It showcases some of the powerful features provided by Rust, such as the `?` operator for streamlined error handling and the `ODEProblem` trait for abstracting ODE problems.
 
+Enable the [`plot` feature](#plot--pyo3-python-3--matplotlib) with `cargo add peroxide --features plot`. This example's `PlotStyle::Nature` requires SciencePlots (`pip install scienceplots`) and a working LaTeX installation with `dvipng` for the PNG output.
+
 ```rust
 use peroxide::fuga::*;
 
@@ -254,7 +256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .set_style(PlotStyle::Nature)
         .tight_layout()
         .set_dpi(600)
-        .set_path("example_data/lorenz_rkf45.png")
+        .set_path("lorenz_rkf45.png")
         .savefig()?;
 
     Ok(())
@@ -263,7 +265,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 struct Lorenz;
 
 impl ODEProblem for Lorenz {
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> anyhow::Result<()> {
+    fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> anyhow::Result<()> {
         dy[0] = 10f64 * (y[1] - y[0]);
         dy[1] = 28f64 * y[0] - y[1] - y[0] * y[2];
         dy[2] = -8f64 / 3f64 * y[2] + y[0] * y[1];
@@ -272,9 +274,9 @@ impl ODEProblem for Lorenz {
 }
 ```
 
-Running the code produces the following visualization of the Lorenz attractor:
+Running the code writes `lorenz_rkf45.png` to the current directory:
 
-![lorenz_rkf45.png](example_data/lorenz_rkf45.png)
+![Lorenz attractor](https://raw.githubusercontent.com/Axect/Peroxide/3638ecf3ae2c853992e88001d56d4e64deaddc8d/example_data/lorenz_rkf45.png)
 
 Peroxide strives to leverage the benefits of the Rust language while providing a user-friendly interface for numerical computing and scientific simulations.
 
@@ -329,7 +331,7 @@ Python 3 with development headers is required at build time, and matplotlib is r
 | Install Python 3 + dev headers (Debian)    | `sudo apt install python3 python3-dev`             |
 | Install Python 3 + dev headers (Fedora)    | `sudo dnf install python3 python3-devel`           |
 | Install matplotlib                         | `pip install matplotlib`                           |
-| (Optional) Publication-quality styles      | `pip install scienceplots`                         |
+| Science, Nature and IEEE styles            | `pip install scienceplots` and a working LaTeX installation |
 
 If you use a virtual environment, activate it before building so that `pyo3` resolves to the intended interpreter (e.g. `source .venv/bin/activate`).
 The plain `pyo3` flag enables the Python interop layer without pulling in the `Plot2D` API.
@@ -428,7 +430,7 @@ Use them only if you want to depend on the underlying crate without the surround
 
 ## Examples
 
-Runnable programs covering every component live in [`examples/`](./examples), with longer worked notebooks in the companion [Peroxide_Gallery](https://github.com/Axect/Peroxide_Gallery) repository.
+Runnable programs live in the [Peroxide repository's `examples/` directory](https://github.com/Axect/Peroxide/tree/master/examples), with longer worked notebooks in the companion [Peroxide_Gallery](https://github.com/Axect/Peroxide_Gallery) repository.
 API reference and feature-specific guidance are published on [docs.rs/peroxide](https://docs.rs/peroxide).
 
 ## Release notes
