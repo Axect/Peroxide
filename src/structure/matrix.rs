@@ -154,11 +154,24 @@
 //!     fn main() {
 //!     # #[cfg(feature="csv")]
 //!     # {
+//!     #     struct ScratchDir(std::path::PathBuf);
+//!     #     impl Drop for ScratchDir {
+//!     #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+//!     #     }
+//!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-csv-{}", std::process::id()));
+//!     #     std::fs::create_dir(&dir).expect("create doctest directory");
+//!     #     let dir = ScratchDir(dir);
+//!         let matrix_path = "matrix.csv";
+//!         let header_path = "header.csv";
+//!     #     let matrix_path = dir.0.join(matrix_path);
+//!     #     let header_path = dir.0.join(header_path);
+//!     #     let matrix_path = matrix_path.to_str().expect("UTF-8 temp path");
+//!     #     let header_path = header_path.to_str().expect("UTF-8 temp path");
 //!         let a = ml_matrix("1 2;3 4");
-//!         a.write("example_data/matrix.csv").expect("Can't write file");
+//!         a.write(matrix_path).expect("Can't write file");
 //!
 //!         let b = ml_matrix("1 2; 3 4; 5 6");
-//!         b.write_with_header("example_data/header.csv", vec!["odd", "even"])
+//!         b.write_with_header(header_path, vec!["odd", "even"])
 //!             .expect("Can't write header file");
 //!     # }
 //!         println!("Complete!")
@@ -1557,8 +1570,18 @@ impl Matrix {
     /// use peroxide::fuga::*;
     ///
     /// fn main() -> Result<(), Box<dyn Error>> {
+    /// #     struct ScratchDir(std::path::PathBuf);
+    /// #     impl Drop for ScratchDir {
+    /// #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    /// #     }
+    /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-write-{}", std::process::id()));
+    /// #     std::fs::create_dir(&dir)?;
+    /// #     let dir = ScratchDir(dir);
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
+    /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     a.write("example_data/test.csv")?;
+    ///     a.write(path)?;
     ///
     ///     Ok(())
     /// }
@@ -1588,8 +1611,18 @@ impl Matrix {
     /// use peroxide::fuga::*;
     ///
     /// fn main() -> Result<(), Box<dyn Error>> {
+    /// #     struct ScratchDir(std::path::PathBuf);
+    /// #     impl Drop for ScratchDir {
+    /// #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    /// #     }
+    /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-write-round-{}", std::process::id()));
+    /// #     std::fs::create_dir(&dir)?;
+    /// #     let dir = ScratchDir(dir);
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
+    /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     a.write_round("example_data/test.csv", 0)?;
+    ///     a.write_round(path, 0)?;
     ///
     ///     Ok(())
     /// }
@@ -1662,20 +1695,23 @@ impl Matrix {
     /// #[macro_use]
     /// extern crate peroxide;
     /// use peroxide::fuga::*;
-    /// use std::process;
     ///
     /// fn main() -> Result<(), Box<dyn Error>> {
+    /// #     struct ScratchDir(std::path::PathBuf);
+    /// #     impl Drop for ScratchDir {
+    /// #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    /// #     }
+    /// #     let dir = std::env::temp_dir().join(format!("peroxide-doc-matrix-read-{}", std::process::id()));
+    /// #     std::fs::create_dir(&dir)?;
+    /// #     let dir = ScratchDir(dir);
+    ///     let path = "matrix.csv";
+    /// #     let path = dir.0.join(path);
+    /// #     let path = path.to_str().expect("UTF-8 temp path");
     ///     let a = matrix(c!(1,2,3,3,2,1), 3, 2, Col);
-    ///     a.write_round("example_data/test.csv", 0)?;
+    ///     a.write_round(path, 0)?;
     ///
-    ///     let b = Matrix::read("example_data/test.csv", false, ','); // header = false, delimiter = ','
-    ///     match b {
-    ///         Ok(mat) => println!("{}", mat),
-    ///         Err(err) => {
-    ///             println!("{}", err);
-    ///             process::exit(1);
-    ///         }
-    ///     }
+    ///     let b = Matrix::read(path, false, ',')?; // header = false, delimiter = ','
+    ///     println!("{}", b);
     ///
     ///     Ok(())
     /// }

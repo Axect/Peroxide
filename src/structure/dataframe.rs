@@ -227,15 +227,25 @@
 //!     fn main() -> Result<(), Box<dyn Error>> {
 //!     # #[cfg(feature="csv")]
 //!     # {
+//!     #     struct ScratchDir(std::path::PathBuf);
+//!     #     impl Drop for ScratchDir {
+//!     #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+//!     #     }
+//!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-dataframe-csv-{}", std::process::id()));
+//!     #     std::fs::create_dir(&dir)?;
+//!     #     let dir = ScratchDir(dir);
+//!         let path = "data.csv";
+//!     #     let path = dir.0.join(path);
+//!     #     let path = path.to_str().expect("UTF-8 temp path");
 //!         // Write CSV
 //!         let mut df = DataFrame::new(vec![]);
 //!         df.push("a", Series::new(vec!['x', 'y', 'z']));
 //!         df.push("b", Series::new(vec![0, 1, 2]));
 //!         df.push("c", Series::new(c!(0.1, 0.2, 0.3)));
-//!         df.write_csv("example_data/doc_csv.csv")?;
+//!         df.write_csv(path)?;
 //!
 //!         // Read CSV
-//!         let mut dg = DataFrame::read_csv("example_data/doc_csv.csv", ',')?;
+//!         let mut dg = DataFrame::read_csv(path, ',')?;
 //!         dg.as_types(vec![Char, I32, F64]);
 //!
 //!         assert_eq!(df, dg);
@@ -266,15 +276,25 @@
 //!     fn main() -> Result<(), Box<dyn Error>> {
 //!     #    #[cfg(feature = "nc")]
 //!     #    {
+//!     #     struct ScratchDir(std::path::PathBuf);
+//!     #     impl Drop for ScratchDir {
+//!     #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+//!     #     }
+//!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-dataframe-nc-{}", std::process::id()));
+//!     #     std::fs::create_dir(&dir)?;
+//!     #     let dir = ScratchDir(dir);
+//!         let path = "data.nc";
+//!     #     let path = dir.0.join(path);
+//!     #     let path = path.to_str().expect("UTF-8 temp path");
 //!         // Write netcdf
 //!         let mut df = DataFrame::new(vec![]);
 //!         df.push("a", Series::new(vec!['x', 'y', 'z']));
 //!         df.push("b", Series::new(vec![0, 1, 2]));
 //!         df.push("c", Series::new(c!(0.1, 0.2, 0.3)));
-//!         df.write_nc("example_data/doc_nc.nc")?;
+//!         df.write_nc(path)?;
 //!
 //!         // Read netcdf
-//!         let mut dg = DataFrame::read_nc("example_data/doc_nc.nc")?;
+//!         let mut dg = DataFrame::read_nc(path)?;
 //!         dg["a"].as_type(Char); // Char, Bool are only read/written as U8 type
 //!
 //!         assert_eq!(df, dg);
@@ -304,15 +324,25 @@
 //!     fn main() -> Result<(), Box<dyn Error>> {
 //!     #    #[cfg(feature = "parquet")]
 //!     #    {
+//!     #     struct ScratchDir(std::path::PathBuf);
+//!     #     impl Drop for ScratchDir {
+//!     #         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+//!     #     }
+//!     #     let dir = std::env::temp_dir().join(format!("peroxide-doc-dataframe-parquet-{}", std::process::id()));
+//!     #     std::fs::create_dir(&dir)?;
+//!     #     let dir = ScratchDir(dir);
+//!         let path = "data.parquet";
+//!     #     let path = dir.0.join(path);
+//!     #     let path = path.to_str().expect("UTF-8 temp path");
 //!         // Write parquet
 //!         let mut df = DataFrame::new(vec![]);
 //!         df.push("a", Series::new(vec!['x', 'y', 'z']));
 //!         df.push("b", Series::new(vec![0, 1, 2]));
 //!         df.push("c", Series::new(c!(0.1, 0.2, 0.3)));
-//!         df.write_parquet("example_data/doc_pq.parquet", SNAPPY)?;
+//!         df.write_parquet(path, SNAPPY)?;
 //!
 //!         // Read parquet
-//!         let mut dg = DataFrame::read_parquet("example_data/doc_pq.parquet")?;
+//!         let mut dg = DataFrame::read_parquet(path)?;
 //!         dg["a"].as_type(Char); // Char is only read/written as String type
 //!
 //!         assert_eq!(df, dg);
